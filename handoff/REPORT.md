@@ -1,22 +1,26 @@
-# REPORT (Executor — Round 11)
+# REPORT (Executor — Round 12)
 
 ## Đã làm
-Khắc phục triệt để toàn bộ **1 Blocker và 2 Major** trong `handoff/AUDIT.md` (Round 10):
+Khắc phục triệt để toàn bộ **1 Blocker, 2 Major và 1 Minor** trong `handoff/AUDIT.md` (Round 11):
 
 ### Khắc phục Blocker
-1. **WP-3 — Hợp nhất toàn bộ nến mới chưa xử lý theo mốc thời gian tăng dần trong `_process_asset_close()` (`engine.py`: `IndicatorOrchestrator._process_asset_close`)**:
-   - Loại bỏ hoàn toàn sự tách biệt Phase 2A / Phase 2B nhảy thẳng tới `target_close_ts`. Toàn bộ `new_closed` của các khung trong `due_tfs` được gom vào `bars_by_ts` và duyệt tuần tự từ mốc đóng sớm nhất đến muộn nhất.
-   - Tại mỗi mốc `ts_step`: kiểm tra đủ các khung cùng đóng qua `_expected_co_closing_tfs()` → đẩy nến vào buffer & tính `_compute_indicators_as_of()` & chạy `_evaluate_rules_for_candle()` cho mọi khung cùng đóng → tính `_compute_advice_for_asset()`, cập nhật `SignalOutcomeTracker` và tiến `_last_processed_close_ts`.
-   - Đã thêm regression test đặt `target_close_ts = T+4h` (mốc đóng chung cuối batch) ở cả 2 thứ tự `["1h", "4h"]` và `["4h", "1h"]`, xác nhận tín hiệu `BB_BREAKOUT_DOWN` tại `T+3h` và `advice` của cả `1h`/`4h` tại `T+4h` khớp tuyệt đối với poll từng mốc đúng lịch.
+1. **WP-3 — Xử lý khung trả rỗng (`[]`) lúc khởi động/hot-reload và bootstrap lịch sử sâu khi khung đó phục hồi (`engine.py`: `IndicatorOrchestrator._trim_unpaired_shared_tail`, `_init_buffers`, `reload_asset_buffers`, `_process_asset_close`)**:
+   - Trong `_trim_unpaired_shared_tail()`: khi một khung cùng đóng trả rỗng (`max_ts_by_tf[rtf] == 0`), vẫn giữ lại mốc giao nhau cuối cùng ở trạng thái chờ (`_pending_simultaneous_batches`) và cắt phần đuôi `>= blocked_ts` của khung kia.
+   - Trong `_init_buffers()` và `reload_asset_buffers()`: không công bố advice hoặc tạo track mới trên tài sản đa khung khi còn khung cùng đóng rỗng (`has_empty_peer`), vẫn giữ đầy đủ backfill cho các active track đang mở.
+   - Trong `_process_asset_close()`: khi một khung trước đó rỗng (`last_proc == 0 and len(buf) == 0`) phục hồi với lịch sử sâu hơn cửa sổ của khung kia (VD `4h` trả 60–300 nến), nạp toàn bộ nến `< target_close_ts` làm dữ liệu khởi tạo (bootstrap) trực tiếp vào buffer và chỉ đưa nến `>= target_close_ts` vào vòng replay đồng bộ `bars_by_ts`, tránh kẹt đồng đóng ở mốc quá khứ xa.
+   - Đã thêm regression test cho ca `4h` trả `[]` lúc khởi động rồi phục hồi với lịch sử sâu hơn cửa sổ `1h`, xác nhận cả `advice` lẫn checkpoint ở `T+4h`.
 
 ### Khắc phục Major
-1. **WP-3 — Kiểm tra đủ nến cùng đóng trước khi công bố advice, tạo track hoặc tiến checkpoint trong khởi động và hot-reload (`engine.py`: `IndicatorOrchestrator._trim_unpaired_shared_tail`, `_init_buffers`, `reload_asset_buffers`)**:
-   - Thêm `_trim_unpaired_shared_tail()` chạy trước khi đẩy buffer / tính indicator / tính advice / tạo track / chốt checkpoint trong cả `_init_buffers()` và `reload_asset_buffers()`.
-   - Khi một khung (VD `1h`) đã có nến tại mốc giao nhau (`T+4h`) nhưng khung cùng đóng (`4h`) mới dừng ở `T`, cắt phần đuôi `>= T+4h` khỏi buffer/advice/checkpoint (dừng `1h` ở `T+3h`), đưa `(T+4h, ["1h", "4h"])` vào `_pending_simultaneous_batches`, vẫn giữ danh sách đầy đủ `staged_to_push` để backfill các track đang hoạt động, và giữ chế độ im lặng tuyệt đối cho cảnh báo Discord lịch sử.
-   - Đã thêm regression test cho cả `_init_buffers()` và `reload_asset_buffers()` với nến `4h` về muộn và spy xác nhận 0 cảnh báo Discord lịch sử.
-2. **WP-DISCORD — Không nuốt lỗi đọc tệp cấu hình cũ trong `_update_dotenv()` (`engine.py`: `_update_dotenv`)**:
-   - Mở tệp `.env` trực tiếp bằng `open(filepath, "r", encoding="utf-8")` và chỉ bắt `FileNotFoundError` cho trường hợp tạo mới. Mọi lỗi đọc khác (`PermissionError`, `OSError`, `UnicodeDecodeError`) nổi thẳng về `POST /api/config` trả HTTP `500` trước khi tạo file tạm hay sửa `CONFIG`/notifier.
-   - Đã thêm regression test giả lập `PermissionError` chỉ ở bước đọc trên tệp `.env` thật đã tồn tại (`HOST`, `ADMIN_TOKEN`, webhook cũ), xác nhận trả HTTP `500`, tệp `.env` trên đĩa giữ nguyên toàn bộ khóa cũ, và `CONFIG` + `DiscordNotifier` giữ nguyên webhook cũ.
+1. **D1/D2 và WP-3 — Không chặn các nến sớm hơn đã sẵn sàng khi mốc đồng đóng cuối batch thiếu khung kia (`engine.py`: `IndicatorOrchestrator._process_asset_close`)**:
+   - Khi `is_simul_batch` thiếu `target_close_ts` trên một khung, vẫn cập nhật hàng đợi `_pending_simultaneous_batches` nhưng không `return {}` sớm trước vòng replay; cho phép toàn bộ nến `< target_close_ts` đã sẵn sàng (VD `1h` tại `T+1h`, `T+2h`, `T+3h`) được xử lý ngay vào buffer, `RuleEngine`, `advice`, `SignalOutcomeTracker` (khớp lệnh & SL ngay ở lượt poll đầu tiên) rồi dừng sạch trước `target_close_ts`.
+   - Đã thêm regression test kiểm tra market track tạo tại `T` khớp lệnh tại `T+1h` và đóng `CLOSED_SL` tại `T+2h`, checkpoint `1h` tiến tới `T+3h` ngay ở lần poll đầu tiên khi `4h` chưa có `T+4h`.
+2. **D1/D2 và WP-DISCORD — Chặn phát lại cảnh báo Discord lịch sử trong lượt retry sau khởi động/hot-reload (`engine.py`: `IndicatorOrchestrator._startup_history_cutoff_ts`, `_init_buffers`, `reload_asset_buffers`, `_process_asset_close`)**:
+   - Ghi nhận mốc giới hạn lịch sử `_startup_history_cutoff_ts[(asset, tf)] = max(..., int(obs_ts))` trong `_init_buffers()` và `reload_asset_buffers()`.
+   - Trong `_process_asset_close()`, truyền `dispatch_alerts = (ts_step > cutoff_ts)` vào `_evaluate_rules_for_candle()`: các nến lịch sử thuộc mốc khởi động khi retry vẫn dựng đủ `RuleEngine` và `_recent_signals_by_stream` nhưng tắt gửi Discord; các nến live mới (`> cutoff_ts`) gửi Discord bình thường.
+   - Đã thêm regression test kiểm chứng cả lượt retry phục hồi `T+4h` (có `BB_BREAKOUT_DOWN` trong lịch sử, 0 cảnh báo Discord) và nến live `T+5h` sau đó (gửi cảnh báo Discord bình thường).
+
+### Khắc phục Minor
+- Thêm helper `_push_if_not_older(buf, candle)` trong `IndicatorOrchestrator`, bỏ qua các nến lịch sử cũ hơn `buf.latest.ts` trước khi gọi `buf.push()` trong `reload_asset_buffers()` và `_process_asset_close()` (vẫn giữ dữ liệu cũ cho backfill tracker và vẫn cho phép thay thế nến có timestamp bằng `buf.latest.ts`), loại bỏ hoàn toàn spam `WARNING` trong log khi retry.
 
 ### Bảng số liệu Q1 (Fixture UTC 6 nến `1h`, 2 lệnh BUY market, `entry=100.0`, `ATR=2.0`)
 - Chính sách đóng cuối fixture đồng nhất: mark-to-market theo `close` của nến cuối với `status='expired'`.
@@ -41,8 +45,8 @@ Khắc phục triệt để toàn bộ **1 Blocker và 2 Major** trong `handoff/
 
 ## Cách kiểm tra / lệnh đã chạy và kết quả
 1. **`python -m pytest -q`**:
-   - **`146 passed in 42.76s`** (0 failed, 0 skipped — bao gồm toàn bộ regression tests gốc + `TestWP2AndTrackerAndMTFAndDiscordAndQ1`, `TestRound2AuditFixes` .. `TestRound11AuditFixes`).
-2. **`git status --porcelain`** (trước khi commit Round 11):
+   - **`149 passed in 42.36s`** (0 failed, 0 skipped — bao gồm toàn bộ regression tests gốc + `TestWP2AndTrackerAndMTFAndDiscordAndQ1`, `TestRound2AuditFixes` .. `TestRound12AuditFixes`).
+2. **`git status --porcelain`** (trước khi commit Round 12):
    ```text
     M PROJECT_ARCHITECTURE.md
     M engine.py
@@ -50,13 +54,13 @@ Khắc phục triệt để toàn bộ **1 Blocker và 2 Major** trong `handoff/
     M scripts/run_loop.sh
     M test_engine.py
    ```
-3. **`git diff --stat`** (trước khi commit Round 11):
+3. **`git diff --stat`** (trước khi commit Round 12):
    ```text
     PROJECT_ARCHITECTURE.md | 610 +++++++++++++++++++++---------------------------
-    engine.py               | 233 +++++++++---------
+    engine.py               |  99 ++++++--
     handoff/TASK.md         | 110 ++++++++-
     scripts/run_loop.sh     |  19 +-
-    test_engine.py          | 202 ++++++++++++++++
+    test_engine.py          | 195 ++++++++++++++++
    ```
 
 ## Chưa làm / hạn chế / chưa test

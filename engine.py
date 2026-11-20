@@ -7690,6 +7690,7 @@ class IndicatorOrchestrator:
         self._recent_signals:          deque[dict]                  = deque(maxlen=50)
         self._recent_signals_by_stream: dict[tuple[str, str], deque[dict]] = {}
         self._last_processed_close_ts: dict[tuple[str, str], int]   = {}
+        self._startup_history_cutoff_ts: dict[tuple[str, str], int] = {}
         self._pending_simultaneous_batches: dict[str, tuple[int, list[str], int, float]] = {}
         self._pending_batch_retry_seconds: float = 5.0
         self._pending_batch_max_attempts: int = 6
@@ -7928,6 +7929,13 @@ class IndicatorOrchestrator:
         new_closed = [c for c in closed_valid if int(c.ts) > int(last_proc)]
         return closed_valid, new_closed
 
+    @staticmethod
+    def _push_if_not_older(buf: CircularBuffer, candle: Candle) -> None:
+        """Push candle to buffer while silently skipping strictly older historical bars (still allows same-ts replacement)."""
+        if buf.latest is not None and int(candle.ts) < int(buf.latest.ts):
+            return
+        buf.push(candle)
+
     def _trim_unpaired_shared_tail(
         self,
         asset: str,
@@ -7936,8 +7944,9 @@ class IndicatorOrchestrator:
         """
         WP-3: During startup (_init_buffers) or hot-reload (reload_asset_buffers), if one timeframe
         (e.g. 1h) already has a shared close boundary bar (e.g. T+4h) that a co-closing timeframe
-        (e.g. 4h) has NOT yet received, trim the unpaired tail (>= shared_ts) from buffer/advice/checkpoint
-        and queue the shared boundary for synchronized retry.
+        (e.g. 4h) has NOT yet received (including when the co-closing timeframe returned empty []),
+        trim the unpaired tail (>= shared_ts) from buffer/advice/checkpoint and queue the shared
+        boundary for synchronized retry.
         """
         active_tfs = set(asset_staged.keys()) | set(self._bufs.get(asset, {}).keys())
         if len(active_tfs) <= 1:
@@ -7958,12 +7967,11 @@ class IndicatorOrchestrator:
         for tf, bars in asset_staged.items():
             blocked_ts: Optional[int] = None
             blocked_req_tfs: list[str] = []
+            # 1) Check against co-closing timeframes that already have data: halt at first shared bar > other's latest
             for c in bars:
                 c_ts = int(c.ts)
                 req_tfs = self._expected_co_closing_tfs(asset, c_ts, active_tfs=active_tfs)
                 if len(req_tfs) > 1:
-                    # Only block tail bars strictly ahead of a co-closing timeframe's latest bar (late bar),
-                    # not historical bars earlier than the other timeframe's 300-bar window.
                     missing_late = [
                         rtf for rtf in req_tfs
                         if rtf != tf
@@ -7975,6 +7983,22 @@ class IndicatorOrchestrator:
                         blocked_ts = c_ts
                         blocked_req_tfs = req_tfs
                         break
+
+            # 2) If a co-closing timeframe returned completely empty ([]), hold back the latest shared boundary in bars
+            if blocked_ts is None:
+                for c in reversed(bars):
+                    c_ts = int(c.ts)
+                    req_tfs = self._expected_co_closing_tfs(asset, c_ts, active_tfs=active_tfs)
+                    if len(req_tfs) > 1:
+                        missing_empty = [
+                            rtf for rtf in req_tfs
+                            if rtf != tf and max_ts_by_tf.get(rtf, 0) == 0
+                        ]
+                        if missing_empty:
+                            blocked_ts = c_ts
+                            blocked_req_tfs = req_tfs
+                        break
+
             if blocked_ts is not None:
                 logger.warning(
                     f"[{asset} {tf}] Startup/reload halting before unpaired shared close ts={blocked_ts} "
@@ -8002,18 +8026,21 @@ class IndicatorOrchestrator:
             for tf in cfg["timeframes"]:
                 buf = CircularBuffer(CONFIG["buffer_size"], asset, tf)
                 self._bufs[asset][tf] = buf
+                self._startup_history_cutoff_ts[(asset, tf)] = max(
+                    self._startup_history_cutoff_ts.get((asset, tf), 0), int(obs_ts)
+                )
                 candles = await self._fetch_from_checkpoint(asset, cfg, tf, obs_ts=obs_ts, min_limit=300)
                 to_push, _ = self._filter_contiguous_candles(asset, tf, candles, last_proc=0, obs_ts=obs_ts)
                 staged_to_push[(asset, tf)] = to_push
                 asset_raw_staged[tf] = to_push
                 await asyncio.sleep(1)   # respect rate limits during init
 
-            # WP-3: Trim unpaired shared-close tail (e.g. 1h has T+4h while 4h is still at T) before pushing/advising
+            # WP-3: Trim unpaired shared-close tail (e.g. 1h has T+4h while 4h is at T or empty) before pushing/advising
             synced_staged = self._trim_unpaired_shared_tail(asset, asset_raw_staged)
             for tf in cfg["timeframes"]:
                 buf = self._bufs[asset][tf]
                 for c in synced_staged.get(tf, []):
-                    buf.push(c)
+                    self._push_if_not_older(buf, c)
                 logger.info(f"  [{asset} {tf}] loaded {len(buf)} candles")
                 if len(buf) > 0:
                     ind = _compute_indicators_with_zone(buf)
@@ -8025,7 +8052,9 @@ class IndicatorOrchestrator:
         for a, cfg_a in CONFIG["assets"].items():
             if not cfg_a.get("enabled", True):
                 continue
-            for t in cfg_a.get("timeframes", []):
+            asset_tfs = cfg_a.get("timeframes", [])
+            has_empty_peer = len(asset_tfs) > 1 and any(len(self._bufs.get(a, {}).get(ptf, [])) == 0 for ptf in asset_tfs)
+            for t in asset_tfs:
                 buf_init = self._bufs.get(a, {}).get(t)
                 full_bars = staged_to_push.get((a, t)) or (list(buf_init._buf) if buf_init else [])
                 backfill_ok = True
@@ -8035,7 +8064,7 @@ class IndicatorOrchestrator:
 
                 ind_snap = self._latest_indicators.get(a, {}).get(t)
                 create_err = False
-                if ind_snap:
+                if ind_snap and not has_empty_peer:
                     last_c = buf_init.latest if buf_init else None
                     dec_ts = int(last_c.ts) if last_c else None
                     self._compute_advice_for_asset(a, t, ind_snap, decision_ts_utc=dec_ts)
@@ -8071,6 +8100,9 @@ class IndicatorOrchestrator:
                 if not buf:
                     buf = CircularBuffer(CONFIG["buffer_size"], asset, tf)
                     self._bufs.setdefault(asset, {})[tf] = buf
+                self._startup_history_cutoff_ts[(asset, tf)] = max(
+                    self._startup_history_cutoff_ts.get((asset, tf), 0), int(obs_ts)
+                )
                 last_proc = self._last_processed_close_ts.get((asset, tf), int(buf.latest.ts) if buf.latest else 0)
                 candles = await self._fetch_from_checkpoint(asset, cfg, tf, obs_ts=obs_ts, min_limit=300)
                 to_push, _ = self._filter_contiguous_candles(asset, tf, candles, last_proc=last_proc, obs_ts=obs_ts)
@@ -8082,7 +8114,7 @@ class IndicatorOrchestrator:
             for tf in cfg["timeframes"]:
                 buf = self._bufs[asset][tf]
                 for c in synced_staged.get(tf, []):
-                    buf.push(c)
+                    self._push_if_not_older(buf, c)
                 logger.info(f"  [{asset} {tf}] loaded {len(buf)} candles (hot-reload)")
                 if len(buf) > 0:
                     ind = _compute_indicators_with_zone(buf)
@@ -8090,7 +8122,9 @@ class IndicatorOrchestrator:
 
             # Backfill active tracks & recompute advice for reloaded assets; only advance checkpoint on DB success
             enabled_tfs = CONFIG.get("TRACKER_ENABLED_TIMEFRAMES", ["1h", "4h"])
-            for tf in cfg["timeframes"]:
+            asset_tfs = cfg["timeframes"]
+            has_empty_peer = len(asset_tfs) > 1 and any(len(self._bufs.get(asset, {}).get(ptf, [])) == 0 for ptf in asset_tfs)
+            for tf in asset_tfs:
                 rel_buf = self._bufs.get(asset, {}).get(tf)
                 full_bars = staged_to_push.get(tf) or (list(rel_buf._buf) if rel_buf else [])
                 backfill_ok = True
@@ -8099,7 +8133,7 @@ class IndicatorOrchestrator:
                     backfill_ok = self.outcome_tracker.last_backfill_ok
                 ind_snap = self._latest_indicators.get(asset, {}).get(tf)
                 create_err = False
-                if ind_snap:
+                if ind_snap and not has_empty_peer:
                     rel_last = rel_buf.latest if rel_buf else None
                     dec_ts = int(rel_last.ts) if rel_last else None
                     self._compute_advice_for_asset(asset, tf, ind_snap, decision_ts_utc=dec_ts)
@@ -8399,7 +8433,9 @@ class IndicatorOrchestrator:
                     new_closed = [c for c in new_closed if int(c.ts) < blocked_ts]
                     staged[tf] = (buf, last_proc, to_push, new_closed)
 
-        # WP-3: Verify ALL due timeframes have EXACT target_close_ts contiguously ready AFTER gap filtering!
+        # WP-3: Track pending simultaneous batch state if target_close_ts is still missing on any timeframe,
+        # WITHOUT returning early so any earlier ready bars (< target_close_ts) still fill/SL tracker immediately!
+        target_deferred = False
         if is_simul_batch:
             missing_tfs: list[str] = []
             for tf in due_tfs:
@@ -8409,6 +8445,7 @@ class IndicatorOrchestrator:
                 if not (in_push or in_buf):
                     missing_tfs.append(tf)
             if missing_tfs:
+                target_deferred = True
                 prev_pending = self._pending_simultaneous_batches.get(asset)
                 if prev_pending is not None and prev_pending[0] == int(target_close_ts):
                     attempts = prev_pending[2] + 1
@@ -8429,10 +8466,10 @@ class IndicatorOrchestrator:
                     self._pending_simultaneous_batches[asset] = (int(target_close_ts), list(due_tfs), attempts, first_ts)
                     logger.warning(
                         f"[{asset}] Deferring simultaneous close batch target_close_ts={target_close_ts} "
-                        f"(attempt {attempts}/{max_att}, missing contiguous={missing_tfs})."
+                        f"(attempt {attempts}/{max_att}, missing contiguous={missing_tfs}); processing earlier ready bars first."
                     )
-                return {}
-            self._pending_simultaneous_batches.pop(asset, None)
+            else:
+                self._pending_simultaneous_batches.pop(asset, None)
 
         # Phase 2: Unified chronological replay across ALL due timeframes from the earliest unprocessed candle.
         # Every new bar (before, at, or after target_close_ts) goes through the exact same pipeline:
@@ -8445,10 +8482,24 @@ class IndicatorOrchestrator:
 
         for tf in due_tfs:
             buf, last_proc, to_push, new_closed = staged[tf]
-            # Push any historical/older bars <= last_proc first without advancing checkpoint
-            older_bars = [c for c in to_push if int(c.ts) <= last_proc] if new_closed else list(to_push)
-            for c in older_bars:
-                buf.push(c)
+            # When a previously empty timeframe recovers with deep historical bars (e.g. 4h returning 60..300 bars
+            # older than 1h's buffer), bootstrap bars strictly before target_close_ts (or latest bar) directly
+            # into buf so chronological replay starts cleanly at the live/target synchronization point.
+            if last_proc == 0 and len(buf) == 0 and new_closed:
+                boot_cutoff = int(target_close_ts) if target_close_ts is not None else int(new_closed[-1].ts)
+                bootstrap_bars = [c for c in new_closed if int(c.ts) < boot_cutoff]
+                live_new_closed = [c for c in new_closed if int(c.ts) >= boot_cutoff]
+                for c in bootstrap_bars:
+                    self._push_if_not_older(buf, c)
+                if bootstrap_bars and len(buf) > 0:
+                    ind_boot = _compute_indicators_with_zone(buf)
+                    self._latest_indicators.setdefault(asset, {})[tf] = ind_boot
+                new_closed = live_new_closed
+                older_bars = [c for c in to_push if int(c.ts) < boot_cutoff]
+            else:
+                older_bars = [c for c in to_push if int(c.ts) <= last_proc] if new_closed else list(to_push)
+                for c in older_bars:
+                    self._push_if_not_older(buf, c)
 
             # Retry any previously failed advice insert BEFORE evaluating newer bars
             if self.outcome_tracker and tf in enabled_tfs:
@@ -8475,6 +8526,8 @@ class IndicatorOrchestrator:
                     continue
 
             for c in new_closed:
+                if target_deferred and target_close_ts is not None and int(c.ts) >= int(target_close_ts):
+                    continue
                 bars_by_ts.setdefault(int(c.ts), []).append((tf, c))
 
         for ts_step in sorted(bars_by_ts.keys()):
@@ -8506,7 +8559,7 @@ class IndicatorOrchestrator:
             step_inds: dict[str, Optional[dict]] = {}
             for tf, next_c in step_items:
                 buf = self._bufs[asset][tf]
-                buf.push(next_c)
+                self._push_if_not_older(buf, next_c)
                 ind_next = _compute_indicators_as_of(buf, ts_step)
                 step_inds[tf] = ind_next
                 if ind_next is not None:
@@ -8514,7 +8567,9 @@ class IndicatorOrchestrator:
                     rsi = f"{ind_next['rsi']:.1f}" if ind_next.get("rsi") is not None else "N/A"
                     atr = f"{ind_next['atr']:.4f}" if ind_next.get("atr") is not None else "N/A"
                     logger.info(f"[{asset} {tf}] close={next_c.close:.4f} RSI={rsi} ATR={atr}")
-                    self._evaluate_rules_for_candle(asset, tf, ind_next, ts_step, dispatch_alerts=True)
+                    cutoff_ts = self._startup_history_cutoff_ts.get((asset, tf), 0)
+                    should_dispatch = (ts_step > cutoff_ts)
+                    self._evaluate_rules_for_candle(asset, tf, ind_next, ts_step, dispatch_alerts=should_dispatch)
 
             # Step 2: Evaluate MTF advice, update tracker, and advance checkpoint for every co-closing timeframe at ts_step
             for tf, next_c in step_items:
@@ -8549,6 +8604,8 @@ class IndicatorOrchestrator:
                             continue
                 self._last_processed_close_ts[(asset, tf)] = ts_step
 
+        if target_deferred:
+            return {}
         return target_results if (is_simul_batch and target_results) else results
 
     # ------------------------------------------------------------- per-candle

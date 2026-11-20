@@ -5392,6 +5392,201 @@ class TestRound11AuditFixes(unittest.TestCase):
         asyncio.run(_run())
 
 
+class TestRound12AuditFixes(unittest.TestCase):
+    """Regression suite for Round 11 Audit findings (1 Blocker, 2 Majors, 1 Minor)."""
+
+    def test_blocker1_empty_4h_on_startup_holds_1h_and_recovers_with_deep_4h_history(self):
+        """Blocker 1: When 4h returns [] on startup, 1h holds back T+4h & publishes no advice; when 4h recovers with deep history (>1h window), both sync cleanly at T+4h."""
+        from engine import IndicatorOrchestrator, SignalOutcomeTracker, CONFIG
+
+        t0 = 1700006400
+        t4 = t0 + 4 * 3600
+        # 1h has 64 bars (T-59h .. T+4h)
+        bars_1h = [Candle(ts=t0 - (59 - i) * 3600, open=100 + i * 0.2, high=101 + i * 0.2, low=99 + i * 0.2, close=100 + i * 0.2) for i in range(59)] + [
+            Candle(ts=t0 + h * 3600, open=112 + h * 0.5, high=113 + h * 0.5, low=111 + h * 0.5, close=112.5 + h * 0.5)
+            for h in range(5)
+        ]
+        # 4h has 61 bars spanning T-236h .. T+4h (much older than 1h buffer's oldest bar!)
+        bars_4h_full = [Candle(ts=t0 - (59 - i) * 14400, open=100 + i * 0.2, high=101 + i * 0.2, low=99 + i * 0.2, close=100 + i * 0.2) for i in range(59)] + [
+            Candle(ts=t0, open=112, high=113, low=111, close=112.5),
+            Candle(ts=t4, open=112.5, high=115, low=112, close=114.5),
+        ]
+
+        async def _run():
+            with tempfile.TemporaryDirectory() as tmp_dir:
+                orig_assets = CONFIG["assets"]
+                orig_sleep = asyncio.sleep
+                try:
+                    CONFIG["assets"] = {"BTC": {**orig_assets["BTC"], "timeframes": ["1h", "4h"]}}
+                    async def _no_sleep(_): return None
+                    asyncio.sleep = _no_sleep
+
+                    orch = IndicatorOrchestrator()
+                    orch.outcome_tracker = SignalOutcomeTracker(db_path=os.path.join(tmp_dir, "r12_b1.db"))
+                    state = {"4h_ready": False}
+
+                    async def _mock_fetch(asset, cfg, tf, limit=300, observed_at_utc=None, start_ts_utc=None):
+                        if tf == "1h":
+                            return bars_1h
+                        return bars_4h_full if state["4h_ready"] else []
+
+                    orch._fetch = _mock_fetch
+                    orch._effective_observed_ts = lambda cfg, now_ts=None: t4 + 60
+
+                    await orch._init_buffers()
+                    # 1h MUST hold back T+4h (stop at T+3h), MUST NOT publish advice lacking 4h, and queue T+4h retry!
+                    self.assertEqual(orch._last_processed_close_ts[("BTC", "1h")], t0 + 3 * 3600)
+                    self.assertNotIn(("BTC", "4h"), orch._last_processed_close_ts)
+                    self.assertNotIn("1h", orch._latest_advice.get("BTC", {}))
+                    self.assertIn("BTC", orch._pending_simultaneous_batches)
+                    self.assertEqual(orch._pending_simultaneous_batches["BTC"][0], t4)
+
+                    # Now 4h recovers with deep history older than 1h's oldest bar -> retry at T+4h succeeds for BOTH!
+                    state["4h_ready"] = True
+                    res = await orch._process_asset_close("BTC", ["1h", "4h"], target_close_ts=t4)
+                    self.assertEqual(orch._last_processed_close_ts[("BTC", "1h")], t4)
+                    self.assertEqual(orch._last_processed_close_ts[("BTC", "4h")], t4)
+                    self.assertIsNotNone(res.get("1h"))
+                    self.assertIsNotNone(res.get("4h"))
+                    self.assertIsNotNone(res["1h"].mtf_agreement)
+                    self.assertNotIn("BTC", orch._pending_simultaneous_batches)
+                finally:
+                    CONFIG["assets"] = orig_assets
+                    asyncio.sleep = orig_sleep
+
+        asyncio.run(_run())
+
+    def test_major1_missing_target_t4_still_processes_earlier_ready_1h_bars_for_fill_and_sl(self):
+        """Major 1: When 4h is missing at T+4h, earlier ready 1h bars (T+1h fill, T+2h SL, T+3h) are processed immediately on first poll."""
+        from engine import IndicatorOrchestrator, SignalOutcomeTracker, TrackStatus, TradeAdvice
+
+        t0 = 1700006400
+        t4 = t0 + 4 * 3600
+
+        async def _run():
+            with tempfile.TemporaryDirectory() as tmp_dir:
+                orch = IndicatorOrchestrator()
+                tracker = SignalOutcomeTracker(db_path=os.path.join(tmp_dir, "r12_m1.db"))
+                orch.outcome_tracker = tracker
+                buf_1h = CircularBuffer(300, "BTC", "1h")
+                buf_4h = CircularBuffer(300, "BTC", "4h")
+                for i in range(59):
+                    buf_1h.push(Candle(ts=t0 - (59 - i) * 3600, open=100, high=101, low=99, close=100))
+                    buf_4h.push(Candle(ts=t0 - (59 - i) * 14400, open=100, high=101, low=99, close=100))
+                buf_1h.push(Candle(ts=t0, open=100, high=101, low=99, close=100))
+                buf_4h.push(Candle(ts=t0, open=100, high=101, low=99, close=100))
+                orch._bufs["BTC"] = {"1h": buf_1h, "4h": buf_4h}
+                orch._last_processed_close_ts[("BTC", "1h")] = t0
+                orch._last_processed_close_ts[("BTC", "4h")] = t0
+
+                # Market BUY created at T -> pending_entry (fills at T+1h open=100, SL=95 hit at T+2h low=90!)
+                adv = TradeAdvice(action="BUY", confidence="Cao", confidence_score=4, entry_type="now", entry_price=100.0, stop_loss=95.0, take_profit_1=120.0)
+                tracker.maybe_create_track("BTC", "1h", adv, candle_ts=t0)
+                self.assertEqual(tracker._active_tracks["BTC_1h"].status, TrackStatus.PENDING_ENTRY.value)
+
+                bars_1h = [
+                    Candle(ts=t0 + 3600, open=100, high=101, low=99, close=100),       # T+1h: fills entry!
+                    Candle(ts=t0 + 2 * 3600, open=99, high=100, low=90, close=92),    # T+2h: breaches SL=95!
+                    Candle(ts=t0 + 3 * 3600, open=92, high=94, low=91, close=93),     # T+3h: ready
+                    Candle(ts=t4, open=93, high=95, low=92, close=94),                # T+4h: needs 4h
+                ]
+                bars_4h_missing_t4 = [Candle(ts=t0, open=100, high=101, low=99, close=100)]
+
+                async def _mock_fetch(asset, cfg, tf, limit=5, observed_at_utc=None, start_ts_utc=None):
+                    return bars_1h if tf == "1h" else bars_4h_missing_t4
+                orch._fetch = _mock_fetch
+
+                # First poll with 4h missing at T+4h: T+1h..T+3h MUST process immediately (track CLOSED_SL at T+2h, checkpoint=T+3h),
+                # while T+4h stays deferred in _pending_simultaneous_batches!
+                await orch._process_asset_close("BTC", ["1h", "4h"], target_close_ts=t4)
+                self.assertEqual(orch._last_processed_close_ts[("BTC", "1h")], t0 + 3 * 3600)
+                self.assertIn("BTC", orch._pending_simultaneous_batches)
+                self.assertEqual(orch._pending_simultaneous_batches["BTC"][0], t4)
+                with tracker._get_connection() as c:
+                    row = c.execute("SELECT status, closed_at_ts FROM signal_tracks WHERE asset='BTC' ORDER BY created_at_ts ASC LIMIT 1").fetchone()
+                self.assertEqual(row["status"], TrackStatus.CLOSED_SL.value)
+                self.assertEqual(row["closed_at_ts"], t0 + 2 * 3600)
+
+        asyncio.run(_run())
+
+    def test_major2_startup_retry_suppresses_historical_discord_alert_then_dispatches_live_bar(self):
+        """Major 2: Retry of startup-observed T+4h suppresses historical Discord alert, while subsequent live bar T+5h dispatches normally."""
+        from engine import IndicatorOrchestrator, SignalOutcomeTracker, CONFIG
+
+        t0 = 1700006400
+        t4 = t0 + 4 * 3600
+        t5 = t0 + 5 * 3600
+        base_1h = [Candle(ts=t0 - (59 - i) * 3600, open=100.0, high=101.0, low=99.0, close=100.0) for i in range(59)]
+        bars_1h_startup = base_1h + [
+            Candle(ts=t0, open=100, high=101, low=99, close=100),
+            Candle(ts=t0 + 3600, open=100, high=101, low=99, close=100),
+            Candle(ts=t0 + 2 * 3600, open=100, high=101, low=99, close=100),
+            Candle(ts=t0 + 3 * 3600, open=100, high=101, low=99, close=100),
+            Candle(ts=t4, open=100, high=100.5, low=75, close=76),  # Historical BB_BREAKOUT_DOWN at T+4h!
+        ]
+        bars_1h_live = bars_1h_startup + [
+            Candle(ts=t5, open=76, high=135, low=75, close=134),    # Live BB_BREAKOUT_UP at T+5h!
+        ]
+        bars_4h_startup = [Candle(ts=t0 - (59 - i) * 14400, open=100.0, high=101.0, low=99.0, close=100.0) for i in range(59)] + [
+            Candle(ts=t0, open=100, high=101, low=99, close=100),
+        ]
+        bars_4h_recovered = bars_4h_startup + [
+            Candle(ts=t4, open=100, high=100.5, low=75, close=76),
+        ]
+
+        class _SpyNotifier:
+            def __init__(self):
+                self.sent = []
+            async def dispatch_signal(self, sig):
+                self.sent.append((sig.signal_type, sig.ts))
+
+        async def _run():
+            with tempfile.TemporaryDirectory() as tmp_dir:
+                orig_assets = CONFIG["assets"]
+                orig_sleep = asyncio.sleep
+                try:
+                    CONFIG["assets"] = {"BTC": {**orig_assets["BTC"], "timeframes": ["1h", "4h"]}}
+                    async def _no_sleep(_): return None
+                    asyncio.sleep = _no_sleep
+
+                    orch = IndicatorOrchestrator()
+                    orch.outcome_tracker = SignalOutcomeTracker(db_path=os.path.join(tmp_dir, "r12_m2.db"))
+                    spy = _SpyNotifier()
+                    orch._notifier = spy
+                    phase = {"step": "startup"}
+
+                    async def _mock_fetch(asset, cfg, tf, limit=300, observed_at_utc=None, start_ts_utc=None):
+                        if tf == "1h":
+                            return bars_1h_live if phase["step"] == "live" else bars_1h_startup
+                        return bars_4h_startup if phase["step"] == "startup" else bars_4h_recovered
+
+                    orch._fetch = _mock_fetch
+                    orch._effective_observed_ts = lambda cfg, now_ts=None: (t5 + 60) if phase["step"] == "live" else (t4 + 60)
+
+                    # 1) Startup observes T+4h on 1h without 4h -> holds T+4h in pending batch, zero alerts
+                    await orch._init_buffers()
+                    self.assertEqual(spy.sent, [])
+
+                    # 2) Retry resolves historical T+4h once 4h arrives -> records signal in history, ZERO Discord dispatch!
+                    phase["step"] = "retry"
+                    await orch._process_asset_close("BTC", ["1h", "4h"], target_close_ts=t4)
+                    await orig_sleep(0)
+                    self.assertEqual(spy.sent, [])
+                    hist_sigs = [(s["signal_type"], s["ts"]) for s in orch._recent_signals_by_stream.get(("BTC", "1h"), [])]
+                    self.assertTrue(any(st == "BB_BREAKOUT_DOWN" and ts == t4 for st, ts in hist_sigs))
+
+                    # 3) Live bar T+5h (> startup cutoff) -> dispatches Discord alert normally!
+                    phase["step"] = "live"
+                    await orch._process_asset_close("BTC", ["1h"], target_close_ts=t5)
+                    await orig_sleep(0)
+                    self.assertTrue(any(ts == t5 for _, ts in spy.sent))
+                finally:
+                    CONFIG["assets"] = orig_assets
+                    asyncio.sleep = orig_sleep
+
+        asyncio.run(_run())
+
+
 if __name__ == "__main__":
     unittest.main()
 
