@@ -1,9 +1,9 @@
 # Hosting Indicator Engine
 
 **Low-Resource Quant Signal Service & Web Dashboard** — Python 3.11 | asyncio | aiohttp  
-Tài sản: BTC/USDT · ETH/USDT · XAU/USD (Gold) · Dầu thô (USO ETF Proxy) | Khung thời gian: `1h` · `4h`  
-Tín hiệu: EMA Cross · RSI OB/OS · Bollinger Bands · ATR Volatility Spike  
-Giao diện: **Web UI Dashboard (Dark Mode)** · Live Console · **Discord Webhook** *(Cảnh báo chính)* · Telegram Bot *(Legacy/Tùy chọn)*
+Tài sản: BTC/USDT · ETH/USDT · XAU/USD (Gold) · Dầu thô (USO ETF Proxy) | Khung thời gian: `1h` · `4h`
+Tín hiệu: EMA Cross · RSI OB/OS · Bollinger Bands · ATR Volatility Spike
+Giao diện: **Web UI Dashboard (Dark Mode)** · Live Console · **Discord Webhook** *(Kênh cảnh báo chính; tự chuyển sang Console khi chưa cấu hình)*
 
 ---
 
@@ -33,7 +33,7 @@ Binance REST  ──────► BTC 1h / 4h (300 nến) ──┐           
 TwelveData    ──────► XAU 1h / 4h (300 nến) ──┼─► IndicatorEngine (RSI/EMA/BB/ATR)├─► REST API (/api/snapshot)
                       OIL 1h / 4h (300 nến) ──┘        │                       ├─► Live Console Log (Stdout)
                                                        ▼                       │
-                                                  RuleEngine (Phát tín hiệu) ──┴─► Discord Webhook (Chính) / Telegram (Legacy)
+                                                  RuleEngine (Phát tín hiệu) ──┴─► Discord Webhook (hoặc Console Mode)
                                                        │
                                                        └─► state.json + SQLite signal_tracker.db (./data/)
 ```
@@ -54,8 +54,8 @@ Trước khi deploy, bạn cần chuẩn bị:
 - [x] **Tài khoản Botkeep** tại [botkeep.cloud/app](https://botkeep.cloud/app)
 - [x] **Tài khoản GitHub** đã fork hoặc push repository này lên branch `main`
 - [x] **TwelveData API Key** *(Bắt buộc cho Vàng & Dầu)*: Đăng ký miễn phí tại [twelvedata.com](https://twelvedata.com) (800 req/ngày miễn phí).
-- [ ] **Discord Webhook URL (`DISCORD_WEBHOOK_URL`)** *(Khuyến nghị cho cảnh báo realtime)*: Tạo Webhook trong cài đặt kênh Discord (`https://discord.com/api/webhooks/<id>/<token>`). Nếu bỏ trống, engine vẫn chạy bình thường 100% ở chế độ **Web UI & Console log**.
-- [ ] **Telegram Bot Token & Chat ID** *(Legacy / Tùy chọn)*: Chỉ giữ lại để tương thích ngược; kênh cảnh báo chính của `run()` là **Discord Webhook**.
+- [ ] **Discord Webhook URL (`DISCORD_WEBHOOK_URL`)** *(Khuyến nghị cho cảnh báo realtime)*: Tạo Webhook trong cài đặt kênh Discord (`https://discord.com/api/webhooks/<id>/<token>`). Khi bỏ trống, dịch vụ tự động vận hành ở chế độ **Web UI & Console Mode**.
+- *(Ghi chú tương thích)*: Các biến môi trường `TG_BOT_TOKEN` / `TG_CHAT_ID` chỉ được giữ lại cho tương thích cấu hình cũ; luồng vận hành `run()` gửi cảnh báo qua **Discord Webhook** (hoặc **Console** khi chưa cấu hình).
 
 ---
 
@@ -135,8 +135,8 @@ Trong giao diện quản lý server trên Botkeep, vào mục **Settings → Env
 | `DISCORD_WEBHOOK_URL` | *Khuyến nghị* | `https://discord.com/api/webhooks/123456/token...` | Kênh cảnh báo chính (Discord Webhook). Bỏ trống nếu chỉ dùng Web UI & Console |
 | `ADMIN_TOKEN` | *Khuyến nghị* | `chuoi-ngau-nhien-toi-thieu-32-ky-tu` | Bearer token bảo vệ API `POST /api/config` |
 | `SERVER_PORT` | Tự động | *Botkeep tự cấp* | Botkeep tự gán port; engine tự động nhận diện |
-| `TG_BOT_TOKEN` | *Legacy / Tùy chọn* | `123456:AAxxxx...` | Tương thích ngược Telegram (không cần thiết khi dùng Discord) |
-| `TG_CHAT_ID` | *Legacy / Tùy chọn* | `-100123456789` | Tương thích ngược Telegram |
+| `TG_BOT_TOKEN` | *Tương thích cũ* | `123456:AAxxxx...` | Chỉ giữ để tương thích cấu hình cũ; `run()` không dùng làm kênh cảnh báo |
+| `TG_CHAT_ID` | *Tương thích cũ* | `-100123456789` | Chỉ giữ để tương thích cấu hình cũ; `run()` không dùng làm kênh cảnh báo |
 
 > 💡 **Mẹo:** Nếu bạn để trống `DISCORD_WEBHOOK_URL`, engine tự động chuyển sang chế độ **Web UI & Console Mode**, không phát sinh bất kỳ lỗi kết nối nào!
 

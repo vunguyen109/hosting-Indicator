@@ -6186,6 +6186,110 @@ class TestRound15AuditFixes(unittest.TestCase):
             self.assertAlmostEqual(res_back.actual_entry, 102.0, places=2)
 
 
+class TestRound16AuditFixes(unittest.TestCase):
+    """Regression suite for Round 15 Audit findings (2 Majors)."""
+
+    def test_major1_buffer_with_60_plus_bars_merges_missing_internal_bar_and_matches_full_snapshot(self):
+        """Major 1: When 1h buffer already has 60 bars missing T-2h and joint poll returns T-2h in 5-bar window, buffer merges T-2h and matches full-history EMA50 & ATR at T."""
+        from engine import IndicatorOrchestrator, SignalOutcomeTracker, CONFIG
+
+        t0 = 1700006400  # Simultaneous 1h/4h close T
+        # Full 62-bar 1h history up to T, with a distinct spike bar at T-2h so missing it changes EMA50 & ATR sharply!
+        full_1h = []
+        for i in range(62):
+            ts_i = t0 - (61 - i) * 3600
+            if ts_i == t0 - 2 * 3600:
+                full_1h.append(Candle(ts=ts_i, open=100.0, high=180.0, low=99.0, close=175.0))
+            else:
+                full_1h.append(Candle(ts=ts_i, open=100.0, high=101.0, low=99.0, close=100.0))
+
+        full_4h = [
+            Candle(ts=t0 - (60 - i) * 14400, open=100.0, high=101.0, low=99.0, close=100.0)
+            for i in range(61)
+        ]
+
+        # Startup 1h has 60 bars (T-61h .. T-1h) MISSING T-2h!
+        startup_1h_missing_t_minus_2 = [c for c in full_1h[:-1] if c.ts != t0 - 2 * 3600]
+        self.assertEqual(len(startup_1h_missing_t_minus_2), 60)
+        startup_4h = full_4h[:-1]
+
+        async def _run():
+            with tempfile.TemporaryDirectory() as tmp_dir:
+                orig_assets = CONFIG["assets"]
+                orig_sleep = asyncio.sleep
+                try:
+                    CONFIG["assets"] = {"BTC": {**orig_assets["BTC"], "timeframes": ["1h", "4h"]}}
+                    async def _no_sleep(_): return None
+                    asyncio.sleep = _no_sleep
+
+                    # Reference orchestrator with COMPLETE 1h history from startup
+                    orch_ref = IndicatorOrchestrator()
+                    orch_ref.outcome_tracker = SignalOutcomeTracker(db_path=os.path.join(tmp_dir, "r16_ref.db"))
+                    phase_ref = {"poll": False}
+                    async def _fetch_ref(asset, cfg, tf, limit=5, observed_at_utc=None, start_ts_utc=None):
+                        if tf == "1h":
+                            return (full_1h if phase_ref["poll"] else full_1h[:-1])[-limit:]
+                        return (full_4h if phase_ref["poll"] else startup_4h)[-limit:]
+                    orch_ref._fetch = _fetch_ref
+                    orch_ref._effective_observed_ts = lambda cfg, now_ts=None: (t0 + 60) if phase_ref["poll"] else (t0 - 3500)
+                    await orch_ref._init_buffers()
+                    phase_ref["poll"] = True
+                    await orch_ref._process_asset_close("BTC", ["1h", "4h"], target_close_ts=t0)
+                    ref_ind = orch_ref._latest_indicators["BTC"]["1h"]
+
+                    # Test orchestrator starting with 60 bars missing T-2h, then receiving T-2h inside 5-bar poll window!
+                    orch_gap = IndicatorOrchestrator()
+                    orch_gap.outcome_tracker = SignalOutcomeTracker(db_path=os.path.join(tmp_dir, "r16_gap.db"))
+                    phase_gap = {"poll": False}
+                    async def _fetch_gap(asset, cfg, tf, limit=5, observed_at_utc=None, start_ts_utc=None):
+                        if tf == "1h":
+                            return (full_1h[-limit:] if phase_gap["poll"] else startup_1h_missing_t_minus_2[-limit:])
+                        return (full_4h if phase_gap["poll"] else startup_4h)[-limit:]
+                    orch_gap._fetch = _fetch_gap
+                    orch_gap._effective_observed_ts = lambda cfg, now_ts=None: (t0 + 60) if phase_gap["poll"] else (t0 - 3500)
+                    await orch_gap._init_buffers()
+                    self.assertEqual(len(orch_gap._bufs["BTC"]["1h"]), 60)
+                    self.assertNotIn(t0 - 2 * 3600, [c.ts for c in orch_gap._bufs["BTC"]["1h"]._buf])
+
+                    phase_gap["poll"] = True
+                    await orch_gap._process_asset_close("BTC", ["1h", "4h"], target_close_ts=t0)
+                    gap_ind = orch_gap._latest_indicators["BTC"]["1h"]
+
+                    self.assertIn(t0 - 2 * 3600, [c.ts for c in orch_gap._bufs["BTC"]["1h"]._buf])
+                    self.assertAlmostEqual(gap_ind["ema_slow"], ref_ind["ema_slow"], places=4)
+                    self.assertAlmostEqual(gap_ind["atr"], ref_ind["atr"], places=4)
+                finally:
+                    CONFIG["assets"] = orig_assets
+                    asyncio.sleep = orig_sleep
+
+        asyncio.run(_run())
+
+    def test_major2_cooldown_suppressed_signals_never_accumulate_in_retry_queue_over_1000_bars(self):
+        """Major 2: Over 1000 bars with real console DiscordNotifier & default cooldown blocking 2nd signal per bar, retry queue stays empty (0) instead of leaking 1000 entries."""
+        from engine import IndicatorOrchestrator, DiscordNotifier, Signal
+
+        async def _run():
+            orch = IndicatorOrchestrator()
+            # Real DiscordNotifier in console mode with default 15-min cooldown
+            orch._notifier = DiscordNotifier("")
+
+            base_ts = 1700000000
+            for i in range(1000):
+                ts_i = base_ts + i * 3600
+                # Two signals on the same bar/stream -> 1st delivered, 2nd suppressed by stream cooldown!
+                s1 = Signal(asset="BTC", timeframe="1h", signal_type="BB_BREAKOUT_UP", message="sig1", price=100.0, ts=ts_i)
+                s2 = Signal(asset="BTC", timeframe="1h", signal_type="ATR_SPIKE", message="sig2", price=100.0, ts=ts_i)
+                await orch._dispatch_signal_once(s1, ("BTC", "1h", s1.signal_type, ts_i))
+                await orch._dispatch_signal_once(s2, ("BTC", "1h", s2.signal_type, ts_i))
+                orch._prune_retry_queue_for_stream("BTC", "1h", ts_i)
+
+            # Policy-suppressed signals MUST NOT accumulate in retry queue!
+            self.assertEqual(len(orch._pending_retry_by_candle), 0)
+            self.assertLessEqual(len(orch._notifier.alert_history), 200)
+
+        asyncio.run(_run())
+
+
 if __name__ == "__main__":
     unittest.main()
 

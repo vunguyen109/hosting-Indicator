@@ -4039,10 +4039,26 @@ class DiscordNotifier:
             return "cooldown"
         return None
 
+    def _record_outcome(self, sig: Signal, outcome: str) -> None:
+        if not hasattr(self, "_last_outcome_by_key"):
+            self._last_outcome_by_key: dict[tuple[str, str, str, int], str] = {}
+        k = (sig.asset, sig.timeframe, sig.signal_type, int(getattr(sig, "ts", 0)))
+        self._last_outcome_by_key[k] = outcome
+        if len(self._last_outcome_by_key) > 2000:
+            oldest = next(iter(self._last_outcome_by_key))
+            self._last_outcome_by_key.pop(oldest, None)
+
+    def get_last_outcome(self, sig: Signal) -> Optional[str]:
+        outcomes = getattr(self, "_last_outcome_by_key", None)
+        if not outcomes:
+            return None
+        return outcomes.get((sig.asset, sig.timeframe, sig.signal_type, int(getattr(sig, "ts", 0))))
+
     async def dispatch_signal(self, sig: Signal, now_ts: Optional[float] = None) -> bool:
         ts_now = time.time() if now_ts is None else float(now_ts)
         reason = self._is_suppressed(sig, ts_now)
         if reason is not None:
+            self._record_outcome(sig, "suppressed")
             logger.debug(
                 f"[DiscordNotifier] Suppressed {sig.asset} {sig.timeframe} {sig.signal_type} ({reason})"
             )
@@ -4055,6 +4071,7 @@ class DiscordNotifier:
             logger.info(f">> [SIGNAL DETECTED] [{sig.asset} {sig.timeframe}] {sig.signal_type} @ {sig.price:.4f}")
             self._last_sent_by_key[dedup_key] = ts_now
             self._last_sent_by_stream[stream_key] = ts_now
+            self._record_outcome(sig, "delivered")
             self.alert_history.appendleft({
                 "asset": sig.asset,
                 "timeframe": sig.timeframe,
@@ -4074,6 +4091,7 @@ class DiscordNotifier:
             if ok:
                 self._last_sent_by_key[dedup_key] = ts_now
                 self._last_sent_by_stream[stream_key] = ts_now
+            self._record_outcome(sig, "delivered" if ok else "failed")
             self.alert_history.appendleft({
                 "asset": sig.asset,
                 "timeframe": sig.timeframe,
@@ -7727,7 +7745,7 @@ class IndicatorOrchestrator:
         self._last_processed_close_ts: dict[tuple[str, str], int]   = {}
         self._startup_history_cutoff_ts: dict[tuple[str, str], int] = {}
         self._delivered_signal_keys: dict[tuple[str, str, str, int], bool] = {}
-        self._pending_retry_signals: dict[tuple[str, str, str, int], Signal] = {}
+        self._pending_retry_by_candle: dict[tuple[str, str, int], dict[str, Signal]] = {}
         self._pending_simultaneous_batches: dict[str, tuple[int, list[str], int, float]] = {}
         self._pending_batch_retry_seconds: float = 5.0
         self._pending_batch_max_attempts: int = 6
@@ -7977,20 +7995,17 @@ class IndicatorOrchestrator:
     def _merge_historical_into_buffer(buf: CircularBuffer, historical_bars: list[Candle]) -> bool:
         """
         WP-3: Merge all confirmed historical bars chronologically by timestamp into `buf`
-        (including bars earlier than buffer bottom OR filling internal holes between bottom and top),
-        preserving newer entries on timestamp collision without emitting out-of-order warnings.
-        Returns True if buffer grew.
+        (works for ANY buffer length including >=60 or full maxlen=300, filling internal holes
+        or prepending older bars while preserving existing newer entries on timestamp collision).
+        Returns True if the retained buffer window's timestamps changed.
         """
         if not historical_bars:
             return False
-        prev_len = len(buf)
-        if prev_len == 0:
+        prev_ts_tuple = tuple(int(c.ts) for c in buf._buf)
+        if not prev_ts_tuple:
             for c in sorted(historical_bars, key=lambda x: int(x.ts)):
                 buf.push(c)
-            return len(buf) > prev_len
-        existing_ts = {int(c.ts) for c in buf._buf}
-        if not any(int(c.ts) not in existing_ts for c in historical_bars):
-            return False
+            return len(buf) > 0
         merged_by_ts: dict[int, Candle] = {int(c.ts): c for c in historical_bars}
         for c in buf._buf:
             merged_by_ts[int(c.ts)] = c
@@ -7998,9 +8013,12 @@ class IndicatorOrchestrator:
         maxlen = buf._buf.maxlen
         if maxlen is not None and len(ordered) > maxlen:
             ordered = ordered[-maxlen:]
+        new_ts_tuple = tuple(int(c.ts) for c in ordered)
+        if new_ts_tuple == prev_ts_tuple:
+            return False
         buf._buf.clear()
         buf._buf.extend(ordered)
-        return len(buf) > prev_len
+        return True
 
     def _seed_rules_from_buffer(self, asset: str, tf: str, buf: CircularBuffer, lookback_bars: int = 4) -> None:
         """
@@ -8197,8 +8215,7 @@ class IndicatorOrchestrator:
             synced_staged = self._trim_unpaired_shared_tail(asset, staged_to_push)
             for tf in cfg["timeframes"]:
                 buf = self._bufs[asset][tf]
-                for c in synced_staged.get(tf, []):
-                    self._push_if_not_older(buf, c)
+                self._merge_historical_into_buffer(buf, synced_staged.get(tf, []))
                 logger.info(f"  [{asset} {tf}] loaded {len(buf)} candles (hot-reload)")
                 if len(buf) > 0:
                     ind = _compute_indicators_with_zone(buf)
@@ -8389,22 +8406,56 @@ class IndicatorOrchestrator:
                 co_closing.append(tf)
         return co_closing
 
+    def _prune_retry_queue_for_stream(self, asset: str, tf: str, up_to_ts: int) -> None:
+        """Drop retry buckets for candles older than the advanced stream checkpoint so queue never grows unbounded."""
+        stale = [
+            k for k in self._pending_retry_by_candle
+            if k[0] == asset and k[1] == tf and k[2] < int(up_to_ts)
+        ]
+        for k in stale:
+            self._pending_retry_by_candle.pop(k, None)
+
     async def _dispatch_signal_once(self, sig: Signal, deliv_key: tuple[str, str, str, int]) -> None:
-        """Dispatch a signal to active notifier, recording delivery ONLY on success and keeping failed ones for retry."""
+        """
+        Dispatch a signal to active notifier:
+        - Delivered or intentionally policy-suppressed (cooldown/dedup/inflight) -> mark settled, do NOT retry.
+        - True transient delivery failure -> retain in bounded per-candle retry bucket for replay retry.
+        """
+        candle_key = (deliv_key[0], deliv_key[1], deliv_key[3])
+        sig_type = deliv_key[2]
+        outcome: Optional[str] = None
         try:
             if self._notifier is not None:
                 res = await self._notifier.dispatch_signal(sig)
+                if hasattr(self._notifier, "get_last_outcome"):
+                    outcome = self._notifier.get_last_outcome(sig)
             elif self._tg is not None:
                 res = await self._tg.dispatch_signal(sig)
             else:
                 return
-            if res is not False:
+            if res is not False or outcome == "suppressed":
                 self._delivered_signal_keys[deliv_key] = True
-                self._pending_retry_signals.pop(deliv_key, None)
                 if len(self._delivered_signal_keys) > 2000:
                     oldest_k = next(iter(self._delivered_signal_keys))
                     self._delivered_signal_keys.pop(oldest_k, None)
+                bucket = self._pending_retry_by_candle.get(candle_key)
+                if bucket is not None:
+                    bucket.pop(sig_type, None)
+                    if not bucket:
+                        self._pending_retry_by_candle.pop(candle_key, None)
+            else:
+                # True delivery failure -> retain for bounded per-candle replay retry
+                bucket = self._pending_retry_by_candle.setdefault(candle_key, {})
+                bucket[sig_type] = sig
+                if len(self._pending_retry_by_candle) > 200:
+                    oldest_c = next(iter(self._pending_retry_by_candle))
+                    self._pending_retry_by_candle.pop(oldest_c, None)
         except Exception as exc:
+            bucket = self._pending_retry_by_candle.setdefault(candle_key, {})
+            bucket[sig_type] = sig
+            if len(self._pending_retry_by_candle) > 200:
+                oldest_c = next(iter(self._pending_retry_by_candle))
+                self._pending_retry_by_candle.pop(oldest_c, None)
             logger.warning(f"[Notifier] Signal delivery failed for {deliv_key}: {redact(exc)}")
 
     def _evaluate_rules_for_candle(
@@ -8415,13 +8466,14 @@ class IndicatorOrchestrator:
         candle_ts: int,
         dispatch_alerts: bool = True,
     ) -> list[Signal]:
-        """Run RuleEngine.evaluate() in candle order, update per-stream signal history (deduped by type+ts), dispatch at most once per delivered signal, and retry previously failed deliveries on replay."""
+        """Run RuleEngine.evaluate() in candle order, update per-stream signal history (deduped by type+ts), dispatch at most once per settled signal, and retry only true failed deliveries for this candle in O(1)."""
         stream_q = self._recent_signals_by_stream.setdefault((asset, tf), deque(maxlen=50))
         existing_keys = {(s.get("signal_type"), s.get("ts")) for s in stream_q}
         sigs = self._rules.evaluate(ind)
-        dispatched_this_call: set[tuple[str, str, str, int]] = set()
+        dispatched_types: set[str] = set()
+        ts_int = int(candle_ts)
         for sig in sigs:
-            sig.ts = int(candle_ts)
+            sig.ts = ts_int
             if (sig.signal_type, sig.ts) not in existing_keys:
                 logger.info(f"  >> {sig.signal_type}")
                 sig_dict = sig.to_dict()
@@ -8429,23 +8481,20 @@ class IndicatorOrchestrator:
                 stream_q.appendleft(sig_dict)
                 existing_keys.add((sig.signal_type, sig.ts))
             if dispatch_alerts and (self._notifier is not None or self._tg is not None):
-                deliv_key = (asset, tf, sig.signal_type, sig.ts)
+                deliv_key = (asset, tf, sig.signal_type, ts_int)
                 if deliv_key not in self._delivered_signal_keys:
-                    self._pending_retry_signals[deliv_key] = sig
-                    dispatched_this_call.add(deliv_key)
+                    dispatched_types.add(sig.signal_type)
                     asyncio.create_task(self._dispatch_signal_once(sig, deliv_key))
-        # Retry any previously failed transition signals for this exact (asset, tf, candle_ts) on replay
+        # O(1) lookup: retry any previously failed delivery for this exact (asset, tf, candle_ts)
         if dispatch_alerts and (self._notifier is not None or self._tg is not None):
-            ts_int = int(candle_ts)
-            for p_key, p_sig in list(self._pending_retry_signals.items()):
-                if (
-                    p_key[0] == asset
-                    and p_key[1] == tf
-                    and p_key[3] == ts_int
-                    and p_key not in self._delivered_signal_keys
-                    and p_key not in dispatched_this_call
-                ):
-                    asyncio.create_task(self._dispatch_signal_once(p_sig, p_key))
+            candle_bucket = self._pending_retry_by_candle.get((asset, tf, ts_int))
+            if candle_bucket:
+                for p_type, p_sig in list(candle_bucket.items()):
+                    if p_type in dispatched_types:
+                        continue
+                    p_key = (asset, tf, p_type, ts_int)
+                    if p_key not in self._delivered_signal_keys:
+                        asyncio.create_task(self._dispatch_signal_once(p_sig, p_key))
         return sigs
 
     async def _process_asset_close(
@@ -8621,14 +8670,14 @@ class IndicatorOrchestrator:
                 older_bars = [c for c in to_push if int(c.ts) < boot_cutoff]
             else:
                 older_bars = [c for c in to_push if int(c.ts) <= last_proc] if new_closed else list(to_push)
-                if len(buf) < 60 and older_bars:
+                if older_bars:
                     if self._merge_historical_into_buffer(buf, older_bars) and len(buf) > 0:
                         ind_merged = _compute_indicators_with_zone(buf)
                         self._latest_indicators.setdefault(asset, {})[tf] = ind_merged
                         self._seed_rules_from_buffer(asset, tf, buf)
-                else:
-                    for c in older_bars:
-                        self._push_if_not_older(buf, c)
+                    else:
+                        for c in older_bars:
+                            self._push_if_not_older(buf, c)
 
             # Retry any previously failed advice insert BEFORE evaluating newer bars
             if self.outcome_tracker and tf in enabled_tfs:
@@ -8732,6 +8781,7 @@ class IndicatorOrchestrator:
                             halted_tfs.add(tf)
                             continue
                 self._last_processed_close_ts[(asset, tf)] = ts_step
+                self._prune_retry_queue_for_stream(asset, tf, ts_step)
 
         if target_deferred:
             return {}
