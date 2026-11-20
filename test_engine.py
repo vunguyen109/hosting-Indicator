@@ -4371,6 +4371,349 @@ class TestRound7AuditFixes(unittest.TestCase):
             self.assertIsNone(rw.tp1_hit_at_ts)
 
 
+class TestRound8AuditFixes(unittest.TestCase):
+    """Regression suite for Round 7 Audit findings (2 Blockers, 3 Majors)."""
+
+    def test_blocker1_simultaneous_long_batch_order_independent_for_both_1h_and_4h(self):
+        """Blocker 1: Simultaneous 1h/4h batch with 300 extra 1h bars after T yields identical 1h & 4h MTF decisions regardless of due_tfs order."""
+        from engine import IndicatorOrchestrator, SignalOutcomeTracker
+
+        t_base = 1700006400  # 1h & 4h simultaneous close boundary T
+
+        def _build_orch(db_path: str):
+            orch = IndicatorOrchestrator()
+            orch.outcome_tracker = SignalOutcomeTracker(db_path=db_path)
+            buf_1h = CircularBuffer(300, "BTC", "1h")
+            buf_4h = CircularBuffer(300, "BTC", "4h")
+            # Strong uptrend up to T so both 1h and 4h agree bullishly at T
+            for i in range(59):
+                p = 100.0 + i * 0.5
+                buf_1h.push(Candle(ts=t_base - (59 - i) * 3600, open=p - 0.2, high=p + 0.5, low=p - 0.5, close=p))
+                buf_4h.push(Candle(ts=t_base - (59 - i) * 14400, open=p - 0.2, high=p + 0.5, low=p - 0.5, close=p))
+            orch._bufs["BTC"] = {"1h": buf_1h, "4h": buf_4h}
+            orch._last_processed_close_ts[("BTC", "1h")] = t_base - 3600
+            orch._last_processed_close_ts[("BTC", "4h")] = t_base - 14400
+
+            bars_1h = [Candle(ts=t_base, open=129.5, high=131.0, low=129.0, close=130.5)] + [
+                Candle(ts=t_base + i * 3600, open=50.0, high=51.0, low=49.0, close=50.0)
+                for i in range(1, 305)
+            ]
+            bars_4h = [Candle(ts=t_base, open=129.5, high=131.0, low=129.0, close=130.5)]
+
+            async def _mock_fetch(asset, cfg, tf, limit=5, observed_at_utc=None, start_ts_utc=None):
+                src = bars_1h if tf == "1h" else bars_4h
+                if start_ts_utc is not None:
+                    return [c for c in src if c.ts > start_ts_utc][:limit]
+                return src[-limit:]
+
+            orch._fetch = _mock_fetch
+            return orch
+
+        async def _run():
+            with tempfile.TemporaryDirectory() as tmp_dir:
+                o_1h_first = _build_orch(os.path.join(tmp_dir, "o1.db"))
+                o_4h_first = _build_orch(os.path.join(tmp_dir, "o2.db"))
+
+                res_1h_first = await o_1h_first._process_asset_close("BTC", ["1h", "4h"], target_close_ts=t_base)
+                res_4h_first = await o_4h_first._process_asset_close("BTC", ["4h", "1h"], target_close_ts=t_base)
+
+                for tf in ("1h", "4h"):
+                    a1 = res_1h_first[tf]
+                    a2 = res_4h_first[tf]
+                    self.assertIsNotNone(a1)
+                    self.assertIsNotNone(a2)
+                    self.assertEqual(a1.action, a2.action)
+                    self.assertEqual(a1.confidence_score, a2.confidence_score)
+                    self.assertEqual(a1.mtf_agreement, a2.mtf_agreement)
+                    self.assertIsNotNone(a1.mtf_agreement)
+
+        asyncio.run(_run())
+
+    def test_blocker2_legacy_off_grid_xau_4h_suspect_tz_quarantined_and_stream_recovers(self):
+        """Blocker 2: Legacy XAU 4h track with off-grid 05:00 UTC checkpoint (UTC+7 host) is quarantined so canonical 00/04/08/12/16/20 UTC stream recovers."""
+        import sqlite3
+        import json as _json
+        import datetime as _dt
+        from engine import IndicatorOrchestrator, SignalOutcomeTracker, TrackStatus, CONFIG
+
+        # Legacy off-grid 05:00 UTC (12:00 UTC saved on UTC+7 host) on 2026-11-18
+        off_grid_ts = int(_dt.datetime(2026, 11, 18, 5, 0, 0, tzinfo=_dt.timezone.utc).timestamp())
+        # Canonical UTC 4h grid: 04:00, 08:00, 12:00, 16:00, 20:00 UTC
+        utc_04 = int(_dt.datetime(2026, 11, 18, 4, 0, 0, tzinfo=_dt.timezone.utc).timestamp())
+        utc_08 = int(_dt.datetime(2026, 11, 18, 8, 0, 0, tzinfo=_dt.timezone.utc).timestamp())
+        utc_12 = int(_dt.datetime(2026, 11, 18, 12, 0, 0, tzinfo=_dt.timezone.utc).timestamp())
+        utc_16 = int(_dt.datetime(2026, 11, 18, 16, 0, 0, tzinfo=_dt.timezone.utc).timestamp())
+        utc_20 = int(_dt.datetime(2026, 11, 18, 20, 0, 0, tzinfo=_dt.timezone.utc).timestamp())
+
+        async def _run():
+            with tempfile.TemporaryDirectory() as tmp_dir:
+                db_path = os.path.join(tmp_dir, "legacy_xau_4h.db")
+                conn = sqlite3.connect(db_path)
+                conn.execute("""
+                    CREATE TABLE signal_tracks (
+                        track_id TEXT PRIMARY KEY, created_at_ts INTEGER NOT NULL, asset TEXT NOT NULL,
+                        timeframe TEXT NOT NULL, direction TEXT NOT NULL, confidence TEXT NOT NULL,
+                        confidence_score INTEGER NOT NULL, status TEXT NOT NULL, entry_type TEXT NOT NULL,
+                        planned_entry REAL NOT NULL, actual_entry REAL, stop_loss REAL NOT NULL,
+                        tp1 REAL, tp2 REAL, tp3 REAL, realized_r REAL DEFAULT 0.0,
+                        realized_margin_pnl_pct REAL DEFAULT 0.0,
+                        entry_filled_at_ts INTEGER, closed_at_ts INTEGER, expiry_at_ts INTEGER NOT NULL,
+                        result_note TEXT, payload_json TEXT NOT NULL
+                    )
+                """)
+                payload = {
+                    "track_id": "legacy_xau_4h_offgrid",
+                    "created_at_ts": off_grid_ts - 14400,
+                    "created_at_str": "2026-11-18 01:00:00 UTC",
+                    "asset": "XAU",
+                    "timeframe": "4h",
+                    "direction": "BUY",
+                    "confidence": "Cao",
+                    "confidence_score": 4,
+                    "status": "open",
+                    "entry_type": "now",
+                    "planned_entry": 2000.0,
+                    "actual_entry": 2000.0,
+                    "entry_filled_at_ts": off_grid_ts,
+                    "stop_loss": 1990.0,
+                    "tp_levels": [{"label": "TP1", "price": 2030.0, "close_pct": 1.0, "margin_profit_pct": 5.0}],
+                    "initial_advice_validity": "fresh",
+                    "advice_reasoning": [],
+                    "expiry_at_ts": off_grid_ts + 18 * 14400,
+                    "result_note": "open",
+                }
+                conn.execute(
+                    "INSERT INTO signal_tracks VALUES ('legacy_xau_4h_offgrid', ?, 'XAU', '4h', 'BUY', 'Cao', 4, 'open', 'now', 2000.0, 2000.0, 1990.0, 2030.0, NULL, NULL, 0.0, 0.0, ?, NULL, ?, 'open', ?)",
+                    (off_grid_ts - 14400, off_grid_ts, off_grid_ts + 18 * 14400, _json.dumps(payload)),
+                )
+                conn.commit()
+                conn.close()
+
+                orch = IndicatorOrchestrator()
+                orch.outcome_tracker = SignalOutcomeTracker(db_path=db_path)
+
+                init_candles = [
+                    Candle(ts=utc_04, open=2000, high=2005, low=1998, close=2002),
+                    Candle(ts=utc_08, open=2002, high=2008, low=2000, close=2006),
+                    Candle(ts=utc_12, open=2006, high=2010, low=2003, close=2008),
+                    Candle(ts=utc_16, open=2008, high=2012, low=2005, close=2010),
+                ]
+                poll_candles = init_candles + [
+                    Candle(ts=utc_20, open=2010, high=2011, low=1980, close=1985),
+                ]
+                stage = {"poll": False}
+
+                async def mock_fetch(asset, cfg, tf, limit=300, observed_at_utc=None, start_ts_utc=None):
+                    if asset == "XAU" and tf == "4h":
+                        return poll_candles if stage["poll"] else init_candles
+                    return []
+
+                orch._fetch = mock_fetch
+                orch._effective_observed_ts = lambda cfg, now_ts=None: (utc_20 + 60) if stage["poll"] else (utc_16 + 60)
+
+                orig_assets = CONFIG["assets"]
+                orig_sleep = asyncio.sleep
+                try:
+                    CONFIG["assets"] = {"XAU": {**orig_assets["XAU"], "timeframes": ["4h"]}}
+                    async def _no_sleep(_):
+                        return None
+                    asyncio.sleep = _no_sleep
+                    await orch._init_buffers()
+                finally:
+                    CONFIG["assets"] = orig_assets
+                    asyncio.sleep = orig_sleep
+
+                # Off-grid suspect_tz track MUST be quarantined, buffer MUST NOT be empty, and checkpoint advances to utc_16!
+                self.assertEqual(len(orch._bufs["XAU"]["4h"]), 4)
+                self.assertEqual(orch._last_processed_close_ts[("XAU", "4h")], utc_16)
+                self.assertNotIn("XAU_4h", orch.outcome_tracker._active_tracks)
+                with orch.outcome_tracker._get_connection() as c:
+                    row = c.execute("SELECT status, data_quality FROM signal_tracks WHERE track_id='legacy_xau_4h_offgrid'").fetchone()
+                self.assertEqual(row["status"], TrackStatus.EXPIRED.value)
+                self.assertEqual(row["data_quality"], "suspect_tz")
+
+                # Subsequent live poll with 20:00 UTC bar succeeds normally
+                stage["poll"] = True
+                await orch._process_asset_close("XAU", ["4h"], target_close_ts=utc_20)
+                self.assertEqual(orch._last_processed_close_ts[("XAU", "4h")], utc_20)
+
+        asyncio.run(_run())
+
+    def test_major1_oil_schedule_and_filter_accurate_for_edt_and_est_without_iana_tzdata(self):
+        """Major 1: Even when ZoneInfo('America/New_York') raises ZoneInfoNotFoundError, OIL schedule & filter use exact EDT (UTC-4) and EST (UTC-5)."""
+        import datetime as _dt
+        import zoneinfo
+        from unittest.mock import patch
+        from engine import IndicatorOrchestrator, next_oil_nyse_poll_schedule
+
+        # Summer EDT: Mon 2026-06-01 -> 10:30 ET == 14:30 UTC (NOT 15:30 UTC!)
+        summer_open_poll = int(_dt.datetime(2026, 6, 1, 13, 0, 0, tzinfo=_dt.timezone.utc).timestamp())
+        summer_1430_utc = int(_dt.datetime(2026, 6, 1, 14, 30, 0, tzinfo=_dt.timezone.utc).timestamp())
+        summer_1530_utc = int(_dt.datetime(2026, 6, 1, 15, 30, 0, tzinfo=_dt.timezone.utc).timestamp())
+        summer_1630_utc = int(_dt.datetime(2026, 6, 1, 16, 30, 0, tzinfo=_dt.timezone.utc).timestamp())
+        # Previous regular session close: Fri 2026-05-29 16:30 EDT == 20:30 UTC
+        summer_prev_close = int(_dt.datetime(2026, 5, 29, 20, 30, 0, tzinfo=_dt.timezone.utc).timestamp())
+
+        # Winter EST: Wed 2026-11-18 -> 10:30 ET == 15:30 UTC
+        winter_open_poll = int(_dt.datetime(2026, 11, 18, 14, 0, 0, tzinfo=_dt.timezone.utc).timestamp())
+        winter_1530_utc = int(_dt.datetime(2026, 11, 18, 15, 30, 0, tzinfo=_dt.timezone.utc).timestamp())
+
+        with patch.object(zoneinfo, "ZoneInfo", side_effect=zoneinfo.ZoneInfoNotFoundError("no tzdata")):
+            _, nxt_summer, tfs_summer = next_oil_nyse_poll_schedule(["1h"], offset=20, now_ts=float(summer_open_poll))
+            self.assertEqual(nxt_summer, summer_1430_utc)
+            self.assertEqual(tfs_summer, ["1h"])
+
+            _, nxt_winter, tfs_winter = next_oil_nyse_poll_schedule(["1h"], offset=20, now_ts=float(winter_open_poll))
+            self.assertEqual(nxt_winter, winter_1530_utc)
+            self.assertEqual(tfs_winter, ["1h"])
+
+            orch = IndicatorOrchestrator()
+            summer_feed = [
+                Candle(ts=summer_1430_utc, open=70, high=71, low=69, close=70.5),
+                Candle(ts=summer_1530_utc, open=70.5, high=71.5, low=70, close=71),
+                Candle(ts=summer_1630_utc, open=71, high=72, low=70.5, close=71.5),
+            ]
+            _, new_closed = orch._filter_contiguous_candles("OIL", "1h", summer_feed, last_proc=summer_prev_close, obs_ts=summer_1630_utc + 60)
+            self.assertEqual([c.ts for c in new_closed], [summer_1430_utc, summer_1530_utc, summer_1630_utc])
+
+    def test_major2_legacy_partial_tp1_migration_restores_open_bars_elapsed_and_expires_at_72(self):
+        """Major 2: Migrating a legacy DB partial_tp1 track (filled at T, TP1 at bar 30) restores open_bars_elapsed=30 so bars 31..72 expire at bar 72."""
+        import sqlite3
+        import json as _json
+        from engine import SignalOutcomeTracker, TrackStatus
+
+        t_fill = 1700006400
+        t_tp1 = t_fill + 30 * 3600
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            db_path = os.path.join(tmp_dir, "legacy_partial.db")
+            conn = sqlite3.connect(db_path)
+            conn.execute("""
+                CREATE TABLE signal_tracks (
+                    track_id TEXT PRIMARY KEY, created_at_ts INTEGER NOT NULL, asset TEXT NOT NULL,
+                    timeframe TEXT NOT NULL, direction TEXT NOT NULL, confidence TEXT NOT NULL,
+                    confidence_score INTEGER NOT NULL, status TEXT NOT NULL, entry_type TEXT NOT NULL,
+                    planned_entry REAL NOT NULL, actual_entry REAL, stop_loss REAL NOT NULL,
+                    tp1 REAL, tp2 REAL, tp3 REAL, realized_r REAL DEFAULT 0.0,
+                    realized_margin_pnl_pct REAL DEFAULT 0.0,
+                    entry_filled_at_ts INTEGER, closed_at_ts INTEGER, expiry_at_ts INTEGER NOT NULL,
+                    result_note TEXT, payload_json TEXT NOT NULL
+                )
+            """)
+            payload = {
+                "track_id": "legacy_btc_partial",
+                "created_at_ts": t_fill - 3600,
+                "created_at_str": "2023-11-15 00:00:00 UTC",
+                "asset": "BTC",
+                "timeframe": "1h",
+                "direction": "BUY",
+                "confidence": "Cao",
+                "confidence_score": 4,
+                "status": "partial_tp1",
+                "entry_type": "now",
+                "planned_entry": 100.0,
+                "actual_entry": 100.0,
+                "entry_filled_at_ts": t_fill,
+                "tp1_hit_at_ts": t_tp1,
+                "stop_loss": 90.0,
+                "tp_levels": [
+                    {"label": "TP1", "price": 110.0, "close_pct": 0.5, "margin_profit_pct": 5.0},
+                    {"label": "TP2", "price": 130.0, "close_pct": 0.5, "margin_profit_pct": 10.0},
+                ],
+                "realized_r": 0.5,
+                "initial_advice_validity": "fresh",
+                "advice_reasoning": [],
+                "expiry_at_ts": t_fill + 72 * 3600,
+                "result_note": "partial_tp1",
+            }
+            conn.execute(
+                "INSERT INTO signal_tracks VALUES ('legacy_btc_partial', ?, 'BTC', '1h', 'BUY', 'Cao', 4, 'partial_tp1', 'now', 100.0, 100.0, 90.0, 110.0, 130.0, NULL, 0.5, 2.5, ?, NULL, ?, 'partial_tp1', ?)",
+                (t_fill - 3600, t_fill, t_fill + 72 * 3600, _json.dumps(payload)),
+            )
+            conn.commit()
+            conn.close()
+
+            tracker = SignalOutcomeTracker(db_path=db_path)
+            loaded = tracker._active_tracks["BTC_1h"]
+            self.assertEqual(loaded.open_bars_elapsed, 30)
+
+            # Replay bars 31..72 (42 flat bars that don't hit SL=90 or TP2=130) -> MUST expire at bar 72!
+            rem_bars = [
+                Candle(ts=t_fill + i * 3600, open=115.0, high=118.0, low=112.0, close=115.0)
+                for i in range(31, 73)
+            ]
+            tracker.backfill_active_tracks("BTC", "1h", rem_bars)
+            self.assertNotIn("BTC_1h", tracker._active_tracks)
+            with tracker._get_connection() as c:
+                row = c.execute("SELECT status, open_bars_elapsed, closed_at_ts FROM signal_tracks WHERE track_id='legacy_btc_partial'").fetchone()
+            self.assertEqual(row["status"], TrackStatus.EXPIRED.value)
+            self.assertEqual(row["open_bars_elapsed"], 72)
+            self.assertEqual(row["closed_at_ts"], t_fill + 72 * 3600)
+
+    def test_major3_discord_429_respects_retry_after_header_and_aborts_over_budget(self):
+        """Major 3: DiscordNotifier aborts >60s 429 without early retry, and falls back to Retry-After header when valid JSON omits retry_after."""
+        from unittest.mock import patch
+        from engine import DiscordNotifier
+
+        class _MockResp:
+            def __init__(self, status, body, headers=None):
+                self.status = status
+                self._body = body
+                self.headers = headers or {}
+            async def json(self, content_type=None):
+                return self._body
+            async def __aenter__(self):
+                return self
+            async def __aexit__(self, *args):
+                return False
+
+        class _MockSession:
+            closed = False
+            def __init__(self, responses):
+                self._responses = list(responses)
+                self.call_count = 0
+            def post(self, *args, **kwargs):
+                self.call_count += 1
+                return self._responses.pop(0)
+
+        async def _run():
+            # Case A: retry_after=64.57 (>60s budget) -> MUST NOT sleep 60s & retry early; abort immediately after 1 attempt!
+            sess_a = _MockSession([
+                _MockResp(429, {"message": "rate limited", "retry_after": 64.57}, {"Retry-After": "65"}),
+                _MockResp(204, {}),
+            ])
+            sleeps_a = []
+            async def _spy_sleep_a(s):
+                sleeps_a.append(s)
+
+            notifier_a = DiscordNotifier("https://discord.com/api/webhooks/123456789/valid_token_abc")
+            notifier_a._session = sess_a
+            with patch("engine.asyncio.sleep", side_effect=_spy_sleep_a):
+                ok_a = await notifier_a.send("hello", retries=3)
+            self.assertFalse(ok_a)
+            self.assertEqual(sess_a.call_count, 1)
+            self.assertEqual(sleeps_a, [])
+
+            # Case B: Valid JSON missing retry_after field + Retry-After: 5 header -> MUST sleep 5.0s (not 1.0s) and succeed on retry!
+            sess_b = _MockSession([
+                _MockResp(429, {"message": "You are being rate limited."}, {"Retry-After": "5"}),
+                _MockResp(204, {}),
+            ])
+            sleeps_b = []
+            async def _spy_sleep_b(s):
+                sleeps_b.append(s)
+
+            notifier_b = DiscordNotifier("https://discord.com/api/webhooks/123456789/valid_token_abc")
+            notifier_b._session = sess_b
+            with patch("engine.asyncio.sleep", side_effect=_spy_sleep_b):
+                ok_b = await notifier_b.send("hello", retries=3)
+            self.assertTrue(ok_b)
+            self.assertEqual(sess_b.call_count, 2)
+            self.assertEqual(sleeps_b, [5.0])
+
+        asyncio.run(_run())
+
+
 if __name__ == "__main__":
     unittest.main()
 

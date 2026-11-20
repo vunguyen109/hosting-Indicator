@@ -2425,6 +2425,38 @@ class SignalOutcomeTracker:
                         effective_sig_ts = _normalize_legacy_binance_ts(
                             a_name, tf_name, sql_sig_ts if sql_sig_ts is not None else p.get("signal_candle_ts")
                         )
+                        loaded_pending_bars = int(
+                            r["pending_bars_elapsed"]
+                            if "pending_bars_elapsed" in r.keys() and r["pending_bars_elapsed"] is not None
+                            else p.get("pending_bars_elapsed", 0)
+                        )
+                        loaded_open_bars = int(
+                            r["open_bars_elapsed"]
+                            if "open_bars_elapsed" in r.keys() and r["open_bars_elapsed"] is not None
+                            else p.get("open_bars_elapsed", 0)
+                        )
+                        eff_filled_ts = (
+                            r["entry_filled_at_ts"]
+                            if "entry_filled_at_ts" in r.keys() and r["entry_filled_at_ts"] is not None
+                            else p.get("entry_filled_at_ts")
+                        )
+                        if (
+                            p["status"] in (TrackStatus.OPEN.value, TrackStatus.PARTIAL_TP1.value, TrackStatus.PARTIAL_TP2.value)
+                            and loaded_open_bars == 0
+                            and eff_filled_ts is not None
+                            and int(safe_last_eval) > int(eff_filled_ts)
+                        ):
+                            loaded_open_bars = _count_session_bars_between(
+                                a_name, tf_name, int(eff_filled_ts), int(safe_last_eval)
+                            )
+                        elif (
+                            p["status"] == TrackStatus.PENDING_ENTRY.value
+                            and loaded_pending_bars == 0
+                            and int(safe_last_eval) > int(p["created_at_ts"])
+                        ):
+                            loaded_pending_bars = _count_session_bars_between(
+                                a_name, tf_name, int(p["created_at_ts"]), int(safe_last_eval)
+                            )
                         track = SignalTrack(
                             track_id=p["track_id"],
                             created_at_ts=p["created_at_ts"],
@@ -2438,7 +2470,7 @@ class SignalOutcomeTracker:
                             entry_type=p["entry_type"],
                             planned_entry=p["planned_entry"],
                             actual_entry=p.get("actual_entry"),
-                            entry_filled_at_ts=p.get("entry_filled_at_ts"),
+                            entry_filled_at_ts=eff_filled_ts,
                             stop_loss=p["stop_loss"],
                             tp_levels=p.get("tp_levels", []),
                             initial_advice_validity=p.get("initial_advice_validity", "fresh"),
@@ -2454,8 +2486,8 @@ class SignalOutcomeTracker:
                             result_note=p.get("result_note", ""),
                             signal_candle_ts=effective_sig_ts,
                             last_evaluated_candle_ts=safe_last_eval,
-                            pending_bars_elapsed=int(r["pending_bars_elapsed"] if "pending_bars_elapsed" in r.keys() and r["pending_bars_elapsed"] is not None else p.get("pending_bars_elapsed", 0)),
-                            open_bars_elapsed=int(r["open_bars_elapsed"] if "open_bars_elapsed" in r.keys() and r["open_bars_elapsed"] is not None else p.get("open_bars_elapsed", 0)),
+                            pending_bars_elapsed=loaded_pending_bars,
+                            open_bars_elapsed=loaded_open_bars,
                             data_quality=effective_dq,
                             same_bar_ambiguous=int(r["same_bar_ambiguous"] if "same_bar_ambiguous" in r.keys() and r["same_bar_ambiguous"] is not None else p.get("same_bar_ambiguous", 0)),
                             conservative_r=r["conservative_r"] if "conservative_r" in r.keys() and r["conservative_r"] is not None else p.get("conservative_r"),
@@ -2468,6 +2500,29 @@ class SignalOutcomeTracker:
             logger.info(f"[Tracker] Loaded {len(self._active_tracks)} active tracks from DB.")
         except Exception as exc:
             logger.error(f"[Tracker] Failed to load active tracks: {exc}")
+
+    def quarantine_suspect_tz_track(self, asset: str, timeframe: str, reason: str) -> bool:
+        """
+        WP-2/D1: Quarantine an active legacy suspect_tz track whose checkpoint is off the canonical UTC grid
+        so it never blocks historical backfill or live polling after restart.
+        """
+        key = f"{asset}_{timeframe}"
+        track = self._active_tracks.get(key)
+        if track is None or track.data_quality != "suspect_tz":
+            return False
+        track.status = TrackStatus.EXPIRED.value
+        track.closed_at_ts = int(track.last_evaluated_candle_ts or track.created_at_ts)
+        track.result_note = reason
+        try:
+            if not self._save_track(track):
+                return False
+            self._active_tracks.pop(key, None)
+            self._cached_metrics = None
+            logger.warning(f"[Tracker] Quarantined off-grid suspect_tz track {track.track_id[:8]} ({key}): {reason}")
+            return True
+        except Exception as exc:
+            logger.error(f"[Tracker] Failed to quarantine suspect_tz track {key}: {exc}")
+            return False
 
     def _save_track_status(self, track: SignalTrack, insert_or_ignore: bool = False) -> str:
         """
@@ -3873,22 +3928,37 @@ class DiscordNotifier:
                     if resp.status in (200, 204):
                         return True
                     if resp.status == 429:
-                        retry_after = 1.0
+                        retry_after: Optional[float] = None
                         try:
                             body_json = await resp.json(content_type=None)
                             if isinstance(body_json, dict) and body_json.get("retry_after") is not None:
-                                retry_after = float(body_json["retry_after"])
+                                cand = float(body_json["retry_after"])
+                                if math.isfinite(cand) and cand >= 0.0:
+                                    retry_after = cand
                         except Exception:
+                            pass
+                        if retry_after is None:
                             hdr_val = resp.headers.get("Retry-After")
-                            if hdr_val:
+                            if hdr_val is not None:
                                 try:
-                                    retry_after = float(hdr_val)
+                                    cand = float(hdr_val)
+                                    if math.isfinite(cand) and cand >= 0.0:
+                                        retry_after = cand
                                 except ValueError:
-                                    retry_after = 1.0
-                        retry_after = max(0.01, min(retry_after, 60.0))
-                        logger.warning(f"Discord Webhook HTTP 429 rate-limited; retrying after {retry_after:.2f}s")
+                                    pass
+                        if retry_after is None:
+                            retry_after = 1.0
+                        max_wait = float(getattr(self, "_max_retry_after_seconds", 60.0))
+                        if retry_after > max_wait:
+                            logger.warning(
+                                f"Discord Webhook HTTP 429 retry_after={retry_after:.2f}s exceeds budget ({max_wait:.1f}s); "
+                                f"aborting delivery without early retry."
+                            )
+                            return False
+                        wait_s = max(0.01, retry_after)
+                        logger.warning(f"Discord Webhook HTTP 429 rate-limited; retrying after {wait_s:.2f}s")
                         if attempt + 1 < retries:
-                            await asyncio.sleep(retry_after)
+                            await asyncio.sleep(wait_s)
                             continue
                         return False
                     logger.warning(f"Discord Webhook HTTP {resp.status} delivery failed.")
@@ -4448,13 +4518,115 @@ def _is_xau_weekend_closed_close_ts(close_ts_utc: int) -> bool:
     return False
 
 
+class _USEasternTZ(datetime.tzinfo):
+    """
+    Built-in US Eastern (America/New_York) tzinfo implementing official US DST rules
+    (Energy Policy Act of 2005: EDT UTC-4 from 2nd Sunday in March 02:00 EST to 1st Sunday in November 02:00 EDT;
+    EST UTC-5 otherwise). Used when OS IANA tzdata / pip tzdata package is unavailable.
+    """
+    _STD_OFFSET = datetime.timedelta(hours=-5)
+    _DST_OFFSET = datetime.timedelta(hours=-4)
+    _DST_DIFF = datetime.timedelta(hours=1)
+    _ZERO = datetime.timedelta(0)
+
+    @staticmethod
+    def _dst_bounds_utc(year: int) -> tuple[datetime.datetime, datetime.datetime]:
+        # 2nd Sunday in March 02:00 EST = 07:00 UTC
+        mar1 = datetime.date(year, 3, 1)
+        mar_sun2 = mar1 + datetime.timedelta(days=((6 - mar1.weekday()) % 7) + 7)
+        start_utc = datetime.datetime(mar_sun2.year, mar_sun2.month, mar_sun2.day, 7, 0, 0, tzinfo=datetime.timezone.utc)
+        # 1st Sunday in November 02:00 EDT = 06:00 UTC
+        nov1 = datetime.date(year, 11, 1)
+        nov_sun1 = nov1 + datetime.timedelta(days=(6 - nov1.weekday()) % 7)
+        end_utc = datetime.datetime(nov_sun1.year, nov_sun1.month, nov_sun1.day, 6, 0, 0, tzinfo=datetime.timezone.utc)
+        return start_utc, end_utc
+
+    def _is_dst(self, dt: Optional[datetime.datetime]) -> bool:
+        if dt is None:
+            return False
+        # Wall-clock evaluation: 2nd Sunday March 02:00 <= naive_wall < 1st Sunday Nov 02:00
+        mar1 = datetime.date(dt.year, 3, 1)
+        mar_sun2 = mar1 + datetime.timedelta(days=((6 - mar1.weekday()) % 7) + 7)
+        nov1 = datetime.date(dt.year, 11, 1)
+        nov_sun1 = nov1 + datetime.timedelta(days=(6 - nov1.weekday()) % 7)
+        dst_start = datetime.datetime(mar_sun2.year, mar_sun2.month, mar_sun2.day, 2, 0, 0)
+        dst_end = datetime.datetime(nov_sun1.year, nov_sun1.month, nov_sun1.day, 2, 0, 0)
+        naive = dt.replace(tzinfo=None)
+        if dst_start <= naive < dst_end:
+            # Handle fall-back ambiguous hour 01:00..02:00 via fold
+            if (dst_end - datetime.timedelta(hours=1)) <= naive < dst_end and getattr(dt, "fold", 0) == 1:
+                return False
+            return True
+        return False
+
+    def utcoffset(self, dt: Optional[datetime.datetime]) -> datetime.timedelta:
+        return self._DST_OFFSET if self._is_dst(dt) else self._STD_OFFSET
+
+    def dst(self, dt: Optional[datetime.datetime]) -> datetime.timedelta:
+        return self._DST_DIFF if self._is_dst(dt) else self._ZERO
+
+    def tzname(self, dt: Optional[datetime.datetime]) -> str:
+        return "EDT" if self._is_dst(dt) else "EST"
+
+    def fromutc(self, dt: datetime.datetime) -> datetime.datetime:
+        utc_dt = dt.replace(tzinfo=datetime.timezone.utc)
+        start_utc, end_utc = self._dst_bounds_utc(utc_dt.year)
+        if start_utc <= utc_dt < end_utc:
+            return (utc_dt + self._DST_OFFSET).replace(tzinfo=self)
+        res = (utc_dt + self._STD_OFFSET).replace(tzinfo=self)
+        # Set fold=1 during repeated 01:00..02:00 EST hour
+        if end_utc <= utc_dt < (end_utc + datetime.timedelta(hours=1)):
+            res = res.replace(fold=1)
+        return res
+
+
+_US_EASTERN_FALLBACK_TZ = _USEasternTZ()
+_NYSE_TZ_FALLBACK_WARNED = False
+
+
 def _get_nyse_tz() -> datetime.tzinfo:
-    """Return America/New_York tzinfo if available (stdlib zoneinfo), else fixed UTC-5 fallback."""
+    """Return America/New_York tzinfo via stdlib zoneinfo, or DST-aware _USEasternTZ if IANA tzdata is missing."""
+    global _NYSE_TZ_FALLBACK_WARNED
     try:
         from zoneinfo import ZoneInfo
         return ZoneInfo("America/New_York")
-    except Exception:
-        return datetime.timezone(datetime.timedelta(hours=-5))
+    except Exception as exc:
+        if not _NYSE_TZ_FALLBACK_WARNED:
+            _NYSE_TZ_FALLBACK_WARNED = True
+            logger.warning(
+                f"IANA tzdata unavailable for America/New_York ({type(exc).__name__}); "
+                f"falling back to built-in US Eastern DST rules (EST/EDT)."
+            )
+        return _US_EASTERN_FALLBACK_TZ
+
+
+def _count_session_bars_between(asset: str, tf: str, start_ts: int, end_ts: int) -> int:
+    """
+    D1/D3: Count actual closed trading session candles in (start_ts, end_ts] for migrating
+    legacy DB tracks that lacked open_bars_elapsed / pending_bars_elapsed counters.
+    """
+    s_ts = int(start_ts)
+    e_ts = int(end_ts)
+    if e_ts <= s_ts:
+        return 0
+    tf_sec = TF_SECONDS.get(tf, 3600)
+    if asset not in ("XAU", "OIL"):
+        return max(0, (e_ts - s_ts) // tf_sec)
+    count = 0
+    cur = s_ts
+    for _ in range(5000):
+        if asset == "XAU":
+            nxt = cur + tf_sec
+            while _is_xau_weekend_closed_close_ts(nxt):
+                nxt += tf_sec
+        else:
+            _, nxt, _ = next_oil_nyse_poll_schedule([tf], offset=0, now_ts=float(cur))
+            nxt = int(nxt)
+        if nxt <= cur or nxt > e_ts:
+            break
+        count += 1
+        cur = nxt
+    return count
 
 
 def _compute_candle_close_ts_utc(symbol: str, interval: str, open_ts_utc: int) -> int:
@@ -7632,6 +7804,7 @@ class IndicatorOrchestrator:
             return [], []
 
         anchor = int(last_proc)
+        anchor_from_suspect_track = False
         if anchor == 0 and self.outcome_tracker:
             active = self.outcome_tracker._active_tracks.get(f"{asset}_{tf}")
             if active is not None:
@@ -7640,10 +7813,34 @@ class IndicatorOrchestrator:
                     if active.last_evaluated_candle_ts is not None
                     else active.created_at_ts
                 )
+                anchor_from_suspect_track = (active.data_quality == "suspect_tz")
         if anchor > 0:
             to_push: list[Candle] = []
             contiguous_new: list[Candle] = []
             expected_ts = self._expected_next_session_close_ts(asset, tf, anchor)
+            if anchor_from_suspect_track and self.outcome_tracker:
+                # WP-2/D1/D2: Detect legacy off-grid suspect_tz checkpoint (e.g. XAU 4h saved at 05:00 UTC on UTC+7 host
+                # while canonical UTC feed is on 00/04/08/12/16/20 UTC). Quarantine it so stream recovers cleanly!
+                tf_sec = TF_SECONDS.get(tf, 3600)
+                matches_grid = any(int(c.ts) in (anchor, expected_ts) for c in closed_valid)
+                has_newer = any(int(c.ts) > anchor for c in closed_valid)
+                if not matches_grid and has_newer:
+                    is_off_grid = False
+                    if asset == "XAU":
+                        is_off_grid = (anchor % tf_sec != 0) and all(int(c.ts) % tf_sec == 0 for c in closed_valid)
+                    elif asset == "OIL":
+                        ny_tz = _get_nyse_tz()
+                        dt_a = datetime.datetime.fromtimestamp(anchor, tz=ny_tz)
+                        valid_times = _nyse_session_close_times_et(dt_a.date(), tf)
+                        is_off_grid = (dt_a.hour, dt_a.minute) not in valid_times or dt_a.second != 0
+                    if is_off_grid:
+                        self.outcome_tracker.quarantine_suspect_tz_track(
+                            asset,
+                            tf,
+                            reason="Cách ly tự động: checkpoint lịch sử lệch múi giờ (suspect_tz) không khớp lưới UTC chuẩn.",
+                        )
+                        new_closed = [c for c in closed_valid if int(c.ts) > int(last_proc)]
+                        return closed_valid, new_closed
             for c in closed_valid:
                 c_ts = int(c.ts)
                 if c_ts <= anchor:
@@ -8045,8 +8242,10 @@ class IndicatorOrchestrator:
                         full_bars = to_push if to_push else list(buf._buf)
                         self.outcome_tracker.backfill_active_tracks(asset, tf, full_bars)
 
-        # Phase 2: All due buffers & indicators are aligned at <= eval_ts -> evaluate rules, MTF advice, and tracker
+        # Phase 2A: All due buffers & indicators are aligned at <= eval_ts -> evaluate rules, MTF advice, and tracker
+        # at eval_candle (T) for EVERY due timeframe FIRST so MTF decisions at T are 100% order-independent!
         results: dict[str, Optional[TradeAdvice]] = {}
+        pending_after_bars: dict[str, list[Candle]] = {}
         enabled_tfs = CONFIG.get("TRACKER_ENABLED_TIMEFRAMES", ["1h", "4h"])
         for tf in due_tfs:
             if tf not in updated_tfs:
@@ -8121,9 +8320,21 @@ class IndicatorOrchestrator:
                         self._last_processed_close_ts[(asset, tf)] = prev_last_proc_map.get(tf, 0)
                         continue
                 self._last_processed_close_ts[(asset, tf)] = int(eval_candle.ts)
+            else:
+                self._last_processed_close_ts[(asset, tf)] = int(eval_candle.ts)
 
-                # Now push and evaluate any newer contiguous bars strictly after eval_candle (e.g. T+1h..T+350h) one by one
-                after_bars = [c for c in new_closed if int(c.ts) > int(eval_candle.ts)]
+            after_bars = [c for c in new_closed if int(c.ts) > int(eval_candle.ts)]
+            if after_bars:
+                pending_after_bars[tf] = after_bars
+
+        # Phase 2B: Now that ALL simultaneous timeframes have finalized decisions at T,
+        # push and evaluate any newer contiguous bars (> T) one by one.
+        for tf in due_tfs:
+            after_bars = pending_after_bars.get(tf)
+            if not after_bars:
+                continue
+            buf = self._bufs[asset][tf]
+            if self.outcome_tracker and tf in enabled_tfs:
                 for next_c in after_bars:
                     buf.push(next_c)
                     ind_next = _compute_indicators_as_of(buf, int(next_c.ts))
@@ -8151,13 +8362,12 @@ class IndicatorOrchestrator:
                             break
                     self._last_processed_close_ts[(asset, tf)] = int(next_c.ts)
             else:
-                after_bars = [c for c in new_closed if int(c.ts) > int(eval_candle.ts)]
                 for next_c in after_bars:
                     buf.push(next_c)
                     ind_next = _compute_indicators_as_of(buf, int(next_c.ts))
                     if ind_next is not None:
                         self._latest_indicators.setdefault(asset, {})[tf] = ind_next
-                self._last_processed_close_ts[(asset, tf)] = int(new_closed[-1].ts)
+                self._last_processed_close_ts[(asset, tf)] = int(after_bars[-1].ts)
         return results
 
     # ------------------------------------------------------------- per-candle

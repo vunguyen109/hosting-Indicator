@@ -1,34 +1,31 @@
-# REPORT (Executor — Round 7)
+# REPORT (Executor — Round 8)
 
 ## Đã làm
-Khắc phục triệt để toàn bộ **2 Blocker, 3 Major và 1 Minor** trong `handoff/AUDIT.md` (Round 6):
+Khắc phục triệt để toàn bộ **2 Blocker và 3 Major** trong `handoff/AUDIT.md` (Round 7):
 
 ### Khắc phục Blocker
-1. **D1/D2 — Phân trang Binance giữ đầu trang khi truyền `start_ts_utc` (`engine.py`: `BinanceFetcher.fetch_candles`, `IndicatorOrchestrator._fetch_from_checkpoint`)**:
-   - Trong `BinanceFetcher.fetch_candles()`: khi `start_ts_utc is not None`, trả về `candles[:limit]` (giữ nguyên nến đầu tiên `T+1h` của trang phân trang tiến) thay vì `candles[-limit:]`; khi `start_ts_utc is None`, vẫn giữ `candles[-limit:]` cho truy vấn gần nhất.
-   - Đã thêm regression test đi qua `BinanceFetcher` thực với HTTP mock đúng hợp đồng REST Binance (`startTime`, `limit=301`, 350 nến đã đóng qua 2 trang), xác nhận tải đủ toàn bộ 350 nến liên tiếp từ `T+1h` tới `T+350h`.
-2. **D1/D2/WP-3 — Replay toàn bộ chuỗi liên tiếp trước khi bị `CircularBuffer(300)` loại bỏ & đồng bộ snapshot đúng mốc `T` (`engine.py`: `IndicatorOrchestrator._process_asset_close`, `_init_buffers`, `reload_asset_buffers`)**:
-   - Trong Phase 1 của `_process_asset_close()`, chỉ đẩy các nến có `ts <= eval_ts` vào `buf` và tính `_compute_indicators_as_of(buf, eval_ts)` (bỏ hoàn toàn fallback sang `_compute_indicators_with_zone(buf)`), đảm bảo trong batch đồng thời `1h/4h` tại mốc đích `T` dù có 350 nến `1h` sau `T` thì snapshot `1h` truyền vào `decide()` vẫn đúng tại `T` (không nhìn trước tương lai).
-   - Trong Phase 2 của `_process_asset_close()`, ghép `prior_bars` từ cả `buf._buf` và toàn bộ danh sách `new_closed` (`ts < eval_candle.ts`) để replay đầy đủ vào `SignalOutcomeTracker.backfill_active_tracks()` kể cả khi vượt 300 nến (không bao giờ đánh rơi nến đầu `T+1h` chạm SL); sau đó mới đẩy và đánh giá tuần tự từng nến trong `after_bars` (`> T`).
-   - Tương tự trong `_init_buffers()` và `reload_asset_buffers()`: truyền toàn bộ danh sách `staged_to_push` đã lọc liên tục (không dùng `list(buf._buf)` bị cắt 300 nến) cho `backfill_active_tracks()`.
+1. **WP-3 — Tách Phase 2A / Phase 2B trong `_process_asset_close()` để quyết định MTF tại mốc đóng đồng thời `T` bất biến theo thứ tự `due_tfs` (`engine.py`: `IndicatorOrchestrator._process_asset_close`)**:
+   - **Phase 2A**: Đánh giá `eval_candle` tại mốc `T` (rules, `_compute_advice_for_asset(..., decision_ts_utc=T)`, `backfill_active_tracks(prior_bars)`, `process_closed_candle(eval_candle)`, `maybe_create_track(eval_candle)`) cho **tất cả** khung đến hạn trong `due_tfs` trước khi đẩy bất kỳ nến nào sau `T`.
+   - **Phase 2B**: Chỉ sau khi mọi khung đã chốt quyết định tại `T` mới đẩy và replay tuần tự `after_bars` (`> T`).
+   - Đã thêm regression test chạy cả 2 thứ tự `["1h", "4h"]` và `["4h", "1h"]` với 300 nến `1h` sau `T`, khẳng định cả quyết định `1h` lẫn `4h` (`action`, `confidence_score`, `mtf_agreement`) đều trùng khớp tuyệt đối.
+2. **WP-2/D1/D2 — Tự động cách ly track `suspect_tz` lệch lưới UTC sau restart để khôi phục backfill và live polling (`engine.py`: `SignalOutcomeTracker.quarantine_suspect_tz_track`, `IndicatorOrchestrator._filter_contiguous_candles`)**:
+   - Khi `_filter_contiguous_candles()` nhận feed UTC chuẩn từ nguồn và phát hiện `anchor` của track đang mở mang `data_quality == 'suspect_tz'` bị lệch lưới UTC (ví dụ XAU `4h` checkpoint `05:00 UTC` từ máy UTC+7 trong khi feed UTC chuẩn nằm trên lưới `00/04/08/12/16/20 UTC`, không khớp `anchor` hay `expected_ts`):
+     - Gọi `outcome_tracker.quarantine_suspect_tz_track()` chuyển track lệch múi giờ đó sang `status='expired'` (giữ nguyên `data_quality='suspect_tz'` trong SQLite, xóa khỏi `_active_tracks`).
+     - Khởi tạo stream sạch sẽ từ danh sách `closed_valid` chuẩn UTC để nạp đầy buffer và tiếp tục live polling.
+   - Đã thêm regression test migration hai lưới khác nhau (`05:00 UTC` trong DB cũ vs lưới `04/08/12/16/20 UTC` từ feed), xác nhận track bị cách ly đúng `suspect_tz`, buffer nạp đầy và poll nến `20:00 UTC` thành công.
 
 ### Khắc phục Major
-1. **D1/D2 — Dùng `_fetch_from_checkpoint(..., min_limit=300)` đồng nhất cho restart/hot-reload & hỗ trợ cửa sổ UTC (`start_date`/`end_date`) trong `TwelveDataFetcher` (`engine.py`: `TwelveDataFetcher.fetch_candles`, `_fetch`, `_fetch_from_checkpoint`, `_init_buffers`, `reload_asset_buffers`)**:
-   - `_init_buffers()` và `reload_asset_buffers()` gọi `_fetch_from_checkpoint(..., min_limit=300)` đọc trực tiếp `_oldest_checkpoint()` (từ `_last_processed_close_ts`, buffer và `outcome_tracker._active_tracks`), đảm bảo restart/hot-reload với track cách 350 nến vẫn backfill đủ lịch sử và nạp đầy buffer.
-   - `TwelveDataFetcher.fetch_candles()` nhận `start_ts_utc`, gửi `start_date` và `end_date` theo định dạng UTC (`%Y-%m-%d %H:%M:%S`) cùng `timezone="UTC"`, `order="ASC"`, và giữ đầu trang (`candles[:limit]`). `_fetch_from_checkpoint()` tiến cursor an toàn qua khoảng cuối tuần/ngày lễ cho TwelveData.
-   - Đã kiểm thử restart thực sự bằng instance `SignalOutcomeTracker(db_path)` mới nạp lại cùng SQLite DB + `IndicatorOrchestrator` mới chạy `_init_buffers()` qua 350 nến.
-2. **WP-2/D1/D2 — Lịch phiên NYSE đầy đủ ngày nghỉ lễ & phiên rút ngắn 13:00 ET cho OIL (`engine.py`: `_nyse_holidays`, `_nyse_early_close_dates`, `_nyse_session_close_times_et`, `next_oil_nyse_poll_schedule`, `_expected_next_session_close_ts`)**:
-   - Bổ sung lịch nghỉ lễ chính thức NYSE (New Year's Day, MLK Day, Washington's Birthday, Good Friday, Memorial Day, Juneteenth, Independence Day, Labor Day, Thanksgiving, Christmas) và các phiên đóng sớm 13:00 ET (Black Friday, July 3, Christmas Eve).
-   - Dùng chung `_nyse_session_close_times_et()` cho cả `next_oil_nyse_poll_schedule()` và `_expected_next_session_close_ts("OIL", ...)`.
-   - Đã thêm regression test xuyên qua Thanksgiving 2026 (`2026-11-26`), phiên rút ngắn Black Friday (`2026-11-27`, đóng `13:30 ET`) và phiên mở cửa Thứ Hai kế tiếp (`2026-11-30 10:30 ET`).
-3. **D3/D4 — Lệnh `limit` khớp trong nến xử lý TP tất định khi `candle.close` xác nhận TP sau fill (`engine.py`: `SignalOutcomeTracker.process_closed_candle`)**:
-   - Khi lệnh `limit` (`wait_pullback`) khớp trong thân nến (`not filled_at_open`) và không chạm SL:
-     - Nếu `candle.close` xác nhận vượt TP (`close >= tp1` cho BUY, `close <= tp1` cho SELL) → ghi nhận tất định các mức TP được `candle.close` xác nhận.
-     - Nếu chỉ râu nến (`high`/`low`) chạm TP còn `candle.close` không xác nhận → giữ nguyên chính sách chống look-ahead (defer sang nến kế tiếp).
-   - Đã thêm regression test cho cả BUY và SELL có TP sau fill được `close` xác nhận (đóng `CLOSED_TP3`, `tp1_hit_at_ts == candle.ts`, `realized_r == +2.0R`) và ca wick-only vẫn giữ `OPEN`.
-
-### Khắc phục Minor
-- Cập nhật tên hàm và phạm vi kiểm chứng trong `handoff/REPORT.md` và `test_engine.py` khớp hoàn toàn với mã nguồn (`_oldest_checkpoint()` đọc trực tiếp `outcome_tracker._active_tracks`; đổi tên test XAU Round 6 thành `test_major1_xau_midweek_late_sl_candle_not_skipped_on_consecutive_polls`; kiểm thử restart thực sự bằng tracker mới trong `TestRound7AuditFixes`).
+1. **WP-2/D1/D2 — Fallback múi giờ US Eastern hỗ trợ đầy đủ DST (`EDT`/`EST`) khi runtime thiếu IANA `tzdata` (`engine.py`: `_USEasternTZ`, `_get_nyse_tz`)**:
+   - Cài đặt `_USEasternTZ(datetime.tzinfo)` thuần Python theo đúng quy tắc DST Mỹ (EDT `UTC-4` từ Chủ Nhật thứ 2 tháng 3 `02:00 EST` đến Chủ Nhật đầu tháng 11 `02:00 EDT`; EST `UTC-5` phần còn lại).
+   - Khi `ZoneInfo("America/New_York")` không khả dụng, `_get_nyse_tz()` ghi `logger.warning` rõ ràng và chuyển sang `_USEasternTZ` thay vì `UTC-5` cố định.
+   - Đã thêm regression test mock `ZoneInfoNotFoundError` kiểm tra bằng mốc UTC cố định cho cả mùa hè **EDT** (`2026-06-01`, `10:30 ET == 14:30 UTC`) lẫn mùa đông **EST** (`2026-11-18`, `10:30 ET == 15:30 UTC`) trên cả `next_oil_nyse_poll_schedule()` và `_filter_contiguous_candles("OIL", "1h", ...)`.
+2. **D1/D3 — Khôi phục bộ đếm `open_bars_elapsed` / `pending_bars_elapsed` khi migrate DB schema cũ (`engine.py`: `_count_session_bars_between`, `SignalOutcomeTracker._load_active_tracks`)**:
+   - Trong `_load_active_tracks()`, nếu track ở trạng thái `open`/`partial_tp1`/`partial_tp2` có `open_bars_elapsed == 0` với `safe_last_eval > entry_filled_at_ts`, tự động khôi phục số nến giao dịch đã đóng giữa `entry_filled_at_ts` và `safe_last_eval` bằng `_count_session_bars_between()` (tính đúng theo lịch 24/7 cho BTC/ETH và lịch phiên cho XAU/OIL). Tương tự cho `pending_bars_elapsed`.
+   - Đã thêm regression test nâng cấp DB schema cũ có lệnh BTC `1h` `partial_tp1` (khớp tại `T`, TP1 tại nến 30), xác nhận `open_bars_elapsed == 30` sau khi load và replay nến `31..72` hết hạn đúng `EXPIRED` ở nến thứ 72.
+3. **WP-DISCORD — Xử lý chính xác HTTP `429` theo `retry_after` JSON / header `Retry-After` & không gửi lại sớm vượt ngân sách (`engine.py`: `DiscordNotifier.send`)**:
+   - Đọc `retry_after` hữu hạn (`>= 0`) từ JSON; nếu thiếu hoặc không hợp lệ (kể cả khi JSON parse thành công nhưng không có khóa `retry_after`), luôn dự phòng đọc header `Retry-After`, cuối cùng mới mặc định `1.0s`.
+   - Nếu `retry_after > _max_retry_after_seconds` (`60.0s`), ghi log cảnh báo và kết thúc lần gửi (`return False`) thay vì chờ `60s` rồi gửi lại sớm hơn thời điểm Discord cho phép.
+   - Đã thêm regression test cho cả ca `429` có `retry_after=64.57` (hủy ngay sau 1 request, không sleep) và ca JSON hợp lệ thiếu `retry_after` kèm header `Retry-After: 5` (chờ đúng `5.0s` và gửi thành công lần 2).
 
 ### Số liệu Q1 (Fixture UTC 6 nến `1h`, 2 lệnh BUY market, `ATR=2.0`)
 - Chính sách đóng cuối fixture đồng nhất: mark-to-market theo `close` của nến cuối với `status='expired'`:
@@ -48,8 +45,8 @@ Khắc phục triệt để toàn bộ **2 Blocker, 3 Major và 1 Minor** trong 
 
 ## Cách kiểm tra / lệnh đã chạy và kết quả
 1. **`python -m pytest -q`**:
-   - **`130 passed in 41.18s`** (0 failed, 0 skipped — bao gồm toàn bộ regression tests gốc + `TestWP2AndTrackerAndMTFAndDiscordAndQ1`, `TestRound2AuditFixes`, `TestRound3AuditFixes`, `TestRound4AuditFixes`, `TestRound5AuditFixes`, `TestRound6AuditFixes`, `TestRound7AuditFixes`).
-2. **`git status --porcelain`** (trước khi commit Round 7):
+   - **`135 passed in 43.73s`** (0 failed, 0 skipped — bao gồm toàn bộ regression tests gốc + `TestWP2AndTrackerAndMTFAndDiscordAndQ1`, `TestRound2AuditFixes`, `TestRound3AuditFixes`, `TestRound4AuditFixes`, `TestRound5AuditFixes`, `TestRound6AuditFixes`, `TestRound7AuditFixes`, `TestRound8AuditFixes`).
+2. **`git status --porcelain`** (trước khi commit Round 8):
    ```text
     M PROJECT_ARCHITECTURE.md
     M engine.py
@@ -57,13 +54,13 @@ Khắc phục triệt để toàn bộ **2 Blocker, 3 Major và 1 Minor** trong 
     M scripts/run_loop.sh
     M test_engine.py
    ```
-3. **`git diff --stat`** (trước khi commit Round 7):
+3. **`git diff --stat`** (trước khi commit Round 8):
    ```text
     PROJECT_ARCHITECTURE.md | 610 +++++++++++++++++++++---------------------------
-    engine.py               | 326 ++++++++++++++++++++------
+    engine.py               | 248 ++++++++++++++++++--
     handoff/TASK.md         | 110 ++++++++-
     scripts/run_loop.sh     |  19 +-
-    test_engine.py          | 331 +++++++++++++++++++++++++-
+    test_engine.py          | 343 +++++++++++++++++++++++++++
    ```
 
 ## Chưa làm / hạn chế / chưa test
