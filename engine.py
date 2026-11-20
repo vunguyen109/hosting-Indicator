@@ -2652,6 +2652,8 @@ class SignalOutcomeTracker:
         candle_ts: int,
     ) -> Optional[SignalTrack]:
         """Conditionally create a new SignalTrack if advice passes criteria."""
+        self._stream_create_status[(asset, timeframe)] = "skipped"
+        self._stream_write_failed[(asset, timeframe)] = False
         is_candidate = self.should_create_track(advice, asset, timeframe)
 
         # [OUTCOME_TRACKER_DEBUG] Prompt 1 / Check 1.6 — diagnostic only.
@@ -2938,13 +2940,22 @@ class SignalOutcomeTracker:
                 track.result_note = f"Đã khớp Entry tại {track.actual_entry:.4f}. Bắt đầu theo dõi TP/SL."
 
                 if not filled_at_open_this_bar:
-                    # Pure intrabar limit fill: intrabar sequence after fill is unknown -> defer TP/SL to next bar
-                    res = _commit_or_rollback(finish=False)
-                    if res is not None:
-                        logger.info(f"[Tracker] Track {track.track_id[:8]} filled Entry @ {track.actual_entry}")
-                    return res
-                # Market or gap-open limit fill happened deterministically at candle.open ->
-                # evaluate intrabar SL/TP on this fill bar immediately in Section 2 below!
+                    # Pure intrabar limit fill:
+                    # - If SL on the same side of planned_entry is breached (e.g. BUY open=102 -> entry=100 -> low=94 <= SL=95):
+                    #   * without TP1 hit -> deterministic CLOSED_SL on this bar (fall through to Section 2)
+                    #   * with TP1 also hit -> genuine intrabar ambiguity -> AMBIGUOUS (fall through to Section 2)
+                    # - If SL is NOT breached (e.g. BUY open=102, low=99, high=120): high may have occurred before fill -> stay OPEN
+                    sl_breached_after_limit = (
+                        (track.direction == "BUY" and candle.low <= track.stop_loss)
+                        or (track.direction == "SELL" and candle.high >= track.stop_loss)
+                    )
+                    if not sl_breached_after_limit:
+                        res = _commit_or_rollback(finish=False)
+                        if res is not None:
+                            logger.info(f"[Tracker] Track {track.track_id[:8]} filled Entry @ {track.actual_entry}")
+                        return res
+                    filled_at_open_this_bar = True  # reuse flag so open_bars_elapsed stays 0 while Section 2 evaluates SL/AMBIGUOUS
+                # Market / gap-open limit fill (or same-side SL breach after intrabar limit fill) -> evaluate in Section 2!
 
             else:
                 # D3: Expire pending track based on actual closed trading candles elapsed
@@ -3002,7 +3013,7 @@ class SignalOutcomeTracker:
                 rem_frac = max(0.0, 1.0 - pct1 - pct2)
 
             # D3/D4: Evaluate events at candle.open BEFORE intrabar high/low!
-            # If candle.open gaps past SL on an already-open position, stop-out happens deterministically at open (NOT ambiguous).
+            # 1) If candle.open gaps past SL on an already-open position -> deterministic CLOSED_SL at open (NOT ambiguous).
             open_breached_sl = (
                 (track.direction == "BUY" and float(candle.open) <= track.stop_loss)
                 or (track.direction == "SELL" and float(candle.open) >= track.stop_loss)
@@ -3016,6 +3027,72 @@ class SignalOutcomeTracker:
                 track.realized_r += sl_r * rem_frac
                 track.realized_margin_pnl_pct += margin_pnl_at_exit(sl_open_exit) * rem_frac
                 track.result_note = f"Gap mở cửa xuyên Stop Loss tại {sl_open_exit:.4f} ({track.realized_r:.2f}R)."
+                return _commit_or_rollback(finish=True)
+
+            # 2) If candle.open already reached/gapped past next TP target -> execute TP at open deterministically BEFORE high/low!
+            open_p = float(candle.open)
+            open_tp1 = (tp1_p is not None) and ((open_p >= tp1_p) if track.direction == "BUY" else (open_p <= tp1_p))
+            open_tp2 = (tp2_p is not None) and ((open_p >= tp2_p) if track.direction == "BUY" else (open_p <= tp2_p))
+            open_tp3 = (tp3_p is not None) and ((open_p >= tp3_p) if track.direction == "BUY" else (open_p <= tp3_p))
+            if track.status == TrackStatus.OPEN.value and open_tp1:
+                tp_exec = open_p
+                track.tp1_hit_at_ts = int(candle.ts)
+                track.realized_r += r_at_exit(tp_exec) * pct1
+                track.realized_margin_pnl_pct += margin_pnl_at_exit(tp_exec) * pct1
+                if max(0.0, 1.0 - pct1) <= 1e-9 or len(track.tp_levels) <= 1:
+                    track.status = TrackStatus.CLOSED_TP3.value
+                    track.closed_at_ts = int(candle.ts)
+                    track.result_note = f"Đạt toàn bộ mục tiêu TP1 ngay tại giá mở cửa {tp_exec:.4f}."
+                    return _commit_or_rollback(finish=True)
+                track.status = TrackStatus.PARTIAL_TP1.value
+                rem_frac = max(0.0, 1.0 - pct1)
+                if open_tp2:
+                    track.tp2_hit_at_ts = int(candle.ts)
+                    track.realized_r += r_at_exit(tp_exec) * pct2
+                    track.realized_margin_pnl_pct += margin_pnl_at_exit(tp_exec) * pct2
+                    if max(0.0, 1.0 - pct1 - pct2) <= 1e-9 or len(track.tp_levels) <= 2:
+                        track.status = TrackStatus.CLOSED_TP3.value
+                        track.closed_at_ts = int(candle.ts)
+                        track.result_note = f"Đạt toàn bộ TP1-TP2 ngay tại giá mở cửa {tp_exec:.4f}."
+                        return _commit_or_rollback(finish=True)
+                    track.status = TrackStatus.PARTIAL_TP2.value
+                    rem_frac = max(0.0, 1.0 - pct1 - pct2)
+                    if open_tp3:
+                        track.tp3_hit_at_ts = int(candle.ts)
+                        track.realized_r += r_at_exit(tp_exec) * pct3
+                        track.realized_margin_pnl_pct += margin_pnl_at_exit(tp_exec) * pct3
+                        track.status = TrackStatus.CLOSED_TP3.value
+                        track.closed_at_ts = int(candle.ts)
+                        track.result_note = f"Đạt toàn bộ TP1-TP3 ngay tại giá mở cửa {tp_exec:.4f}."
+                        return _commit_or_rollback(finish=True)
+            elif track.status == TrackStatus.PARTIAL_TP1.value and open_tp2:
+                tp_exec = open_p
+                track.tp2_hit_at_ts = int(candle.ts)
+                track.realized_r += r_at_exit(tp_exec) * pct2
+                track.realized_margin_pnl_pct += margin_pnl_at_exit(tp_exec) * pct2
+                if max(0.0, 1.0 - pct1 - pct2) <= 1e-9 or len(track.tp_levels) <= 2:
+                    track.status = TrackStatus.CLOSED_TP3.value
+                    track.closed_at_ts = int(candle.ts)
+                    track.result_note = f"Đạt toàn bộ TP2 ngay tại giá mở cửa {tp_exec:.4f}."
+                    return _commit_or_rollback(finish=True)
+                track.status = TrackStatus.PARTIAL_TP2.value
+                rem_frac = max(0.0, 1.0 - pct1 - pct2)
+                if open_tp3:
+                    track.tp3_hit_at_ts = int(candle.ts)
+                    track.realized_r += r_at_exit(tp_exec) * pct3
+                    track.realized_margin_pnl_pct += margin_pnl_at_exit(tp_exec) * pct3
+                    track.status = TrackStatus.CLOSED_TP3.value
+                    track.closed_at_ts = int(candle.ts)
+                    track.result_note = f"Đạt toàn bộ TP3 ngay tại giá mở cửa {tp_exec:.4f}."
+                    return _commit_or_rollback(finish=True)
+            elif track.status == TrackStatus.PARTIAL_TP2.value and open_tp3:
+                tp_exec = open_p
+                track.tp3_hit_at_ts = int(candle.ts)
+                track.realized_r += r_at_exit(tp_exec) * pct3
+                track.realized_margin_pnl_pct += margin_pnl_at_exit(tp_exec) * pct3
+                track.status = TrackStatus.CLOSED_TP3.value
+                track.closed_at_ts = int(candle.ts)
+                track.result_note = f"Đạt toàn bộ TP3 ngay tại giá mở cửa {tp_exec:.4f}."
                 return _commit_or_rollback(finish=True)
 
             if track.direction == "BUY":
@@ -4311,6 +4388,22 @@ class DiskWatchdog:
 # =============================================================================
 # SECTION 9: CANDLE-CLOSE SCHEDULER  (timer arithmetic)
 # =============================================================================
+
+def _is_xau_weekend_closed_close_ts(close_ts_utc: int) -> bool:
+    """
+    WP-2: Spot Metals (XAU/USD) are closed from Friday 22:00 UTC to Sunday 22:00 UTC.
+    A candle close timestamp falls in the weekend closure if close_ts_utc is in (Fri 22:00, Sun 22:00].
+    """
+    dt_utc = datetime.datetime.fromtimestamp(int(close_ts_utc), datetime.timezone.utc)
+    wd = dt_utc.weekday()  # Mon=0 .. Fri=4, Sat=5, Sun=6
+    if wd == 4:
+        return (dt_utc.hour > 22) or (dt_utc.hour == 22 and (dt_utc.minute > 0 or dt_utc.second > 0))
+    if wd == 5:
+        return True
+    if wd == 6:
+        return (dt_utc.hour < 22) or (dt_utc.hour == 22 and dt_utc.minute == 0 and dt_utc.second == 0)
+    return False
+
 
 def _get_nyse_tz() -> datetime.tzinfo:
     """Return America/New_York tzinfo if available (stdlib zoneinfo), else fixed UTC-5 fallback."""
@@ -7216,8 +7309,11 @@ class IndicatorOrchestrator:
         self._recent_signals:          deque[dict]                  = deque(maxlen=50)
         self._recent_signals_by_stream: dict[tuple[str, str], deque[dict]] = {}
         self._last_processed_close_ts: dict[tuple[str, str], int]   = {}
-        self._pending_simultaneous_batches: dict[str, tuple[int, list[str]]] = {}
+        self._pending_simultaneous_batches: dict[str, tuple[int, list[str], int, float]] = {}
         self._pending_batch_retry_seconds: float = 5.0
+        self._pending_batch_max_attempts: int = 6
+        self._pending_batch_ttl_seconds: float = 300.0
+        self._pending_advice_inserts: dict[tuple[str, str], tuple[int, TradeAdvice]] = {}
         self._latest_advice:           dict[str, dict[str, TradeAdvice]] = {}
         self.outcome_tracker:          Optional[SignalOutcomeTracker] = SignalOutcomeTracker(
             db_path=CONFIG.get("TRACKER_DB_PATH", os.path.join(BASE_DIR, "data", "signal_tracker.db")),
@@ -7349,6 +7445,62 @@ class IndicatorOrchestrator:
             return now - settle
         return now
 
+    def _filter_contiguous_candles(
+        self,
+        asset: str,
+        tf: str,
+        candles: list[Candle],
+        last_proc: int,
+        obs_ts: int,
+    ) -> tuple[list[Candle], list[Candle]]:
+        """
+        D1/D2: Shared contiguous-grid filter used by _init_buffers(), reload_asset_buffers(),
+        and _process_asset_close().
+        Returns (candles_to_push, new_closed_candles).
+        For 24/7 Binance assets, stops at the first missing intermediate bar relative to
+        last_proc (or active track checkpoint on cold startup) so newer bars never skip SL/TP.
+        """
+        cfg = CONFIG["assets"].get(asset, {})
+        ordered = sorted(candles, key=lambda x: int(x.ts))
+        closed_valid = [c for c in ordered if int(c.ts) <= int(obs_ts)]
+        if not closed_valid:
+            return [], []
+
+        if cfg.get("source") == "binance":
+            tf_sec = TF_SECONDS.get(tf, 3600)
+            anchor = int(last_proc)
+            if anchor == 0 and self.outcome_tracker:
+                active = self.outcome_tracker._active_tracks.get(f"{asset}_{tf}")
+                if active is not None:
+                    anchor = int(
+                        active.last_evaluated_candle_ts
+                        if active.last_evaluated_candle_ts is not None
+                        else active.created_at_ts
+                    )
+            if anchor > 0:
+                to_push: list[Candle] = []
+                contiguous_new: list[Candle] = []
+                expected_ts = anchor + tf_sec
+                for c in closed_valid:
+                    c_ts = int(c.ts)
+                    if c_ts <= anchor:
+                        to_push.append(c)
+                        continue
+                    if c_ts == expected_ts:
+                        to_push.append(c)
+                        contiguous_new.append(c)
+                        expected_ts += tf_sec
+                    elif c_ts > expected_ts:
+                        logger.warning(
+                            f"[{asset} {tf}] Missing intermediate candle ts={expected_ts} before ts={c_ts}; "
+                            f"deferring newer bars to prevent skipping SL/TP."
+                        )
+                        break
+                return to_push, contiguous_new
+
+        new_closed = [c for c in closed_valid if int(c.ts) > int(last_proc)]
+        return closed_valid, new_closed
+
     async def _init_buffers(self) -> None:
         logger.info("Pre-filling circular buffers with historical data...")
         for asset, cfg in CONFIG["assets"].items():
@@ -7363,9 +7515,9 @@ class IndicatorOrchestrator:
                 buf = CircularBuffer(CONFIG["buffer_size"], asset, tf)
                 self._bufs[asset][tf] = buf
                 candles = await self._fetch(asset, cfg, tf, limit=300, observed_at_utc=obs_ts)
-                for c in candles:
-                    if int(c.ts) <= obs_ts:
-                        buf.push(c)
+                to_push, _ = self._filter_contiguous_candles(asset, tf, candles, last_proc=0, obs_ts=obs_ts)
+                for c in to_push:
+                    buf.push(c)
                 logger.info(f"  [{asset} {tf}] loaded {len(buf)} candles")
                 # Immediately compute indicators so Web Dashboard has data on launch
                 if len(buf) > 0:
@@ -7403,6 +7555,8 @@ class IndicatorOrchestrator:
                                 candle_ts=int(last_c.ts),
                             )
                             create_err = self.outcome_tracker._stream_create_status.get((a, t)) == "error"
+                            if create_err:
+                                self._pending_advice_inserts[(a, t)] = (int(last_c.ts), init_adv)
                 if buf_init and buf_init.latest and backfill_ok and not create_err:
                     self._last_processed_close_ts[(a, t)] = int(buf_init.latest.ts)
 
@@ -7421,29 +7575,32 @@ class IndicatorOrchestrator:
                 if not buf:
                     buf = CircularBuffer(CONFIG["buffer_size"], asset, tf)
                     self._bufs.setdefault(asset, {})[tf] = buf
+                last_proc = self._last_processed_close_ts.get((asset, tf), int(buf.latest.ts) if buf.latest else 0)
                 candles = await self._fetch(asset, cfg, tf, limit=300, observed_at_utc=obs_ts)
-                for c in candles:
-                    if int(c.ts) <= obs_ts:
-                        buf.push(c)
+                to_push, _ = self._filter_contiguous_candles(asset, tf, candles, last_proc=last_proc, obs_ts=obs_ts)
+                for c in to_push:
+                    buf.push(c)
                 logger.info(f"  [{asset} {tf}] loaded {len(buf)} candles (hot-reload)")
                 if len(buf) > 0:
                     ind = _compute_indicators_with_zone(buf)
                     self._latest_indicators.setdefault(asset, {})[tf] = ind
-                    self._last_processed_close_ts[(asset, tf)] = int(buf.latest.ts)
                 await asyncio.sleep(1)
 
-            # Backfill active tracks & recompute advice for reloaded assets
+            # Backfill active tracks & recompute advice for reloaded assets; only advance checkpoint on DB success
             enabled_tfs = CONFIG.get("TRACKER_ENABLED_TIMEFRAMES", ["1h", "4h"])
             for tf in cfg["timeframes"]:
                 rel_buf = self._bufs.get(asset, {}).get(tf)
+                backfill_ok = True
                 if self.outcome_tracker and tf in enabled_tfs and rel_buf and len(rel_buf) > 0:
                     self.outcome_tracker.backfill_active_tracks(asset, tf, list(rel_buf._buf))
+                    backfill_ok = self.outcome_tracker.last_backfill_ok
                 ind_snap = self._latest_indicators.get(asset, {}).get(tf)
+                create_err = False
                 if ind_snap:
                     rel_last = rel_buf.latest if rel_buf else None
                     dec_ts = int(rel_last.ts) if rel_last else None
                     self._compute_advice_for_asset(asset, tf, ind_snap, decision_ts_utc=dec_ts)
-                    if self.outcome_tracker and tf in enabled_tfs:
+                    if self.outcome_tracker and tf in enabled_tfs and backfill_ok:
                         rel_adv = self._latest_advice.get(asset, {}).get(tf)
                         if rel_adv and rel_last:
                             logger.info(f"[Tracker] Reload advice track evaluated for [{asset} {tf}]: {rel_adv.action} ({rel_adv.confidence})")
@@ -7453,6 +7610,11 @@ class IndicatorOrchestrator:
                                 advice=rel_adv,
                                 candle_ts=int(rel_last.ts),
                             )
+                            create_err = self.outcome_tracker._stream_create_status.get((asset, tf)) == "error"
+                            if create_err:
+                                self._pending_advice_inserts[(asset, tf)] = (int(rel_last.ts), rel_adv)
+                if rel_buf and rel_buf.latest and backfill_ok and not create_err:
+                    self._last_processed_close_ts[(asset, tf)] = int(rel_buf.latest.ts)
 
     # --------------------------------------------------------------- fetching
     async def _fetch(
@@ -7498,12 +7660,11 @@ class IndicatorOrchestrator:
     ) -> dict[str, Optional[TradeAdvice]]:
         """
         WP-3 Synchronized Scheduler Path:
-        Phase 1: Fetch and push closed candles + recompute indicators for ALL due timeframes FIRST.
-                 For simultaneous multi-TF batches (len(due_tfs) > 1 with target_close_ts), retries any
-                 delayed timeframe up to max_retries; if still missing target_close_ts, defers the batch
-                 without advancing checkpoints or calling decide() with stale MTF data.
-        Phase 2: Evaluate RuleEngine, MTF As-Of ConfluenceDecisionEngine.decide(), and SignalOutcomeTracker
-                 (stopping immediately on SQLite write error so failed candles are never skipped).
+        Phase 1: Fetch all due timeframes, run contiguous-grid filtering FIRST, and verify that
+                 every due timeframe in a simultaneous batch has target_close_ts contiguously ready
+                 before pushing to buffers or clearing pending batch state.
+        Phase 2: Retry any pending advice insert before newer bars, then evaluate RuleEngine,
+                 MTF As-Of ConfluenceDecisionEngine.decide(), and SignalOutcomeTracker per stream.
         """
         cfg = CONFIG["assets"].get(asset, {})
         if not cfg or not cfg.get("enabled", True):
@@ -7537,77 +7698,89 @@ class IndicatorOrchestrator:
 
         fetched_pairs = await asyncio.gather(*[_fetch_one(tf) for tf in due_tfs])
 
-        # WP-3: Hold simultaneous multi-TF batch until EXACT target_close_ts bar is present in every due timeframe
-        if is_simul_batch:
-            missing_tfs = [
-                tf for tf, candles in fetched_pairs
-                if not any(int(c.ts) == int(target_close_ts) for c in candles)
-            ]
-            if missing_tfs:
-                self._pending_simultaneous_batches[asset] = (int(target_close_ts), list(due_tfs))
-                logger.warning(
-                    f"[{asset}] Deferring simultaneous close batch target_close_ts={target_close_ts} "
-                    f"because timeframe(s) {missing_tfs} have not settled yet."
-                )
-                return {}
-            self._pending_simultaneous_batches.pop(asset, None)
-
+        # Stage contiguous-grid filtering for EVERY due timeframe BEFORE committing buffers or clearing pending batch
+        staged: dict[str, tuple[CircularBuffer, int, list[Candle], list[Candle]]] = {}
         for tf, candles in fetched_pairs:
             buf = self._bufs.setdefault(asset, {}).get(tf)
             if buf is None:
                 buf = CircularBuffer(CONFIG["buffer_size"], asset, tf)
                 self._bufs[asset][tf] = buf
 
-            if not candles:
-                logger.warning(f"No candles: {asset} {tf}")
-                continue
-
             last_proc = self._last_processed_close_ts.get((asset, tf), 0)
             if last_proc == 0 and buf.latest:
                 last_proc = int(buf.latest.ts)
             prev_last_proc_map[tf] = last_proc
 
-            ordered = sorted(candles, key=lambda x: int(x.ts))
-            closed_valid = [c for c in ordered if int(c.ts) <= obs_ts]
+            if not candles:
+                logger.warning(f"No candles: {asset} {tf}")
+                staged[tf] = (buf, last_proc, [], [])
+                continue
 
-            # D1/D2: Gap detection on 24/7 continuous candle grids (Binance) before advancing buffer/checkpoint.
-            # If a newer bar (e.g. T+3h) arrives before an earlier missing bar (T+2h), defer until T+2h arrives.
-            if cfg.get("source") == "binance" and last_proc > 0:
-                tf_sec = TF_SECONDS.get(tf, 3600)
-                contiguous_new: list[Candle] = []
-                expected_ts = last_proc + tf_sec
-                for c in closed_valid:
-                    c_ts = int(c.ts)
-                    if c_ts <= last_proc:
-                        buf.push(c)
-                        continue
-                    if c_ts == expected_ts:
-                        contiguous_new.append(c)
-                        expected_ts += tf_sec
-                    elif c_ts > expected_ts:
-                        logger.warning(
-                            f"[{asset} {tf}] Missing intermediate candle ts={expected_ts} before ts={c_ts}; "
-                            f"deferring newer bars to prevent skipping SL/TP."
-                        )
-                        break
-                for c in contiguous_new:
-                    buf.push(c)
-                new_closed = contiguous_new
-            else:
-                for c in closed_valid:
-                    buf.push(c)
-                new_closed = [c for c in closed_valid if int(c.ts) > last_proc]
+            to_push, new_closed = self._filter_contiguous_candles(asset, tf, candles, last_proc=last_proc, obs_ts=obs_ts)
+            staged[tf] = (buf, last_proc, to_push, new_closed)
+
+        # WP-3: Verify ALL due timeframes have EXACT target_close_ts contiguously ready AFTER gap filtering!
+        if is_simul_batch:
+            missing_tfs: list[str] = []
+            for tf in due_tfs:
+                buf, _, to_push, _ = staged[tf]
+                in_push = any(int(c.ts) == int(target_close_ts) for c in to_push)
+                in_buf = any(int(c.ts) == int(target_close_ts) for c in buf._buf)
+                if not (in_push or in_buf):
+                    missing_tfs.append(tf)
+            if missing_tfs:
+                prev_pending = self._pending_simultaneous_batches.get(asset)
+                if prev_pending is not None and prev_pending[0] == int(target_close_ts):
+                    attempts = prev_pending[2] + 1
+                    first_ts = prev_pending[3]
+                else:
+                    attempts = 1
+                    first_ts = time.time()
+                max_att = int(getattr(self, "_pending_batch_max_attempts", 6))
+                ttl_sec = float(getattr(self, "_pending_batch_ttl_seconds", 300.0))
+                is_xau_closed = (asset == "XAU" and _is_xau_weekend_closed_close_ts(int(target_close_ts)))
+                if is_xau_closed or attempts >= max_att or (time.time() - first_ts) >= ttl_sec:
+                    self._pending_simultaneous_batches.pop(asset, None)
+                    logger.warning(
+                        f"[{asset}] Evicting stale/non-trading simultaneous batch target_close_ts={target_close_ts} "
+                        f"(attempts={attempts}, missing={missing_tfs})."
+                    )
+                else:
+                    self._pending_simultaneous_batches[asset] = (int(target_close_ts), list(due_tfs), attempts, first_ts)
+                    logger.warning(
+                        f"[{asset}] Deferring simultaneous close batch target_close_ts={target_close_ts} "
+                        f"(attempt {attempts}/{max_att}, missing contiguous={missing_tfs})."
+                    )
+                return {}
+            self._pending_simultaneous_batches.pop(asset, None)
+
+        # Push contiguous candles & compute indicators for ALL due timeframes before calling decide()
+        for tf in due_tfs:
+            buf, last_proc, to_push, new_closed = staged[tf]
+            for c in to_push:
+                buf.push(c)
 
             if new_closed:
-                eval_ts = int(target_close_ts) if (is_simul_batch and any(int(c.ts) == int(target_close_ts) for c in new_closed)) else int(new_closed[-1].ts)
+                eval_ts = (
+                    int(target_close_ts)
+                    if (is_simul_batch and any(int(c.ts) == int(target_close_ts) for c in new_closed))
+                    else int(new_closed[-1].ts)
+                )
                 self._last_processed_close_ts[(asset, tf)] = int(new_closed[-1].ts)
                 ind = _compute_indicators_as_of(buf, eval_ts) or _compute_indicators_with_zone(buf)
                 self._latest_indicators.setdefault(asset, {})[tf] = ind
                 updated_tfs[tf] = new_closed
             else:
-                # Even without a newer stream candle, check if an active track lags behind buf (e.g. after DB retry)
-                if self.outcome_tracker and f"{asset}_{tf}" in self.outcome_tracker._active_tracks and len(buf) > 0:
-                    self.outcome_tracker.backfill_active_tracks(asset, tf, list(buf._buf))
+                if self.outcome_tracker and len(buf) > 0:
+                    # Retry any pending advice insert even if no newer candle arrived
+                    pending_adv = self._pending_advice_inserts.get((asset, tf))
+                    if pending_adv is not None:
+                        p_ts, p_adv = pending_adv
+                        self.outcome_tracker.maybe_create_track(asset, tf, p_adv, candle_ts=p_ts)
+                        if self.outcome_tracker._stream_create_status.get((asset, tf)) != "error":
+                            self._pending_advice_inserts.pop((asset, tf), None)
+                    if f"{asset}_{tf}" in self.outcome_tracker._active_tracks:
+                        self.outcome_tracker.backfill_active_tracks(asset, tf, list(buf._buf))
 
         # Phase 2: All due buffers & indicators are now up-to-date -> evaluate rules, MTF advice, and tracker
         results: dict[str, Optional[TradeAdvice]] = {}
@@ -7624,6 +7797,17 @@ class IndicatorOrchestrator:
             latest = new_closed[-1]
             buf = self._bufs[asset][tf]
             ind = self._latest_indicators[asset][tf]
+
+            # D1/D2/D5: Retry any previously failed advice insert BEFORE evaluating newer bars
+            if self.outcome_tracker and tf in enabled_tfs:
+                pending_adv = self._pending_advice_inserts.get((asset, tf))
+                if pending_adv is not None:
+                    p_ts, p_adv = pending_adv
+                    self.outcome_tracker.maybe_create_track(asset, tf, p_adv, candle_ts=p_ts)
+                    if self.outcome_tracker._stream_create_status.get((asset, tf)) == "error":
+                        self._last_processed_close_ts[(asset, tf)] = prev_last_proc_map.get(tf, 0)
+                        continue
+                    self._pending_advice_inserts.pop((asset, tf), None)
 
             rsi = f"{ind['rsi']:.1f}" if ind.get("rsi") is not None else "N/A"
             atr = f"{ind['atr']:.4f}" if ind.get("atr") is not None else "N/A"
@@ -7668,6 +7852,7 @@ class IndicatorOrchestrator:
                         candle_ts=int(eval_candle.ts),
                     )
                     if self.outcome_tracker._stream_create_status.get((asset, tf)) == "error":
+                        self._pending_advice_inserts[(asset, tf)] = (int(eval_candle.ts), advice)
                         self._last_processed_close_ts[(asset, tf)] = prev_last_proc_map.get(tf, 0)
                         continue
         return results
@@ -7682,6 +7867,7 @@ class IndicatorOrchestrator:
         """
         Compute next synchronized close boundary for an asset across all its supported timeframes.
         Groups timeframes closing at the exact same timestamp (e.g. 1h & 4h at 12:00 UTC) into one due_tfs batch.
+        Respects market trading hours for OIL (NYSE) and XAU (skips Fri 22:00..Sun 22:00 UTC weekend closure).
         """
         cfg = CONFIG["assets"].get(asset, {})
         supported = set(CONFIG.get("SUPPORTED_TIMEFRAMES", ["1h", "4h"]))
@@ -7704,6 +7890,10 @@ class IndicatorOrchestrator:
             phase_offset = int(phase_map.get(tf, 0) if isinstance(phase_map, dict) else phase_map or 0)
             wait_sec = seconds_until_next_close(tf_sec, poll_offset, phase_offset_seconds=phase_offset, now_ts=now)
             close_ts = int(round(now + wait_sec - poll_offset))
+            # WP-2: Skip XAU weekend closure (Fri 22:00 UTC -> Sun 22:00 UTC)
+            if asset == "XAU":
+                while _is_xau_weekend_closed_close_ts(close_ts):
+                    close_ts += tf_sec
             by_close_ts.setdefault(close_ts, []).append(tf)
 
         next_close_ts = min(by_close_ts.keys())
@@ -7712,12 +7902,22 @@ class IndicatorOrchestrator:
         return wait_min, next_close_ts, due
 
     async def _asset_scheduler_loop(self, asset: str) -> None:
-        """Synchronized per-asset scheduler grouping simultaneous timeframe closes (1h + 4h) and retrying deferred batches."""
+        """Synchronized per-asset scheduler grouping simultaneous timeframe closes (1h + 4h) and retrying bounded deferred batches."""
         logger.info(f"Synchronized scheduler loop started for {asset}")
         while True:
             pending = self._pending_simultaneous_batches.get(asset)
             if pending is not None:
-                target_close_ts, due_tfs = pending
+                target_close_ts, due_tfs, attempts, first_ts = pending
+                max_att = int(getattr(self, "_pending_batch_max_attempts", 6))
+                ttl_sec = float(getattr(self, "_pending_batch_ttl_seconds", 300.0))
+                if (
+                    attempts >= max_att
+                    or (time.time() - first_ts) >= ttl_sec
+                    or (asset == "XAU" and _is_xau_weekend_closed_close_ts(int(target_close_ts)))
+                ):
+                    self._pending_simultaneous_batches.pop(asset, None)
+                    logger.warning(f"[{asset}] Expired pending batch target_close_ts={target_close_ts}; resuming normal schedule.")
+                    continue
                 wait = float(getattr(self, "_pending_batch_retry_seconds", 5.0))
                 logger.debug(f"[{asset}] retrying deferred batch due_tfs={due_tfs} close_ts={target_close_ts} after {wait:.1f}s")
             else:

@@ -1,31 +1,28 @@
-# REPORT (Executor — Round 4)
+# REPORT (Executor — Round 5)
 
 ## Đã làm
-Khắc phục dứt điểm toàn bộ **2 Blocker, 4 Major và 1 Minor** của `handoff/AUDIT.md` (Round 3):
+Khắc phục triệt để toàn bộ **2 Blocker và 3 Major** còn lại trong `handoff/AUDIT.md` (Round 4):
 
 ### Khắc phục Blocker
-1. **D1/D2 — Phát hiện lỗ hổng nến trên lưới liên tục trước khi tiến checkpoint (`engine.py`: `_process_asset_close`)**:
-   - Với tài sản Binance 24/7 (`source == "binance"`), kiểm tra tính liên tục từ `last_proc` theo bước `TF_SECONDS[tf]` trước khi nạp vào `CircularBuffer` và tiến checkpoint. Nếu nến mới hơn (`T+3h`) về trước nến bị thiếu (`T+2h`), engine chỉ nạp phần liên tục và giữ nguyên checkpoint tại `last_proc` để lượt poll kế tiếp nạp và replay đủ `[T+2h, T+3h]` theo đúng thứ tự (không bỏ sót nến chạm SL về trễ).
-2. **WP-3 — Scheduler chủ động lấy lại `_pending_simultaneous_batches` & khớp chính xác `== target_close_ts` (`engine.py`: `_asset_scheduler_loop`, `_process_asset_close`)**:
-   - `_asset_scheduler_loop()` kiểm tra `self._pending_simultaneous_batches.get(asset)` ở đầu mỗi vòng, ngủ `_pending_batch_retry_seconds` và retry đúng batch `(target_close_ts, due_tfs)` trước khi chuyển sang lịch mới.
-   - Với batch đồng thời (`len(due_tfs) > 1`), yêu cầu chính xác `int(c.ts) == int(target_close_ts)` ở mọi khung và tính chỉ báo/MTF đúng tại mốc `target_close_ts` (`_compute_indicators_as_of`).
+1. **WP-2/WP-3 — Lịch XAU bỏ qua cuối tuần & giới hạn TTL/số lần retry cho batch đồng thời (`engine.py`: `_is_xau_weekend_closed_close_ts`, `_next_asset_schedule`, `_asset_scheduler_loop`, `_process_asset_close`)**:
+   - `_next_asset_schedule("XAU")` bỏ qua hoàn toàn khoảng đóng cửa cuối tuần Metals (`Fri 22:00 UTC → Sun 22:00 UTC`), lập lịch thẳng sang phiên mở lại (`Sun 23:00 UTC` / `Mon 00:00 UTC`).
+   - `_pending_simultaneous_batches` lưu `(target_close_ts, due_tfs, attempts, first_deferred_ts)` kèm giới hạn `_pending_batch_max_attempts = 6` và `_pending_batch_ttl_seconds = 300s` (cùng kiểm tra phiên XAU) để tự động hủy batch lỗi thời/không có phiên giao dịch, không bao giờ làm kẹt scheduler sang phiên thứ Hai.
+2. **D1/D2 — Kiểm tra tính liên tục đồng nhất cho startup (`_init_buffers`), hot-reload (`reload_asset_buffers`) và live poll (`_process_asset_close`) (`engine.py`: `_filter_contiguous_candles`)**:
+   - Dùng chung `_filter_contiguous_candles()` cho cả 3 đường chạy: với tài sản 24/7 Binance có track đang mở (neo từ `last_evaluated_candle_ts` kể cả lúc cold startup), không nạp nến mới hơn (`T+3h`) qua lỗ hổng nến thiếu (`T+2h`).
+   - Cả `_init_buffers()` lẫn `reload_asset_buffers()` chỉ cập nhật `_last_processed_close_ts` sau khi backfill và tạo track ghi SQLite thành công.
 
 ### Khắc phục Major
-1. **D1/D2/D5 — Cô lập trạng thái lỗi ghi SQLite theo từng luồng & phân biệt `ok` / `duplicate` / `error` (`engine.py`: `_save_track_status`, `_stream_write_failed`, `_stream_create_status`, `maybe_create_track`, `_init_buffers`, `_process_asset_close`)**:
-   - Tách `_save_track_status()` trả rõ `"ok"`, `"duplicate"`, `"error"`.
-   - `process_closed_candle()` reset cờ lỗi ngay đầu hàm và lưu theo từng `(asset, timeframe)` để lỗi ghi ở `BTC 1h` không ảnh hưởng `BTC 4h`.
-   - Lỗi ghi khi tạo track mới (`_stream_create_status == "error"`) và lỗi backfill khi startup (`_init_buffers()`) đều hoàn tác/giữ lại checkpoint của riêng luồng lỗi để thử lại ở lượt kế tiếp.
-2. **D3/D4 — Thứ tự intrabar ưu tiên sự kiện tại `candle.open` trước `high/low` (`engine.py`: `SignalOutcomeTracker.process_closed_candle`)**:
-   - Với lệnh đã mở, kiểm tra `candle.open` xuyên SL **trước** khi xét `ambiguous` (`open <= stop_loss` cho `BUY` / `open >= stop_loss` cho `SELL` → đóng tất định `CLOSED_SL` tại `candle.open`, không ghi `AMBIGUOUS` dù nến sau đó đảo chiều chạm TP).
-   - Với lệnh `market` (`entry_type == "now"`) hoặc `limit` khớp ngay tại `candle.open`, xét TP/SL ngay trên chính nến fill; lệnh `limit` khớp thuần intrabar sau lúc mở cửa tiếp tục hoãn TP/SL sang nến kế tiếp để chống look-ahead bias.
-3. **D3/T3 — Cấp toàn bộ tỷ trọng còn lại cho bậc TP cuối (`engine.py`: `SignalOutcomeTracker.process_closed_candle`)**:
-   - Chuẩn hóa `(pct1, pct2, pct3)` theo số bậc TP cấu hình (`1 TP → 100%`, `2 TP → pct1 + (1 - pct1)`, `3 TP → pct1 + pct2 + (1 - pct1 - pct2)`) và áp dụng đồng nhất cho cả chốt lời thường lẫn tính cận `optimistic_r` của nến ambiguous.
-4. **WP-DISCORD — Không bao giờ log response body hoặc raw URL/token (`engine.py`: `redact`, `DiscordNotifier.update_config`, `DiscordNotifier.send`)**:
-   - `redact()` tách và ẩn cả phần token riêng lẻ của `DISCORD_WEBHOOK_URL`.
-   - `DiscordNotifier.update_config()` dùng thông báo cố định khi từ chối URL sai; `send()` chỉ log mã HTTP status và tên lớp exception (`type(exc).__name__`), tuyệt đối không đưa nội dung response body hay URL vào log.
+1. **WP-3 — Xác nhận độ sẵn sàng của batch đồng thời SAU KHI lọc liên tục (`engine.py`: `_process_asset_close`)**:
+   - Chạy `_filter_contiguous_candles()` cho toàn bộ khung đến hạn trước khi kiểm tra đủ nến `target_close_ts`. Nếu 1 khung có `T` trong response nhưng thiếu `T-1h` (bị chặn ngoài buffer), batch đồng thời vẫn được giữ lại để retry và tuyệt đối không gọi `decide()` cho khung kia bằng snapshot cũ.
+2. **D1/D2/D5 — Giữ lại advice chưa ghi được do lỗi SQLite & reset `_stream_create_status` cho mọi lần gọi (`engine.py`: `maybe_create_track`, `_pending_advice_inserts`, `_process_asset_close`, `_init_buffers`, `reload_asset_buffers`)**:
+   - `maybe_create_track()` luôn reset `_stream_create_status[(asset, tf)] = "skipped"` ngay đầu hàm (kể cả khi advice là `WAIT` không đủ điều kiện).
+   - Khi chèn track mới thất bại (`"error"`), lưu `(candle_ts, advice)` vào `_pending_advice_inserts[(asset, tf)]` và tự động thử chèn lại ở lượt poll kế tiếp **trước** khi xử lý nến mới hơn (`T+2h`).
+3. **D3/D4/T3 — Thứ tự intrabar: TP ở `candle.open` trước `high/low` & SL cùng phía sau limit fill trong nến (`engine.py`: `SignalOutcomeTracker.process_closed_candle`)**:
+   - Với lệnh đã mở, kiểm tra chạm TP ngay tại `candle.open` trước khi xét `high/low` (VD: `BUY 100, SL 95, TP1 110`, nến `open=110, high=112, low=94` → đóng tất định `CLOSED_TP3` `+2.0R`, không gán `AMBIGUOUS`).
+   - Với lệnh `limit` khớp trong nến (`wait_pullback`), nếu giá xuyên tiếp sang SL cùng phía (`BUY limit 100, SL 95, open=102, high=104, low=94`) → ghi nhận tất định `CLOSED_SL` (`-1.0R`), và chỉ gán `AMBIGUOUS` nếu cả TP lẫn SL đều bị xuyên trong nến.
 
-### Khắc phục Minor & Q1 (tính lại sau khi hoàn thiện Gói 1–3)
-- Tính lại so sánh hình học TP/SL (`Q1`) trên fixture UTC có đủ gap xuyên SL và nến ambiguous (chính sách đóng cuối fixture đồng nhất: mark-to-market theo `close` của nến cuối với `status='expired'`):
+### Tính lại Q1 sau khi hoàn thiện Gói 1–3
+- Fixture UTC 6 nến (`1h`), 2 lệnh BUY market (có đủ nến ambiguous và gap xuyên SL, `ATR=2.0`), chính sách đóng cuối fixture đồng nhất: mark-to-market theo `close` của nến cuối với `status='expired'`:
 
   | Hình học (`SL / TP1 / TP2` theo ATR) | `closed_count` | `ambiguous_count` (`rate%`) | `raw_expectancy_r` | `conservative_expectancy_r` | `optimistic_expectancy_r` | `conservative_win_rate` | `optimistic_win_rate` |
   | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
@@ -38,12 +35,12 @@ Khắc phục dứt điểm toàn bộ **2 Blocker, 4 Major và 1 Minor** của 
 - `test_engine.py`
 - `handoff/REPORT.md`
 
-*(Lưu ý: `PROJECT_ARCHITECTURE.md`, `handoff/TASK.md`, và `scripts/run_loop.sh` là các thay đổi chưa commit đã có sẵn trong working tree trước Round 1; Executor không chỉnh sửa và không stage các file này).*
+*(Các file `PROJECT_ARCHITECTURE.md`, `handoff/TASK.md`, `scripts/run_loop.sh` có thay đổi cục bộ sẵn trong working tree trước Round 1; Executor không chạm và không stage các file này).*
 
 ## Cách kiểm tra / lệnh đã chạy và kết quả
 1. **`python -m pytest -q`**:
-   - **`116 passed in 29.29s`** (0 failed, 0 skipped — bao gồm toàn bộ regression tests và `TestRound4AuditFixes`).
-2. **`git status --porcelain`** (trước khi commit Round 4):
+   - **`121 passed in 39.35s`** (0 failed, 0 skipped — bao gồm toàn bộ regression tests gốc + `TestWP2AndTrackerAndMTFAndDiscordAndQ1`, `TestRound2AuditFixes`, `TestRound3AuditFixes`, `TestRound4AuditFixes`, `TestRound5AuditFixes`).
+2. **`git status --porcelain`** (trước khi commit Round 5):
    ```text
     M PROJECT_ARCHITECTURE.md
     M engine.py
@@ -51,19 +48,18 @@ Khắc phục dứt điểm toàn bộ **2 Blocker, 4 Major và 1 Minor** của 
     M scripts/run_loop.sh
     M test_engine.py
    ```
-   *(Trong đó chỉ `engine.py`, `test_engine.py` và `handoff/REPORT.md` là thay đổi của Executor; 3 file còn lại có sẵn trong working tree trước vòng 1).*
-3. **`git diff --stat`** (trước khi commit Round 4):
+3. **`git diff --stat`** (trước khi commit Round 5):
    ```text
     PROJECT_ARCHITECTURE.md | 610 +++++++++++++++++++++---------------------------
-    engine.py               | 282 +++++++++++++++-------
+    engine.py               | 356 +++++++++++++++++++++-------
     handoff/TASK.md         | 110 ++++++++-
     scripts/run_loop.sh     |  19 +-
-    test_engine.py          | 272 ++++++++++++++++++++-
-    5 files changed, 851 insertions(+), 442 deletions(-)
+    test_engine.py          | 231 +++++++++++++++++-
+    5 files changed, 895 insertions(+), 431 deletions(-)
    ```
 
 ## Chưa làm / hạn chế / chưa test
-- Chưa gọi live tới Discord Webhook thật hoặc API TwelveData/Binance production (tất cả được xác minh bằng local `aiohttp.test_utils.TestServer`, mock async và SQLite thực).
+- Chưa gọi live tới Discord Webhook thật hoặc API TwelveData/Binance production (đã kiểm thử đầy đủ bằng local `aiohttp.test_utils.TestServer`, mock async và SQLite thực).
 
 ## Câu hỏi cho người giám sát
 - Không có.

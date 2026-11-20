@@ -619,7 +619,7 @@ class TestEngine(unittest.TestCase):
             self.assertEqual(res2.actual_entry, 100.0)
 
     def test_entry_does_not_evaluate_tp_or_sl_on_same_candle(self):
-        """Intrabar limit fill (wait_pullback filled after open) does NOT evaluate TP/SL on the same bar (unknown intrabar order)."""
+        """Intrabar limit fill (wait_pullback filled after open, SL not breached) does NOT credit TP on the same bar."""
         with tempfile.TemporaryDirectory() as tmp_dir:
             db_path = os.path.join(tmp_dir, "test.db")
             tracker = SignalOutcomeTracker(db_path=db_path)
@@ -630,8 +630,8 @@ class TestEngine(unittest.TestCase):
             )
             track = tracker.maybe_create_track("BTC", "1h", adv, candle_ts=1000)
 
-            # Bar opens at 102 (> 100), dips to 85 (fills limit 100 intrabar) and rallies to 120 -> order unknown -> stay OPEN
-            c1 = Candle(ts=2000, open=102.0, high=120.0, low=85.0, close=105.0, volume=10.0)
+            # Bar opens at 102 (> 100), dips to 95 (fills limit 100, does NOT hit SL=90) and rallies to 120 -> stay OPEN
+            c1 = Candle(ts=2000, open=102.0, high=120.0, low=95.0, close=105.0, volume=10.0)
             res = tracker.process_closed_candle("BTC", "1h", c1)
             self.assertEqual(res.status, TrackStatus.OPEN.value)
             self.assertEqual(res.entry_filled_at_ts, 2000)
@@ -3641,6 +3641,231 @@ class TestRound4AuditFixes(unittest.TestCase):
             self.assertIn("HTTP 400", logged)
         finally:
             logger.removeHandler(h)
+
+
+class TestRound5AuditFixes(unittest.TestCase):
+    """Targeted verification for every Blocker and Major item in Round 4 AUDIT.md."""
+
+    def test_blocker1_xau_skips_weekend_and_evicts_stale_pending_batch(self):
+        """Blocker 1: XAU scheduler skips Saturday 12:00 UTC and evicts stale pending batches so Monday session runs."""
+        import datetime as _dt
+        from engine import _is_xau_weekend_closed_close_ts
+
+        sat_1200 = int(_dt.datetime(2026, 11, 14, 12, 0, 0, tzinfo=_dt.timezone.utc).timestamp())
+        sun_2300 = int(_dt.datetime(2026, 11, 15, 23, 0, 0, tzinfo=_dt.timezone.utc).timestamp())
+        mon_0400 = int(_dt.datetime(2026, 11, 16, 4, 0, 0, tzinfo=_dt.timezone.utc).timestamp())
+
+        self.assertTrue(_is_xau_weekend_closed_close_ts(sat_1200))
+        self.assertFalse(_is_xau_weekend_closed_close_ts(sun_2300))
+
+        orch = IndicatorOrchestrator()
+        # At Saturday 11:50 UTC, next XAU close must skip Saturday completely -> Sunday 23:00 UTC
+        wait, next_close, due = orch._next_asset_schedule("XAU", now_ts=sat_1200 - 600)
+        self.assertEqual(next_close, sun_2300)
+        self.assertEqual(due, ["1h"])
+
+        # Even if a weekend batch was somehow placed in _pending_simultaneous_batches, scheduler evicts it and runs Monday!
+        async def _run():
+            orch._pending_simultaneous_batches["XAU"] = (sat_1200, ["1h", "4h"], 1, 0.0)
+            orch._pending_batch_retry_seconds = 0.005
+            seen_targets = []
+
+            def fake_sched(asset, now_ts=None):
+                return 0.005, mon_0400, ["1h", "4h"]
+
+            async def fake_proc(asset, due_tfs, target_close_ts=None, retry_delay_seconds=0.0, max_retries=2):
+                seen_targets.append(target_close_ts)
+                raise asyncio.CancelledError()
+
+            orch._next_asset_schedule = fake_sched
+            orch._process_asset_close = fake_proc
+            with self.assertRaises(asyncio.CancelledError):
+                await orch._asset_scheduler_loop("XAU")
+
+            self.assertNotIn("XAU", orch._pending_simultaneous_batches)
+            self.assertEqual(seen_targets, [mon_0400])
+
+        asyncio.run(_run())
+
+    def test_blocker2_startup_and_reload_enforce_contiguous_grid_and_db_checkpoint(self):
+        """Blocker 2: _init_buffers() with [T+1h, T+3h] does not skip missing T+2h SL bar; reload DB error preserves checkpoint."""
+        t0 = 1700000000
+        t1 = t0 + 3600
+        t2 = t0 + 2 * 3600
+        t3 = t0 + 3 * 3600
+
+        async def _run():
+            with tempfile.TemporaryDirectory() as tmp_dir:
+                db_path = os.path.join(tmp_dir, "startup_gap.db")
+                # Pre-create open BTC 1h track at checkpoint t1
+                tr0 = SignalOutcomeTracker(db_path=db_path)
+                adv = TradeAdvice(action="BUY", confidence="Cao", confidence_score=4, entry_type="now", entry_price=100.0, stop_loss=95.0, take_profit_1=110.0)
+                tr0.maybe_create_track("BTC", "1h", adv, candle_ts=t0)
+                tr0.process_closed_candle("BTC", "1h", Candle(ts=t1, open=100, high=101, low=99, close=100))
+
+                orch = IndicatorOrchestrator()
+                orch.outcome_tracker = SignalOutcomeTracker(db_path=db_path)
+
+                async def fetch_startup_gap(asset, cfg, tf, limit=300, observed_at_utc=None):
+                    if asset == "BTC" and tf == "1h":
+                        # Missing t2 (SL bar), returns t1 and t3
+                        return [
+                            Candle(ts=t1, open=100, high=101, low=99, close=100),
+                            Candle(ts=t3, open=100, high=102, low=99, close=101),
+                        ]
+                    return []
+
+                orch._fetch = fetch_startup_gap
+                await orch._init_buffers()
+                # Must stop at t1 (not advance to t3!)
+                self.assertEqual(orch._last_processed_close_ts[("BTC", "1h")], t1)
+                self.assertEqual(orch.outcome_tracker._active_tracks["BTC_1h"].last_evaluated_candle_ts, t1)
+
+                # Subsequent poll returns [t2 (SL), t3] -> SL caught at t2!
+                async def fetch_recovered(asset, cfg, tf, limit=5, observed_at_utc=None):
+                    return [
+                        Candle(ts=t2, open=99, high=100, low=94, close=94.5),
+                        Candle(ts=t3, open=100, high=102, low=99, close=101),
+                    ]
+
+                orch._fetch = fetch_recovered
+                await orch._process_asset_close("BTC", ["1h"], target_close_ts=t3)
+                self.assertNotIn("BTC_1h", orch.outcome_tracker._active_tracks)
+                with orch.outcome_tracker._get_connection() as c:
+                    row = c.execute("SELECT status, closed_at_ts FROM signal_tracks WHERE asset='BTC'").fetchone()
+                self.assertEqual(row["status"], TrackStatus.CLOSED_SL.value)
+                self.assertEqual(row["closed_at_ts"], t2)
+
+                # Hot-reload SQLite write failure must NOT advance _last_processed_close_ts
+                orch.outcome_tracker.maybe_create_track("XAU", "1h", adv, candle_ts=t0)
+                orch.outcome_tracker._save_track_status = lambda *a, **kw: "error"
+
+                async def fetch_xau(asset, cfg, tf, limit=300, observed_at_utc=None):
+                    if asset == "XAU" and tf == "1h":
+                        return [Candle(ts=t0, open=100, high=101, low=99, close=100), Candle(ts=t1, open=100, high=101, low=99, close=100)]
+                    return []
+
+                orch._fetch = fetch_xau
+                await orch.reload_asset_buffers(["XAU"])
+                self.assertNotEqual(orch._last_processed_close_ts.get(("XAU", "1h")), t1)
+
+        asyncio.run(_run())
+
+    def test_major1_simul_batch_holds_when_1h_has_t_but_misses_t_minus_1h(self):
+        """Major 1: Even when both 1h and 4h responses include T, missing T-1h in 1h keeps batch deferred (no stale 4h decide)."""
+        t_base = 1700006400
+        c_1h_hist = [Candle(ts=t_base - (60 - i) * 3600, open=100 + i, high=102 + i, low=99 + i, close=101 + i) for i in range(59)]  # ends at T-2h!
+        c_4h_hist = [Candle(ts=t_base - (59 - i) * 14400, open=100 + i, high=102 + i, low=99 + i, close=101 + i) for i in range(59)]  # ends at T-4h
+
+        async def _run():
+            with tempfile.TemporaryDirectory() as tmp_dir:
+                orch = IndicatorOrchestrator()
+                orch.outcome_tracker = SignalOutcomeTracker(db_path=os.path.join(tmp_dir, "simul_gap.db"))
+                orch._bufs["BTC"] = {"1h": CircularBuffer(300, "BTC", "1h"), "4h": CircularBuffer(300, "BTC", "4h")}
+                for c in c_1h_hist:
+                    orch._bufs["BTC"]["1h"].push(c)
+                for c in c_4h_hist:
+                    orch._bufs["BTC"]["4h"].push(c)
+
+                async def fetch_with_1h_gap(asset, cfg, tf, limit=5, observed_at_utc=None):
+                    if tf == "1h":
+                        # Returns T, missing T-1h!
+                        return [Candle(ts=t_base, open=160, high=162, low=158, close=161)]
+                    return [Candle(ts=t_base, open=160, high=162, low=158, close=161)]
+
+                orch._fetch = fetch_with_1h_gap
+                res = await orch._process_asset_close("BTC", ["1h", "4h"], target_close_ts=t_base, max_retries=0)
+                self.assertEqual(res, {})
+                self.assertIn("BTC", orch._pending_simultaneous_batches)
+                self.assertNotIn("4h", orch._latest_advice.get("BTC", {}))
+
+        asyncio.run(_run())
+
+    def test_major2_failed_buy_insert_recovered_when_next_poll_has_newer_bar(self):
+        """Major 2: Failed BUY insert at T+1h is retried & persisted when poll #2 brings [T+1h, T+2h] even if T+2h is WAIT."""
+        t0 = 1700000000
+        t1 = t0 + 3600
+        t2 = t0 + 2 * 3600
+
+        async def _run():
+            with tempfile.TemporaryDirectory() as tmp_dir:
+                orch = IndicatorOrchestrator()
+                tracker = SignalOutcomeTracker(db_path=os.path.join(tmp_dir, "retry_adv.db"))
+                orch.outcome_tracker = tracker
+                buf = CircularBuffer(300, "BTC", "1h")
+                buf.push(Candle(ts=t0, open=100, high=101, low=99, close=100))
+                orch._bufs["BTC"] = {"1h": buf}
+                orch._last_processed_close_ts[("BTC", "1h")] = t0
+
+                buy_adv = TradeAdvice(action="BUY", confidence="Cao", confidence_score=4, entry_type="now", entry_price=100.0, stop_loss=95.0, take_profit_1=110.0)
+                wait_adv = TradeAdvice(action="WAIT", confidence="Thấp", confidence_score=0)
+
+                orig_status = tracker._save_track_status
+                tracker._save_track_status = lambda *a, **kw: "error"
+                orch._compute_advice_for_asset = lambda a, tf, ind, decision_ts_utc=None: buy_adv
+
+                async def fetch_t1(asset, cfg, tf, limit=5, observed_at_utc=None):
+                    return [Candle(ts=t1, open=100, high=101, low=99, close=100)]
+
+                orch._fetch = fetch_t1
+                await orch._process_asset_close("BTC", ["1h"], target_close_ts=t1)
+                self.assertIn(("BTC", "1h"), orch._pending_advice_inserts)
+                self.assertEqual(orch._last_processed_close_ts[("BTC", "1h")], t0)
+
+                # DB recovers; poll #2 returns [t1, t2] and new advice at t2 is WAIT -> pending BUY at t1 MUST be inserted & filled on t2!
+                tracker._save_track_status = orig_status
+                orch._compute_advice_for_asset = lambda a, tf, ind, decision_ts_utc=None: wait_adv
+
+                async def fetch_t1_t2(asset, cfg, tf, limit=5, observed_at_utc=None):
+                    return [
+                        Candle(ts=t1, open=100, high=101, low=99, close=100),
+                        Candle(ts=t2, open=100, high=102, low=99, close=101),
+                    ]
+
+                orch._fetch = fetch_t1_t2
+                await orch._process_asset_close("BTC", ["1h"], target_close_ts=t2)
+                self.assertNotIn(("BTC", "1h"), orch._pending_advice_inserts)
+                self.assertIn("BTC_1h", tracker._active_tracks)
+                self.assertEqual(tracker._active_tracks["BTC_1h"].signal_candle_ts, t1)
+                self.assertEqual(tracker._active_tracks["BTC_1h"].status, TrackStatus.OPEN.value)
+                self.assertEqual(orch._last_processed_close_ts[("BTC", "1h")], t2)
+
+        asyncio.run(_run())
+
+    def test_major3_intrabar_limit_same_side_sl_and_open_tp_before_high_low(self):
+        """Major 3: Limit fill hitting same-side SL closes CLOSED_SL; open-at-TP closes CLOSED_TP3 (not AMBIGUOUS) for BUY & SELL."""
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tracker = SignalOutcomeTracker(db_path=os.path.join(tmp_dir, "m3_r5.db"))
+
+            # 1. BUY limit 100, SL 95, TP1 110; bar open=102, high=104, low=94 -> deterministic CLOSED_SL (-1.0R)
+            adv_lb = TradeAdvice(action="BUY", confidence="Cao", confidence_score=4, entry_type="wait_pullback", entry_zone=100.0, stop_loss=95.0, take_profit_1=110.0)
+            tracker.maybe_create_track("LB", "1h", adv_lb, candle_ts=1000)
+            r_lb = tracker.process_closed_candle("LB", "1h", Candle(ts=4600, open=102.0, high=104.0, low=94.0, close=96.0))
+            self.assertEqual(r_lb.status, TrackStatus.CLOSED_SL.value)
+            self.assertAlmostEqual(r_lb.realized_r, -1.0, places=2)
+
+            # Symmetric SELL limit 100, SL 105, TP1 90; bar open=98, low=96, high=106 -> deterministic CLOSED_SL (-1.0R)
+            adv_ls = TradeAdvice(action="SELL", confidence="Cao", confidence_score=4, entry_type="wait_pullback", entry_zone=100.0, stop_loss=105.0, take_profit_1=90.0)
+            tracker.maybe_create_track("LS", "1h", adv_ls, candle_ts=1000)
+            r_ls = tracker.process_closed_candle("LS", "1h", Candle(ts=4600, open=98.0, high=106.0, low=96.0, close=104.0))
+            self.assertEqual(r_ls.status, TrackStatus.CLOSED_SL.value)
+            self.assertAlmostEqual(r_ls.realized_r, -1.0, places=2)
+
+            # 2. Already-open BUY (100, SL=95, TP1=110): next bar opens at 110 (hits TP1 at open!), low=94 -> CLOSED_TP3 (+2.0R, NOT AMBIGUOUS!)
+            adv_ob = TradeAdvice(action="BUY", confidence="Cao", confidence_score=4, entry_type="now", entry_price=100.0, stop_loss=95.0, take_profit_1=110.0)
+            tracker.maybe_create_track("OB", "1h", adv_ob, candle_ts=1000)
+            tracker.process_closed_candle("OB", "1h", Candle(ts=4600, open=100.0, high=101.0, low=99.0, close=100.0))
+            r_ob = tracker.process_closed_candle("OB", "1h", Candle(ts=8200, open=110.0, high=112.0, low=94.0, close=96.0))
+            self.assertEqual(r_ob.status, TrackStatus.CLOSED_TP3.value)
+            self.assertAlmostEqual(r_ob.realized_r, 2.0, places=2)
+
+            # Symmetric SELL (100, SL=105, TP1=90): next bar opens at 90 (hits TP1 at open!), high=106 -> CLOSED_TP3 (+2.0R, NOT AMBIGUOUS!)
+            adv_os = TradeAdvice(action="SELL", confidence="Cao", confidence_score=4, entry_type="now", entry_price=100.0, stop_loss=105.0, take_profit_1=90.0)
+            tracker.maybe_create_track("OS", "1h", adv_os, candle_ts=1000)
+            tracker.process_closed_candle("OS", "1h", Candle(ts=4600, open=100.0, high=101.0, low=99.0, close=100.0))
+            r_os = tracker.process_closed_candle("OS", "1h", Candle(ts=8200, open=90.0, high=106.0, low=88.0, close=104.0))
+            self.assertEqual(r_os.status, TrackStatus.CLOSED_TP3.value)
+            self.assertAlmostEqual(r_os.realized_r, 2.0, places=2)
 
 
 if __name__ == "__main__":
