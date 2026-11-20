@@ -3928,8 +3928,8 @@ class TestRound6AuditFixes(unittest.TestCase):
 
         asyncio.run(_run())
 
-    def test_major1_xau_midweek_late_sl_candle_not_skipped_on_poll_or_restart(self):
-        """Major 1: Midweek XAU 1h open track does not skip missing T+1h SL bar when T+2h arrives first."""
+    def test_major1_xau_midweek_late_sl_candle_not_skipped_on_consecutive_polls(self):
+        """Major 1: Midweek XAU 1h open track does not skip missing T+1h SL bar when T+2h arrives first across consecutive polls."""
         import datetime as _dt
 
         # Wednesday 2026-11-18 10:00 UTC (midweek active metals session)
@@ -4042,6 +4042,333 @@ class TestRound6AuditFixes(unittest.TestCase):
             self.assertEqual(rs.status, TrackStatus.AMBIGUOUS.value)
             self.assertAlmostEqual(rs.conservative_r, -1.0, places=2)
             self.assertAlmostEqual(rs.optimistic_r, 2.0, places=2)
+
+
+class TestRound7AuditFixes(unittest.TestCase):
+    """Regression suite for Round 6 Audit findings (2 Blockers, 3 Majors, 1 Minor)."""
+
+    def test_blocker1_binance_fetcher_pagination_preserves_first_bar_across_pages(self):
+        """Blocker 1: BinanceFetcher with start_ts_utc keeps leading page bars ([:limit]) so 350-bar pagination never drops T+1h."""
+        from engine import BinanceFetcher, IndicatorOrchestrator, SignalOutcomeTracker, CONFIG
+
+        t0 = 1700000400  # close_ts of last processed bar (= open_ts of T+1h)
+        # 350 closed 1h klines: open_ts = t0 + (i-1)*3600, close_ts = t0 + i*3600 for i=1..350
+        all_rows = [
+            [(t0 + (i - 1) * 3600) * 1000, "100.0", "101.0", "99.0", "100.5", "10.0"]
+            for i in range(1, 351)
+        ]
+        obs_ts = t0 + 350 * 3600
+
+        class _FakeResp:
+            status = 200
+            def __init__(self, payload):
+                self._payload = payload
+            async def json(self, content_type=None):
+                return self._payload
+            async def __aenter__(self):
+                return self
+            async def __aexit__(self, *args):
+                return False
+
+        class _FakeSession:
+            def __init__(self):
+                self.calls = []
+            def get(self, url, params=None, timeout=None):
+                self.calls.append(dict(params or {}))
+                lim = int(params.get("limit", 300))
+                st = params.get("startTime")
+                if st is not None:
+                    eligible = [r for r in all_rows if r[0] >= int(st)]
+                    return _FakeResp(eligible[:lim])
+                return _FakeResp(all_rows[-lim:])
+
+        async def _run():
+            session = _FakeSession()
+            fetcher = BinanceFetcher(session)
+            # Direct fetcher check: page 1 with limit=300 and start_ts_utc=t0 returns 301 rows from mock -> MUST keep T+1h..T+300h!
+            page1 = await fetcher.fetch_candles("BTCUSDT", "1h", limit=300, observed_at_utc=obs_ts, start_ts_utc=t0)
+            self.assertEqual(len(page1), 300)
+            self.assertEqual(page1[0].ts, t0 + 3600)
+            self.assertEqual(page1[-1].ts, t0 + 300 * 3600)
+
+            # Full orchestrator pagination via real BinanceFetcher across 2 pages -> all 350 bars contiguous!
+            with tempfile.TemporaryDirectory() as tmp_dir:
+                orch = IndicatorOrchestrator()
+                orch._binance = fetcher
+                orch.outcome_tracker = SignalOutcomeTracker(db_path=os.path.join(tmp_dir, "b1.db"))
+                buf = CircularBuffer(300, "BTC", "1h")
+                buf.push(Candle(ts=t0, open=100, high=101, low=99, close=100))
+                orch._bufs["BTC"] = {"1h": buf}
+                orch._last_processed_close_ts[("BTC", "1h")] = t0
+
+                cfg = CONFIG["assets"]["BTC"]
+                fetched = await orch._fetch_from_checkpoint("BTC", cfg, "1h", obs_ts=obs_ts)
+                self.assertEqual(len(fetched), 350)
+                self.assertEqual(fetched[0].ts, t0 + 3600)
+                self.assertEqual(fetched[-1].ts, obs_ts)
+
+        asyncio.run(_run())
+
+    def test_blocker2_long_350_bar_replay_never_drops_first_sl_and_mtf_never_looks_ahead(self):
+        """Blocker 2: 350-bar batch replays T+1h SL before buffer eviction, and simultaneous batch at T never uses future T+350h snapshot."""
+        from engine import IndicatorOrchestrator, SignalOutcomeTracker, TrackStatus, TradeAdvice
+
+        t_base = 1700006400  # 4h & 1h simultaneous close boundary T
+
+        async def _run():
+            with tempfile.TemporaryDirectory() as tmp_dir:
+                # Case A: 350 contiguous bars where bar 1 (T+1h) breaches SL -> MUST record CLOSED_SL at T+1h, NOT expired!
+                orch = IndicatorOrchestrator()
+                tracker = SignalOutcomeTracker(db_path=os.path.join(tmp_dir, "b2a.db"))
+                orch.outcome_tracker = tracker
+                buf = CircularBuffer(300, "BTC", "1h")
+                buf.push(Candle(ts=t_base - 3600, open=100, high=101, low=99, close=100))
+                buf.push(Candle(ts=t_base, open=100, high=101, low=99, close=100))
+                orch._bufs["BTC"] = {"1h": buf}
+                orch._last_processed_close_ts[("BTC", "1h")] = t_base
+
+                adv = TradeAdvice(action="BUY", confidence="Cao", confidence_score=4, entry_type="now", entry_price=100.0, stop_loss=95.0, take_profit_1=120.0)
+                tracker.maybe_create_track("BTC", "1h", adv, candle_ts=t_base - 3600)
+                tracker.process_closed_candle("BTC", "1h", Candle(ts=t_base, open=100, high=101, low=99, close=100))
+
+                bars_350 = []
+                for i in range(1, 351):
+                    ts_i = t_base + i * 3600
+                    if i == 1:
+                        bars_350.append(Candle(ts=ts_i, open=99.0, high=100.0, low=94.0, close=96.0))  # SL hit on bar 1!
+                    else:
+                        bars_350.append(Candle(ts=ts_i, open=100.0, high=101.0, low=99.0, close=100.0))
+
+                async def fetch_350(asset, cfg, tf, limit=5, observed_at_utc=None, start_ts_utc=None):
+                    if start_ts_utc is not None:
+                        elig = [c for c in bars_350 if c.ts > start_ts_utc]
+                        return elig[:limit]
+                    return bars_350[-limit:]
+
+                orch._fetch = fetch_350
+                await orch._process_asset_close("BTC", ["1h"], target_close_ts=t_base + 350 * 3600)
+
+                with tracker._get_connection() as conn:
+                    row = conn.execute("SELECT status, closed_at_ts FROM signal_tracks WHERE asset='BTC' ORDER BY created_at_ts ASC LIMIT 1").fetchone()
+                self.assertEqual(row["status"], TrackStatus.CLOSED_SL.value)
+                self.assertEqual(row["closed_at_ts"], t_base + 3600)
+
+                # Case B: Simultaneous 1h/4h batch at target_close_ts=T with 350 extra 1h bars after T ->
+                # 1h snapshot passed to decide() at T MUST have candle close/ts from T, NOT T+350h!
+                orch2 = IndicatorOrchestrator()
+                orch2.outcome_tracker = SignalOutcomeTracker(db_path=os.path.join(tmp_dir, "b2b.db"))
+                buf_1h = CircularBuffer(300, "BTC", "1h")
+                buf_4h = CircularBuffer(300, "BTC", "4h")
+                for i in range(59):
+                    buf_1h.push(Candle(ts=t_base - (59 - i) * 3600, open=100.0, high=101.0, low=99.0, close=100.0))
+                    buf_4h.push(Candle(ts=t_base - (59 - i) * 14400, open=100.0, high=101.0, low=99.0, close=100.0))
+                orch2._bufs["BTC"] = {"1h": buf_1h, "4h": buf_4h}
+                orch2._last_processed_close_ts[("BTC", "1h")] = t_base - 3600
+                orch2._last_processed_close_ts[("BTC", "4h")] = t_base - 14400
+
+                # Bar at T has close=200.0; bars T+1h..T+350h have close=999.0
+                bars_1h_long = [Candle(ts=t_base, open=199.0, high=201.0, low=198.0, close=200.0)] + [
+                    Candle(ts=t_base + i * 3600, open=999.0, high=1000.0, low=998.0, close=999.0)
+                    for i in range(1, 351)
+                ]
+                bars_4h = [Candle(ts=t_base, open=199.0, high=201.0, low=198.0, close=200.0)]
+
+                async def fetch_simul(asset, cfg, tf, limit=5, observed_at_utc=None, start_ts_utc=None):
+                    src = bars_1h_long if tf == "1h" else bars_4h
+                    if start_ts_utc is not None:
+                        elig = [c for c in src if c.ts > start_ts_utc]
+                        return elig[:limit]
+                    return src[-limit:]
+
+                orch2._fetch = fetch_simul
+
+                seen_at_t = {}
+                orig_compute = orch2._compute_advice_for_asset
+                def spy_compute(asset, tf, ind, decision_ts_utc=None):
+                    if decision_ts_utc == t_base and tf == "1h":
+                        seen_at_t["ind_close"] = ind.get("close")
+                        seen_at_t["ind_ts"] = ind.get("ts")
+                        seen_at_t["buf_latest_ts"] = orch2._bufs[asset][tf].latest.ts
+                    return orig_compute(asset, tf, ind, decision_ts_utc=decision_ts_utc)
+
+                orch2._compute_advice_for_asset = spy_compute
+                await orch2._process_asset_close("BTC", ["1h", "4h"], target_close_ts=t_base)
+
+                self.assertEqual(seen_at_t.get("buf_latest_ts"), t_base)
+                self.assertEqual(seen_at_t.get("ind_ts"), t_base)
+                self.assertAlmostEqual(seen_at_t.get("ind_close"), 200.0, places=2)
+
+        asyncio.run(_run())
+
+    def test_major1_restart_350_bar_backfill_and_twelvedata_utc_start_date(self):
+        """Major 1: True restart with new tracker reloads DB and backfills 350 bars via _init_buffers; TwelveData sends UTC start_date/end_date."""
+        from engine import IndicatorOrchestrator, SignalOutcomeTracker, TwelveDataFetcher, TrackStatus, TradeAdvice, CONFIG
+
+        t0 = 1700000400
+        obs_ts = t0 + 350 * 3600
+
+        async def _run():
+            with tempfile.TemporaryDirectory() as tmp_dir:
+                db_path = os.path.join(tmp_dir, "restart_350.db")
+                # Instance 1 opens a BUY track at t0 and then shuts down
+                tr1 = SignalOutcomeTracker(db_path=db_path)
+                adv = TradeAdvice(action="BUY", confidence="Cao", confidence_score=4, entry_type="now", entry_price=100.0, stop_loss=95.0, take_profit_1=120.0)
+                tr1.maybe_create_track("BTC", "1h", adv, candle_ts=t0 - 3600)
+                tr1.process_closed_candle("BTC", "1h", Candle(ts=t0, open=100, high=101, low=99, close=100))
+                del tr1
+
+                # Instance 2 restarts with fresh tracker reloading the same DB & empty buffers
+                orch2 = IndicatorOrchestrator()
+                orch2.outcome_tracker = SignalOutcomeTracker(db_path=db_path)
+                self.assertIn("BTC_1h", orch2.outcome_tracker._active_tracks)
+
+                bars_350 = [
+                    Candle(ts=t0 + 3600, open=99.0, high=100.0, low=94.0, close=96.0)
+                ] + [
+                    Candle(ts=t0 + i * 3600, open=100.0, high=101.0, low=99.0, close=100.0)
+                    for i in range(2, 351)
+                ]
+
+                async def mock_fetch(asset, cfg, tf, limit=300, observed_at_utc=None, start_ts_utc=None):
+                    if asset == "BTC" and tf == "1h":
+                        if start_ts_utc is not None:
+                            elig = [c for c in bars_350 if c.ts > start_ts_utc]
+                            return elig[:limit]
+                        return bars_350[-limit:]
+                    return []
+
+                orch2._fetch = mock_fetch
+                orch2._effective_observed_ts = lambda cfg, now_ts=None: obs_ts
+
+                # Temporarily limit CONFIG assets to BTC 1h and patch asyncio.sleep to 0 for fast test
+                orig_assets = CONFIG["assets"]
+                orig_sleep = asyncio.sleep
+                try:
+                    CONFIG["assets"] = {"BTC": {**orig_assets["BTC"], "timeframes": ["1h"]}}
+                    async def _no_sleep(_):
+                        return None
+                    asyncio.sleep = _no_sleep
+                    await orch2._init_buffers()
+                finally:
+                    CONFIG["assets"] = orig_assets
+                    asyncio.sleep = orig_sleep
+
+                # Buffer MUST be populated (300 bars), NOT empty, and track MUST be CLOSED_SL at t0+3600!
+                self.assertEqual(len(orch2._bufs["BTC"]["1h"]), 300)
+                self.assertNotIn("BTC_1h", orch2.outcome_tracker._active_tracks)
+                with orch2.outcome_tracker._get_connection() as conn:
+                    row = conn.execute("SELECT status, closed_at_ts FROM signal_tracks WHERE asset='BTC' ORDER BY created_at_ts ASC LIMIT 1").fetchone()
+                self.assertEqual(row["status"], TrackStatus.CLOSED_SL.value)
+                self.assertEqual(row["closed_at_ts"], t0 + 3600)
+
+            # Part B: TwelveDataFetcher transmits UTC start_date & end_date when start_ts_utc is given
+            captured_params = {}
+            class _FakeTDResp:
+                status = 200
+                async def json(self, content_type=None):
+                    return {
+                        "status": "ok",
+                        "values": [
+                            {"datetime": "2026-11-18 10:00:00", "open": "2000", "high": "2010", "low": "1995", "close": "2005", "volume": "10"},
+                            {"datetime": "2026-11-18 11:00:00", "open": "2005", "high": "2015", "low": "2000", "close": "2010", "volume": "10"},
+                        ],
+                    }
+                async def __aenter__(self):
+                    return self
+                async def __aexit__(self, *args):
+                    return False
+
+            class _FakeTDSession:
+                def get(self, url, params=None, timeout=None):
+                    captured_params.update(params or {})
+                    return _FakeTDResp()
+
+            import datetime as _dt
+            start_utc = int(_dt.datetime(2026, 11, 18, 10, 0, 0, tzinfo=_dt.timezone.utc).timestamp())
+            end_obs = int(_dt.datetime(2026, 11, 18, 15, 0, 0, tzinfo=_dt.timezone.utc).timestamp())
+            td = TwelveDataFetcher(_FakeTDSession(), api_key="test_td_key", min_gap=0.0)
+            res = await td.fetch_candles("XAU/USD", "1h", limit=1, observed_at_utc=end_obs, start_ts_utc=start_utc)
+            self.assertEqual(captured_params.get("timezone"), "UTC")
+            self.assertEqual(captured_params.get("start_date"), "2026-11-18 10:00:00")
+            self.assertIn("end_date", captured_params)
+            self.assertEqual(len(res), 1)
+            self.assertEqual(res[0].open_ts_utc, start_utc)  # kept leading bar, not trailing!
+
+        asyncio.run(_run())
+
+    def test_major2_oil_nyse_holiday_thanksgiving_and_early_close_black_friday(self):
+        """Major 2: OIL schedule & contiguous filter skip Thanksgiving 2026 holiday and respect 13:00 ET Black Friday early close."""
+        import datetime as _dt
+        from engine import IndicatorOrchestrator, next_oil_nyse_poll_schedule, _get_nyse_tz
+
+        ny_tz = _get_nyse_tz()
+        def _et_ts(y, m, d, hh, mm):
+            return int(_dt.datetime(y, m, d, hh, mm, 0, tzinfo=ny_tz).astimezone(_dt.timezone.utc).timestamp())
+
+        # Last 1h bar before Thanksgiving 2026: Wed 2026-11-25 16:30 ET; last 4h bar: Wed 17:30 ET
+        wed_1630 = _et_ts(2026, 11, 25, 16, 30)
+        wed_1730 = _et_ts(2026, 11, 25, 17, 30)
+        # Thu 2026-11-26 is Thanksgiving (FULL HOLIDAY) -> next bar MUST be Fri 2026-11-27 10:30 ET!
+        fri_1030 = _et_ts(2026, 11, 27, 10, 30)
+        fri_1130 = _et_ts(2026, 11, 27, 11, 30)
+        fri_1230 = _et_ts(2026, 11, 27, 12, 30)
+        fri_1330 = _et_ts(2026, 11, 27, 13, 30)  # Early close at 13:00 ET -> last 1h & 4h bar closes at 13:30 ET
+        mon_1030 = _et_ts(2026, 11, 30, 10, 30)  # Next regular session open bar closes Mon 10:30 ET
+
+        # For 1h after Wed 16:30 ET -> skips Thu Thanksgiving -> Fri 10:30 ET
+        _, sched_1h, sched_1h_tfs = next_oil_nyse_poll_schedule(["1h"], offset=20, now_ts=float(wed_1630 + 30))
+        self.assertEqual(sched_1h, fri_1030)
+        self.assertEqual(sched_1h_tfs, ["1h"])
+
+        # For [1h, 4h] after Wed 17:30 ET -> skips Thu Thanksgiving -> Fri 10:30 ET
+        _, sched_next, sched_tfs = next_oil_nyse_poll_schedule(["1h", "4h"], offset=20, now_ts=float(wed_1730 + 30))
+        self.assertEqual(sched_next, fri_1030)
+        self.assertEqual(sched_tfs, ["1h"])
+
+        # After Fri 13:30 ET (early close), next 1h/4h poll MUST skip Fri afternoon & weekend -> Mon 10:30 ET
+        _, sched_mon, sched_mon_tfs = next_oil_nyse_poll_schedule(["1h", "4h"], offset=20, now_ts=float(fri_1330 + 30))
+        self.assertEqual(sched_mon, mon_1030)
+        self.assertEqual(sched_mon_tfs, ["1h"])
+
+        # Contiguous filter across Thanksgiving holiday -> Black Friday early close -> Monday open
+        orch = IndicatorOrchestrator()
+        feed = [
+            Candle(ts=fri_1030, open=70, high=71, low=69, close=70.5),
+            Candle(ts=fri_1130, open=70.5, high=71.5, low=70, close=71),
+            Candle(ts=fri_1230, open=71, high=72, low=70.5, close=71.5),
+            Candle(ts=fri_1330, open=71.5, high=72, low=71, close=71.8),
+            Candle(ts=mon_1030, open=72, high=73, low=71.5, close=72.5),
+        ]
+        to_push, new_closed = orch._filter_contiguous_candles("OIL", "1h", feed, last_proc=wed_1630, obs_ts=mon_1030 + 60)
+        self.assertEqual([c.ts for c in new_closed], [fri_1030, fri_1130, fri_1230, fri_1330, mon_1030])
+
+    def test_major3_intrabar_limit_fill_close_confirmed_tp_buy_and_sell(self):
+        """Major 3: Intrabar limit fill with close confirming TP (no SL hit) deterministically credits TP for both BUY and SELL."""
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tracker = SignalOutcomeTracker(db_path=os.path.join(tmp_dir, "lim_close_tp.db"))
+
+            # BUY limit 100, SL 95, single TP 110; bar open=102, high=112, low=99, close=111 -> TP1 confirmed after fill!
+            adv_b = TradeAdvice(action="BUY", confidence="Cao", confidence_score=4, entry_type="wait_pullback", entry_zone=100.0, stop_loss=95.0, take_profit_1=110.0)
+            tracker.maybe_create_track("LIMB_TP", "1h", adv_b, candle_ts=1000)
+            rb = tracker.process_closed_candle("LIMB_TP", "1h", Candle(ts=4600, open=102.0, high=112.0, low=99.0, close=111.0))
+            self.assertEqual(rb.status, TrackStatus.CLOSED_TP3.value)
+            self.assertEqual(rb.tp1_hit_at_ts, 4600)
+            self.assertAlmostEqual(rb.realized_r, 2.0, places=2)
+
+            # SELL limit 100, SL 105, single TP 90; bar open=98, high=101, low=88, close=89 -> TP1 confirmed after fill!
+            adv_s = TradeAdvice(action="SELL", confidence="Cao", confidence_score=4, entry_type="wait_pullback", entry_zone=100.0, stop_loss=105.0, take_profit_1=90.0)
+            tracker.maybe_create_track("LIMS_TP", "1h", adv_s, candle_ts=1000)
+            rs = tracker.process_closed_candle("LIMS_TP", "1h", Candle(ts=4600, open=98.0, high=101.0, low=88.0, close=89.0))
+            self.assertEqual(rs.status, TrackStatus.CLOSED_TP3.value)
+            self.assertEqual(rs.tp1_hit_at_ts, 4600)
+            self.assertAlmostEqual(rs.realized_r, 2.0, places=2)
+
+            # Wick-only TP without close confirmation (BUY limit 100, TP 110, open=102, high=112, low=99, close=105) -> remains OPEN
+            adv_w = TradeAdvice(action="BUY", confidence="Cao", confidence_score=4, entry_type="wait_pullback", entry_zone=100.0, stop_loss=95.0, take_profit_1=110.0)
+            tracker.maybe_create_track("LIMB_WICK", "1h", adv_w, candle_ts=1000)
+            rw = tracker.process_closed_candle("LIMB_WICK", "1h", Candle(ts=4600, open=102.0, high=112.0, low=99.0, close=105.0))
+            self.assertEqual(rw.status, TrackStatus.OPEN.value)
+            self.assertIsNone(rw.tp1_hit_at_ts)
 
 
 if __name__ == "__main__":

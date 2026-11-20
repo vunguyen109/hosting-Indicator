@@ -2947,15 +2947,26 @@ class SignalOutcomeTracker:
                 if not filled_at_open:
                     # Pure intrabar limit fill:
                     # - Position did NOT exist at candle.open, so open_tp / open_sl MUST NOT apply!
-                    # - If SL on same side is breached (e.g. BUY open=102 -> entry=100 -> low=94 <= SL=95):
+                    # - If SL on same side is breached:
                     #   * without TP1 hit -> deterministic CLOSED_SL
                     #   * with TP1 also breached -> AMBIGUOUS (conservative SL-first / optimistic TP-first)
-                    # - If SL is NOT breached -> defer TP to next bar (anti-look-ahead bias)
+                    # - If SL is NOT breached:
+                    #   * if candle.close confirms TP1 (price closed beyond TP1 AFTER filling) -> deterministic TP at close-confirmed tiers
+                    #   * if only wick touched TP1 (close did not confirm) -> defer TP to next bar (anti-look-ahead bias)
                     sl_breached_after_limit = (
                         (track.direction == "BUY" and candle.low <= track.stop_loss)
                         or (track.direction == "SELL" and candle.high >= track.stop_loss)
                     )
-                    if not sl_breached_after_limit:
+                    tp1_chk = track.tp_levels[0]["price"] if len(track.tp_levels) > 0 else None
+                    close_confirmed_tp1 = (
+                        tp1_chk is not None
+                        and (
+                            (float(candle.close) >= tp1_chk)
+                            if track.direction == "BUY"
+                            else (float(candle.close) <= tp1_chk)
+                        )
+                    )
+                    if not sl_breached_after_limit and not close_confirmed_tp1:
                         res = _commit_or_rollback(finish=False)
                         if res is not None:
                             logger.info(f"[Tracker] Track {track.track_id[:8]} filled Entry @ {track.actual_entry}")
@@ -3102,15 +3113,29 @@ class SignalOutcomeTracker:
             if track.direction == "BUY":
                 sl_hit = candle.low <= track.stop_loss
                 sl_exit_price = min(track.stop_loss, float(candle.open))
-                tp1_hit = (candle.high >= tp1_p) if tp1_p else False
-                tp2_hit = (candle.high >= tp2_p) if tp2_p else False
-                tp3_hit = (candle.high >= tp3_p) if tp3_p else False
+                if is_fill_bar and not position_existed_at_open and not sl_hit:
+                    # Intrabar limit fill without SL breach: only credit TP tiers strictly confirmed by candle.close
+                    close_p = float(candle.close)
+                    tp1_hit = (close_p >= tp1_p) if tp1_p else False
+                    tp2_hit = (close_p >= tp2_p) if tp2_p else False
+                    tp3_hit = (close_p >= tp3_p) if tp3_p else False
+                else:
+                    tp1_hit = (candle.high >= tp1_p) if tp1_p else False
+                    tp2_hit = (candle.high >= tp2_p) if tp2_p else False
+                    tp3_hit = (candle.high >= tp3_p) if tp3_p else False
             else:
                 sl_hit = candle.high >= track.stop_loss
                 sl_exit_price = max(track.stop_loss, float(candle.open))
-                tp1_hit = (candle.low <= tp1_p) if tp1_p else False
-                tp2_hit = (candle.low <= tp2_p) if tp2_p else False
-                tp3_hit = (candle.low <= tp3_p) if tp3_p else False
+                if is_fill_bar and not position_existed_at_open and not sl_hit:
+                    # Intrabar limit fill without SL breach: only credit TP tiers strictly confirmed by candle.close
+                    close_p = float(candle.close)
+                    tp1_hit = (close_p <= tp1_p) if tp1_p else False
+                    tp2_hit = (close_p <= tp2_p) if tp2_p else False
+                    tp3_hit = (close_p <= tp3_p) if tp3_p else False
+                else:
+                    tp1_hit = (candle.low <= tp1_p) if tp1_p else False
+                    tp2_hit = (candle.low <= tp2_p) if tp2_p else False
+                    tp3_hit = (candle.low <= tp3_p) if tp3_p else False
 
             # Check next target TP
             next_tp_hit = False
@@ -4119,7 +4144,9 @@ class BinanceFetcher:
                         volume=float(r[5]),
                         open_ts_utc=open_ts_utc,
                     ))
-                return candles[-limit:] if limit > 0 else candles
+                if limit > 0:
+                    return candles[:limit] if start_ts_utc is not None else candles[-limit:]
+                return candles
         except Exception as exc:
             logger.error(f"BinanceFetcher ({symbol}): {redact(exc)}")
             return []
@@ -4204,6 +4231,7 @@ class TwelveDataFetcher:
         interval: str,
         limit: int = 300,
         observed_at_utc: Optional[int] = None,
+        start_ts_utc: Optional[int] = None,
     ) -> list[Candle]:
         if not self.is_configured:
             return []
@@ -4213,7 +4241,7 @@ class TwelveDataFetcher:
             if gap < self._min_gap:
                 await asyncio.sleep(self._min_gap - gap)
             url    = f"{self._BASE}/time_series"
-            params = {
+            params: dict[str, Any] = {
                 "symbol":     symbol,
                 "interval":   interval,
                 "outputsize": limit,
@@ -4222,6 +4250,14 @@ class TwelveDataFetcher:
                 "order":      "ASC",   # oldest -> newest
                 "timezone":   "UTC",   # WP-2: explicit UTC regardless of OS TZ
             }
+            obs_ts = int(time.time()) if observed_at_utc is None else int(observed_at_utc)
+            tf_sec = TF_SECONDS.get(interval, 3600)
+            if start_ts_utc is not None:
+                start_dt = datetime.datetime.fromtimestamp(int(start_ts_utc), datetime.timezone.utc)
+                params["start_date"] = start_dt.strftime("%Y-%m-%d %H:%M:%S")
+                end_ts_window = min(obs_ts, int(start_ts_utc) + max(1, int(limit)) * tf_sec)
+                end_dt = datetime.datetime.fromtimestamp(end_ts_window, datetime.timezone.utc)
+                params["end_date"] = end_dt.strftime("%Y-%m-%d %H:%M:%S")
             try:
                 async with self._session.get(
                     url, params=params,
@@ -4235,8 +4271,6 @@ class TwelveDataFetcher:
                     if data.get("status") == "error":
                         logger.error(f"TwelveData API error: {redact(data.get('message'))}")
                         return []
-                    obs_ts = int(time.time()) if observed_at_utc is None else int(observed_at_utc)
-                    tf_sec = TF_SECONDS.get(interval, 3600)
                     candles: list[Candle] = []
                     for row in data.get("values", []):
                         try:
@@ -4275,6 +4309,8 @@ class TwelveDataFetcher:
                             logger.debug(f"TwelveData row parse skip: {redact(exc)}")
                         except Exception as exc:
                             logger.debug(f"TwelveData row error: {redact(exc)}")
+                    if limit > 0:
+                        return candles[:limit] if start_ts_utc is not None else candles[-limit:]
                     return candles
             except Exception as exc:
                 self._last_call = time.time()
@@ -4430,38 +4466,152 @@ def _compute_candle_close_ts_utc(symbol: str, interval: str, open_ts_utc: int) -
     return int(open_ts_utc) + tf_sec
 
 
+def _easter_sunday(year: int) -> datetime.date:
+    """Anonymous Gregorian algorithm (Meeus/Jones/Butcher) for Easter Sunday."""
+    a = year % 19
+    b = year // 100
+    c = year % 100
+    d = b // 4
+    e = b % 4
+    f = (b + 8) // 25
+    g = (b - f + 1) // 3
+    h = (19 * a + b - d - g + 15) % 30
+    i = c // 4
+    k = c % 4
+    l = (32 + 2 * e + 2 * i - h - k) % 7
+    m = (a + 11 * h + 22 * l) // 451
+    month = (h + l - 7 * m + 114) // 31
+    day = ((h + l - 7 * m + 114) % 31) + 1
+    return datetime.date(year, month, day)
+
+
+def _nth_weekday(year: int, month: int, weekday: int, n: int) -> datetime.date:
+    """Return the n-th occurrence (1-indexed) of weekday (Mon=0..Sun=6) in year/month."""
+    first = datetime.date(year, month, 1)
+    delta = (weekday - first.weekday()) % 7
+    return first + datetime.timedelta(days=delta + (n - 1) * 7)
+
+
+def _last_weekday(year: int, month: int, weekday: int) -> datetime.date:
+    """Return the last occurrence of weekday (Mon=0..Sun=6) in year/month."""
+    if month == 12:
+        last_day = datetime.date(year, 12, 31)
+    else:
+        last_day = datetime.date(year, month + 1, 1) - datetime.timedelta(days=1)
+    delta = (last_day.weekday() - weekday) % 7
+    return last_day - datetime.timedelta(days=delta)
+
+
+def _nyse_observed_date(d: datetime.date, observe_saturday_prev_friday: bool = True) -> Optional[datetime.date]:
+    """NYSE holiday observance rule: Sat -> Fri (except New Year's Day), Sun -> Mon."""
+    if d.weekday() == 5:
+        return (d - datetime.timedelta(days=1)) if observe_saturday_prev_friday else None
+    if d.weekday() == 6:
+        return d + datetime.timedelta(days=1)
+    return d
+
+
+def _nyse_holidays(year: int) -> set[datetime.date]:
+    """Official NYSE full-day market closure holidays for a given calendar year."""
+    holidays: set[datetime.date] = set()
+    # New Year's Day (Jan 1; NYSE does NOT close on Dec 31 if Jan 1 is Saturday)
+    nyd = _nyse_observed_date(datetime.date(year, 1, 1), observe_saturday_prev_friday=False)
+    if nyd is not None:
+        holidays.add(nyd)
+    # MLK Jr. Day (3rd Monday in Jan)
+    holidays.add(_nth_weekday(year, 1, 0, 3))
+    # Washington's Birthday (3rd Monday in Feb)
+    holidays.add(_nth_weekday(year, 2, 0, 3))
+    # Good Friday (2 days before Easter Sunday)
+    holidays.add(_easter_sunday(year) - datetime.timedelta(days=2))
+    # Memorial Day (last Monday in May)
+    holidays.add(_last_weekday(year, 5, 0))
+    # Juneteenth National Independence Day (since 2022)
+    if year >= 2022:
+        j19 = _nyse_observed_date(datetime.date(year, 6, 19))
+        if j19 is not None:
+            holidays.add(j19)
+    # Independence Day (July 4)
+    jul4 = _nyse_observed_date(datetime.date(year, 7, 4))
+    if jul4 is not None:
+        holidays.add(jul4)
+    # Labor Day (1st Monday in Sep)
+    holidays.add(_nth_weekday(year, 9, 0, 1))
+    # Thanksgiving Day (4th Thursday in Nov)
+    holidays.add(_nth_weekday(year, 11, 3, 4))
+    # Christmas Day (Dec 25)
+    xmas = _nyse_observed_date(datetime.date(year, 12, 25))
+    if xmas is not None:
+        holidays.add(xmas)
+    return holidays
+
+
+def _nyse_early_close_dates(year: int) -> set[datetime.date]:
+    """Official NYSE 13:00 ET early-close trading sessions for a given calendar year."""
+    holidays = _nyse_holidays(year)
+    early: set[datetime.date] = set()
+    # Day after Thanksgiving (Friday after 4th Thursday in Nov)
+    thanksgiving = _nth_weekday(year, 11, 3, 4)
+    early.add(thanksgiving + datetime.timedelta(days=1))
+    # July 3 (if Mon-Thu and not a full holiday)
+    jul3 = datetime.date(year, 7, 3)
+    if jul3.weekday() in (0, 1, 2, 3) and jul3 not in holidays:
+        early.add(jul3)
+    # Christmas Eve Dec 24 (if Mon-Thu and not a full holiday)
+    dec24 = datetime.date(year, 12, 24)
+    if dec24.weekday() in (0, 1, 2, 3) and dec24 not in holidays:
+        early.add(dec24)
+    return early
+
+
+def _nyse_session_close_times_et(day_date: datetime.date, tf: str) -> list[tuple[int, int]]:
+    """
+    Return expected bar close_ts_utc times in America/New_York (ET) for USO on day_date
+    under close_ts_utc = open_ts_utc + TF_SECONDS[tf], respecting NYSE holidays & 13:00 ET early closes:
+    - Closed weekends & NYSE holidays: []
+    - Early close (09:30..13:00 ET): 1h -> 10:30, 11:30, 12:30, 13:30 ET; 4h -> 13:30 ET
+    - Regular session (09:30..16:00 ET): 1h -> 10:30..16:30 ET; 4h -> 13:30, 17:30 ET
+    """
+    if day_date.weekday() >= 5:
+        return []
+    if day_date in _nyse_holidays(day_date.year):
+        return []
+    is_early = day_date in _nyse_early_close_dates(day_date.year)
+    if tf == "1h":
+        if is_early:
+            return [(10, 30), (11, 30), (12, 30), (13, 30)]
+        return [(10, 30), (11, 30), (12, 30), (13, 30), (14, 30), (15, 30), (16, 30)]
+    if tf == "4h":
+        if is_early:
+            return [(13, 30)]
+        return [(13, 30), (17, 30)]
+    return []
+
+
 def next_oil_nyse_poll_schedule(
     timeframes: list[str],
     offset: int = 20,
     now_ts: Optional[float] = None,
 ) -> tuple[float, int, list[str]]:
     """
-    WP-2: Compute next NYSE-anchored poll wait for OIL (USO: regular session 09:30..16:00 ET)
-    using the unified close_ts_utc = open_ts_utc + TF_SECONDS[tf] convention:
-    - 1h bars open 09:30..15:30 ET -> close_ts_utc at 10:30, 11:30, 12:30, 13:30, 14:30, 15:30, 16:30 ET
-    - 4h bars open 09:30, 13:30 ET -> close_ts_utc at 13:30, 17:30 ET
+    WP-2: Compute next NYSE-anchored poll wait for OIL (USO) respecting weekends,
+    NYSE holidays, and 13:00 ET early-close sessions under close_ts_utc = open_ts_utc + TF_SECONDS[tf].
     Returns (wait_seconds, target_close_ts_utc, due_timeframes).
     """
     now = time.time() if now_ts is None else float(now_ts)
     ny_tz = _get_nyse_tz()
     dt_now_ny = datetime.datetime.fromtimestamp(now, tz=ny_tz)
 
-    schedule_et = {
-        "1h": [(10, 30), (11, 30), (12, 30), (13, 30), (14, 30), (15, 30), (16, 30)],
-        "4h": [(13, 30), (17, 30)],
-    }
-    supported = [tf for tf in timeframes if tf in schedule_et]
+    supported = [tf for tf in timeframes if tf in ("1h", "4h")]
     if not supported:
         wait = seconds_until_next_close(3600, offset=offset, phase_offset_seconds=1800, now_ts=now)
         return wait, int(now + wait - offset), list(timeframes)
 
     candidates: dict[int, list[str]] = {}
-    for day_delta in range(0, 5):
+    for day_delta in range(0, 10):
         day_date = (dt_now_ny + datetime.timedelta(days=day_delta)).date()
-        if day_date.weekday() >= 5:  # Skip Saturday/Sunday NYSE closure
-            continue
         for tf in supported:
-            for hh, mm in schedule_et[tf]:
+            for hh, mm in _nyse_session_close_times_et(day_date, tf):
                 close_dt_ny = datetime.datetime(day_date.year, day_date.month, day_date.day, hh, mm, 0, tzinfo=ny_tz)
                 close_ts_utc = int(close_dt_ny.astimezone(datetime.timezone.utc).timestamp())
                 poll_ts = close_ts_utc + offset
@@ -7516,6 +7666,7 @@ class IndicatorOrchestrator:
 
     async def _init_buffers(self) -> None:
         logger.info("Pre-filling circular buffers with historical data...")
+        staged_to_push: dict[tuple[str, str], list[Candle]] = {}
         for asset, cfg in CONFIG["assets"].items():
             if not cfg.get("enabled", True):
                 logger.info(
@@ -7527,8 +7678,9 @@ class IndicatorOrchestrator:
             for tf in cfg["timeframes"]:
                 buf = CircularBuffer(CONFIG["buffer_size"], asset, tf)
                 self._bufs[asset][tf] = buf
-                candles = await self._fetch(asset, cfg, tf, limit=300, observed_at_utc=obs_ts)
+                candles = await self._fetch_from_checkpoint(asset, cfg, tf, obs_ts=obs_ts, min_limit=300)
                 to_push, _ = self._filter_contiguous_candles(asset, tf, candles, last_proc=0, obs_ts=obs_ts)
+                staged_to_push[(asset, tf)] = to_push
                 for c in to_push:
                     buf.push(c)
                 logger.info(f"  [{asset} {tf}] loaded {len(buf)} candles")
@@ -7539,16 +7691,17 @@ class IndicatorOrchestrator:
                 await asyncio.sleep(1)   # respect rate limits during init
 
         # D1/D2: Backfill any missed closed candles for active tracks BEFORE creating new tracks
-        # Only set _last_processed_close_ts after backfill and track persistence succeed.
+        # Replay full contiguous history (staged_to_push) so bars > buffer_size are never dropped before tracker reads them.
         enabled_tfs = CONFIG.get("TRACKER_ENABLED_TIMEFRAMES", ["1h", "4h"])
         for a, cfg_a in CONFIG["assets"].items():
             if not cfg_a.get("enabled", True):
                 continue
             for t in cfg_a.get("timeframes", []):
                 buf_init = self._bufs.get(a, {}).get(t)
+                full_bars = staged_to_push.get((a, t)) or (list(buf_init._buf) if buf_init else [])
                 backfill_ok = True
-                if self.outcome_tracker and t in enabled_tfs and buf_init and len(buf_init) > 0:
-                    self.outcome_tracker.backfill_active_tracks(a, t, list(buf_init._buf))
+                if self.outcome_tracker and t in enabled_tfs and full_bars:
+                    self.outcome_tracker.backfill_active_tracks(a, t, full_bars)
                     backfill_ok = self.outcome_tracker.last_backfill_ok
 
                 ind_snap = self._latest_indicators.get(a, {}).get(t)
@@ -7583,14 +7736,16 @@ class IndicatorOrchestrator:
             if not cfg.get("enabled", True):
                 continue
             obs_ts = self._effective_observed_ts(cfg)
+            staged_to_push: dict[str, list[Candle]] = {}
             for tf in cfg["timeframes"]:
                 buf = self._bufs.get(asset, {}).get(tf)
                 if not buf:
                     buf = CircularBuffer(CONFIG["buffer_size"], asset, tf)
                     self._bufs.setdefault(asset, {})[tf] = buf
                 last_proc = self._last_processed_close_ts.get((asset, tf), int(buf.latest.ts) if buf.latest else 0)
-                candles = await self._fetch(asset, cfg, tf, limit=300, observed_at_utc=obs_ts)
+                candles = await self._fetch_from_checkpoint(asset, cfg, tf, obs_ts=obs_ts, min_limit=300)
                 to_push, _ = self._filter_contiguous_candles(asset, tf, candles, last_proc=last_proc, obs_ts=obs_ts)
+                staged_to_push[tf] = to_push
                 for c in to_push:
                     buf.push(c)
                 logger.info(f"  [{asset} {tf}] loaded {len(buf)} candles (hot-reload)")
@@ -7603,9 +7758,10 @@ class IndicatorOrchestrator:
             enabled_tfs = CONFIG.get("TRACKER_ENABLED_TIMEFRAMES", ["1h", "4h"])
             for tf in cfg["timeframes"]:
                 rel_buf = self._bufs.get(asset, {}).get(tf)
+                full_bars = staged_to_push.get(tf) or (list(rel_buf._buf) if rel_buf else [])
                 backfill_ok = True
-                if self.outcome_tracker and tf in enabled_tfs and rel_buf and len(rel_buf) > 0:
-                    self.outcome_tracker.backfill_active_tracks(asset, tf, list(rel_buf._buf))
+                if self.outcome_tracker and tf in enabled_tfs and full_bars:
+                    self.outcome_tracker.backfill_active_tracks(asset, tf, full_bars)
                     backfill_ok = self.outcome_tracker.last_backfill_ok
                 ind_snap = self._latest_indicators.get(asset, {}).get(tf)
                 create_err = False
@@ -7646,7 +7802,9 @@ class IndicatorOrchestrator:
                 sym, tf, limit, observed_at_utc=observed_at_utc, start_ts_utc=start_ts_utc
             )
         if src == "twelvedata":
-            return await self._twelve.fetch_candles(sym, tf, limit, observed_at_utc=observed_at_utc)
+            return await self._twelve.fetch_candles(
+                sym, tf, limit, observed_at_utc=observed_at_utc, start_ts_utc=start_ts_utc
+            )
         logger.warning(f"Unknown source '{src}' for {asset}")
         return []
 
@@ -7687,6 +7845,7 @@ class IndicatorOrchestrator:
         cfg: dict,
         tf: str,
         obs_ts: int,
+        min_limit: int = 5,
     ) -> list[Candle]:
         """
         D1/D2: Fetch closed candles covering the full gap from oldest checkpoint to obs_ts.
@@ -7696,7 +7855,7 @@ class IndicatorOrchestrator:
 
         tf_sec = TF_SECONDS.get(tf, 3600)
         anchor = self._oldest_checkpoint(asset, tf)
-        missed_bars = ((obs_ts - anchor) // tf_sec + 2) if (anchor > 0 and obs_ts > anchor) else 5
+        missed_bars = ((obs_ts - anchor) // tf_sec + 2) if (anchor > 0 and obs_ts > anchor) else min_limit
 
         fetch_fn = self._fetch
         accepts_start = False
@@ -7710,18 +7869,25 @@ class IndicatorOrchestrator:
             accepts_start = False
 
         if missed_bars <= 300 or not accepts_start or anchor <= 0:
-            lim = max(5, min(300, int(missed_bars)))
+            lim = max(min_limit, min(300, int(missed_bars)))
             return await fetch_fn(asset, cfg, tf, limit=lim, observed_at_utc=obs_ts)
 
         # Paginate forward from first missing candle open_ts (= anchor) in chunks of 300
         collected_by_ts: dict[int, Candle] = {}
         cursor_start = int(anchor)
-        max_pages = min(20, (missed_bars // 290) + 2)
+        is_td = (cfg.get("source") == "twelvedata")
+        max_pages = min(50, (missed_bars // 250) + 3)
         for _ in range(max_pages):
             if cursor_start >= obs_ts:
                 break
             page = await fetch_fn(asset, cfg, tf, limit=300, observed_at_utc=obs_ts, start_ts_utc=cursor_start)
             if not page:
+                if is_td:
+                    next_window = cursor_start + 300 * tf_sec
+                    if next_window <= cursor_start or next_window >= obs_ts:
+                        break
+                    cursor_start = next_window
+                    continue
                 break
             max_ts_page = cursor_start
             for c in page:
@@ -7729,9 +7895,17 @@ class IndicatorOrchestrator:
                 collected_by_ts[c_ts] = c
                 if c_ts > max_ts_page:
                     max_ts_page = c_ts
-            if max_ts_page <= cursor_start or max_ts_page >= obs_ts or len(page) < 300:
+            if max_ts_page >= obs_ts:
                 break
-            cursor_start = max_ts_page
+            if is_td:
+                next_cursor = max(max_ts_page, cursor_start + 300 * tf_sec) if len(page) < 300 else max_ts_page
+                if next_cursor <= cursor_start:
+                    break
+                cursor_start = next_cursor
+            else:
+                if max_ts_page <= cursor_start or len(page) < 300:
+                    break
+                cursor_start = max_ts_page
         return [collected_by_ts[k] for k in sorted(collected_by_ts.keys())]
 
     async def _process_asset_close(
@@ -7744,11 +7918,12 @@ class IndicatorOrchestrator:
     ) -> dict[str, Optional[TradeAdvice]]:
         """
         WP-3 Synchronized Scheduler Path:
-        Phase 1: Fetch all due timeframes, run contiguous-grid filtering FIRST, and verify that
-                 every due timeframe in a simultaneous batch has target_close_ts contiguously ready
-                 before pushing to buffers or clearing pending batch state.
-        Phase 2: Retry any pending advice insert before newer bars, then evaluate RuleEngine,
-                 MTF As-Of ConfluenceDecisionEngine.decide(), and SignalOutcomeTracker per stream.
+        Phase 1: Fetch all due timeframes, run contiguous-grid filtering FIRST, verify that
+                 every due timeframe in a simultaneous batch has target_close_ts contiguously ready,
+                 and push ONLY candles <= eval_ts so simultaneous MTF snapshots never overflow or look ahead.
+        Phase 2: Retry any pending advice insert before newer bars, replay full contiguous history into
+                 SignalOutcomeTracker (never dropping bars > buffer_size), evaluate eval_candle (T),
+                 and only then push and evaluate any subsequent bars (> T) one by one.
         """
         cfg = CONFIG["assets"].get(asset, {})
         if not cfg or not cfg.get("enabled", True):
@@ -7757,6 +7932,7 @@ class IndicatorOrchestrator:
         now_utc = int(time.time())
         obs_ts = self._effective_observed_ts(cfg, now_ts=now_utc) if target_close_ts is None else max(now_utc, int(target_close_ts))
         updated_tfs: dict[str, list[Candle]] = {}
+        eval_ts_map: dict[str, int] = {}
         prev_last_proc_map: dict[str, int] = {}
 
         # Phase 1: Fetch all due timeframes concurrently (with retry if target_close_ts is delayed)
@@ -7837,23 +8013,26 @@ class IndicatorOrchestrator:
                 return {}
             self._pending_simultaneous_batches.pop(asset, None)
 
-        # Push contiguous candles & compute indicators for ALL due timeframes before calling decide()
+        # Push ONLY candles <= eval_ts & compute exact as-of indicators for ALL due timeframes before calling decide()
         for tf in due_tfs:
             buf, last_proc, to_push, new_closed = staged[tf]
-            for c in to_push:
-                buf.push(c)
-
             if new_closed:
                 eval_ts = (
                     int(target_close_ts)
                     if (is_simul_batch and any(int(c.ts) == int(target_close_ts) for c in new_closed))
                     else int(new_closed[-1].ts)
                 )
-                self._last_processed_close_ts[(asset, tf)] = int(new_closed[-1].ts)
-                ind = _compute_indicators_as_of(buf, eval_ts) or _compute_indicators_with_zone(buf)
-                self._latest_indicators.setdefault(asset, {})[tf] = ind
+                eval_ts_map[tf] = eval_ts
+                for c in to_push:
+                    if int(c.ts) <= eval_ts:
+                        buf.push(c)
+                ind = _compute_indicators_as_of(buf, eval_ts)
+                if ind is not None:
+                    self._latest_indicators.setdefault(asset, {})[tf] = ind
                 updated_tfs[tf] = new_closed
             else:
+                for c in to_push:
+                    buf.push(c)
                 if self.outcome_tracker and len(buf) > 0:
                     # Retry any pending advice insert even if no newer candle arrived
                     pending_adv = self._pending_advice_inserts.get((asset, tf))
@@ -7863,23 +8042,22 @@ class IndicatorOrchestrator:
                         if self.outcome_tracker._stream_create_status.get((asset, tf)) != "error":
                             self._pending_advice_inserts.pop((asset, tf), None)
                     if f"{asset}_{tf}" in self.outcome_tracker._active_tracks:
-                        self.outcome_tracker.backfill_active_tracks(asset, tf, list(buf._buf))
+                        full_bars = to_push if to_push else list(buf._buf)
+                        self.outcome_tracker.backfill_active_tracks(asset, tf, full_bars)
 
-        # Phase 2: All due buffers & indicators are now up-to-date -> evaluate rules, MTF advice, and tracker
+        # Phase 2: All due buffers & indicators are aligned at <= eval_ts -> evaluate rules, MTF advice, and tracker
         results: dict[str, Optional[TradeAdvice]] = {}
         enabled_tfs = CONFIG.get("TRACKER_ENABLED_TIMEFRAMES", ["1h", "4h"])
         for tf in due_tfs:
             if tf not in updated_tfs:
                 continue
             new_closed = updated_tfs[tf]
-            eval_candle = (
-                next((c for c in new_closed if int(c.ts) == int(target_close_ts)), new_closed[-1])
-                if is_simul_batch
-                else new_closed[-1]
-            )
-            latest = new_closed[-1]
+            eval_ts = eval_ts_map[tf]
+            eval_candle = next((c for c in new_closed if int(c.ts) == eval_ts), new_closed[-1])
             buf = self._bufs[asset][tf]
-            ind = self._latest_indicators[asset][tf]
+            ind = self._latest_indicators.get(asset, {}).get(tf)
+            if ind is None:
+                continue
 
             # D1/D2/D5: Retry any previously failed advice insert BEFORE evaluating newer bars
             if self.outcome_tracker and tf in enabled_tfs:
@@ -7911,9 +8089,12 @@ class IndicatorOrchestrator:
             results[tf] = advice
 
             if self.outcome_tracker and tf in enabled_tfs:
-                # WP-3/D1/D4: Strictly evaluate tracker up to eval_candle (T) and record advice at T
-                # BEFORE processing any subsequent bars (T+1h) so future closures never permit overlapping tracks at T!
-                prior_bars = [c for c in list(buf._buf) if int(c.ts) < int(eval_candle.ts)]
+                # D1/D2/WP-3: Replay ALL contiguous bars before eval_candle (including bars evicted from 300-bar CircularBuffer)
+                prior_map: dict[int, Candle] = {int(c.ts): c for c in buf._buf if int(c.ts) < int(eval_candle.ts)}
+                for c in new_closed:
+                    if int(c.ts) < int(eval_candle.ts):
+                        prior_map[int(c.ts)] = c
+                prior_bars = [prior_map[k] for k in sorted(prior_map.keys())]
                 if prior_bars:
                     self.outcome_tracker.backfill_active_tracks(asset, tf, prior_bars)
                     if not self.outcome_tracker.last_backfill_ok:
@@ -7939,11 +8120,15 @@ class IndicatorOrchestrator:
                         self._pending_advice_inserts[(asset, tf)] = (int(eval_candle.ts), advice)
                         self._last_processed_close_ts[(asset, tf)] = prev_last_proc_map.get(tf, 0)
                         continue
+                self._last_processed_close_ts[(asset, tf)] = int(eval_candle.ts)
 
-                # Now process any newer contiguous bars strictly after eval_candle (e.g. T+1h) in chronological order
+                # Now push and evaluate any newer contiguous bars strictly after eval_candle (e.g. T+1h..T+350h) one by one
                 after_bars = [c for c in new_closed if int(c.ts) > int(eval_candle.ts)]
                 for next_c in after_bars:
-                    ind_next = _compute_indicators_as_of(buf, int(next_c.ts)) or _compute_indicators_with_zone(buf)
+                    buf.push(next_c)
+                    ind_next = _compute_indicators_as_of(buf, int(next_c.ts))
+                    if ind_next is None:
+                        break
                     self._latest_indicators.setdefault(asset, {})[tf] = ind_next
                     adv_next = self._compute_advice_for_asset(asset, tf, ind_next, decision_ts_utc=int(next_c.ts))
                     self.outcome_tracker.process_closed_candle(
@@ -7953,7 +8138,6 @@ class IndicatorOrchestrator:
                         latest_advice=adv_next,
                     )
                     if self.outcome_tracker._stream_write_failed.get((asset, tf), False):
-                        self._last_processed_close_ts[(asset, tf)] = int(eval_candle.ts)
                         break
                     if adv_next:
                         self.outcome_tracker.maybe_create_track(
@@ -7964,8 +8148,16 @@ class IndicatorOrchestrator:
                         )
                         if self.outcome_tracker._stream_create_status.get((asset, tf)) == "error":
                             self._pending_advice_inserts[(asset, tf)] = (int(next_c.ts), adv_next)
-                            self._last_processed_close_ts[(asset, tf)] = int(eval_candle.ts)
                             break
+                    self._last_processed_close_ts[(asset, tf)] = int(next_c.ts)
+            else:
+                after_bars = [c for c in new_closed if int(c.ts) > int(eval_candle.ts)]
+                for next_c in after_bars:
+                    buf.push(next_c)
+                    ind_next = _compute_indicators_as_of(buf, int(next_c.ts))
+                    if ind_next is not None:
+                        self._latest_indicators.setdefault(asset, {})[tf] = ind_next
+                self._last_processed_close_ts[(asset, tf)] = int(new_closed[-1].ts)
         return results
 
     # ------------------------------------------------------------- per-candle
