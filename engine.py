@@ -2749,6 +2749,31 @@ class SignalOutcomeTracker:
         if not is_candidate:
             return None
 
+        # D1/D2: Reject retroactive track creation if an existing track on this stream was active at candle_ts
+        # (e.g. startup backfilled an active track through T+4h SL while advice was trimmed back to T+3h).
+        try:
+            with self._get_connection() as conn:
+                overlap_row = conn.execute(
+                    """
+                    SELECT track_id, created_at_ts, closed_at_ts FROM signal_tracks
+                    WHERE asset = ? AND timeframe = ?
+                      AND COALESCE(signal_candle_ts, created_at_ts) <= ?
+                      AND (closed_at_ts IS NULL OR closed_at_ts > ?)
+                    LIMIT 1
+                    """,
+                    (asset, timeframe, int(candle_ts), int(candle_ts)),
+                ).fetchone()
+            if overlap_row is not None:
+                logger.info(
+                    f"[Tracker] Skipping retroactive track at {candle_ts} for [{asset} {timeframe}]: "
+                    f"overlaps existing track {overlap_row['track_id'][:8]}."
+                )
+                return None
+        except Exception as exc:
+            logger.error(f"[Tracker] Overlap check failed for [{asset} {timeframe}]: {exc}")
+            self._stream_create_status[(asset, timeframe)] = "error"
+            return None
+
         planned_entry = float(advice.entry_price or advice.entry_zone)
         stop_loss = float(advice.stop_loss)
 
@@ -7936,24 +7961,38 @@ class IndicatorOrchestrator:
             return
         buf.push(candle)
 
+    def _seed_rules_from_buffer(self, asset: str, tf: str, buf: CircularBuffer, lookback_bars: int = 4) -> None:
+        """
+        D1/D2 & WP-DISCORD: Warm up RuleEngine._prev and per-stream conflict signal history
+        from the trailing closed candles in `buf` with Discord dispatch strictly disabled,
+        so the very first live bar after startup/recovery detects state transitions (EMA cross, RSI, ATR).
+        """
+        if buf is None or len(buf) == 0:
+            return
+        tail_bars = list(buf._buf)[-max(1, int(lookback_bars)):]
+        for c in tail_bars:
+            ind_c = _compute_indicators_as_of(buf, int(c.ts))
+            if ind_c is not None:
+                self._evaluate_rules_for_candle(asset, tf, ind_c, int(c.ts), dispatch_alerts=False)
+
     def _trim_unpaired_shared_tail(
         self,
         asset: str,
         asset_staged: dict[str, list[Candle]],
     ) -> dict[str, list[Candle]]:
         """
-        WP-3: During startup (_init_buffers) or hot-reload (reload_asset_buffers), if one timeframe
-        (e.g. 1h) already has a shared close boundary bar (e.g. T+4h) that a co-closing timeframe
-        (e.g. 4h) has NOT yet received (including when the co-closing timeframe returned empty []),
-        trim the unpaired tail (>= shared_ts) from buffer/advice/checkpoint and queue the shared
-        boundary for synchronized retry.
+        WP-3: During startup (_init_buffers) or hot-reload (reload_asset_buffers), verify that
+        every shared close timestamp within the overlapping/tail range is present in ALL co-closing
+        timeframes (including when a peer has an internal hole like [T, T+8h] missing T+4h, or returned []).
+        Trims ALL timeframes strictly before the earliest missing shared boundary and queues it for retry.
         """
         active_tfs = set(asset_staged.keys()) | set(self._bufs.get(asset, {}).keys())
         if len(active_tfs) <= 1:
             return {tf: list(bars) for tf, bars in asset_staged.items()}
 
-        # Build set of available timestamps per timeframe (both newly staged and already in buffer)
+        # Build set, min, and max of available timestamps per timeframe (newly staged + existing buffer)
         avail_by_tf: dict[str, set[int]] = {}
+        min_ts_by_tf: dict[str, int] = {}
         max_ts_by_tf: dict[str, int] = {}
         for tf in active_tfs:
             ts_set: set[int] = {int(c.ts) for c in asset_staged.get(tf, [])}
@@ -7961,55 +8000,58 @@ class IndicatorOrchestrator:
             if existing_buf is not None:
                 ts_set.update(int(c.ts) for c in existing_buf._buf)
             avail_by_tf[tf] = ts_set
+            min_ts_by_tf[tf] = min(ts_set) if ts_set else 0
             max_ts_by_tf[tf] = max(ts_set) if ts_set else 0
 
-        trimmed: dict[str, list[Candle]] = {}
+        earliest_blocked_ts: Optional[int] = None
+        earliest_req_tfs: list[str] = []
+
         for tf, bars in asset_staged.items():
-            blocked_ts: Optional[int] = None
-            blocked_req_tfs: list[str] = []
-            # 1) Check against co-closing timeframes that already have data: halt at first shared bar > other's latest
+            # 1) Check every shared close boundary within or ahead of any non-empty peer's window
             for c in bars:
                 c_ts = int(c.ts)
                 req_tfs = self._expected_co_closing_tfs(asset, c_ts, active_tfs=active_tfs)
                 if len(req_tfs) > 1:
-                    missing_late = [
+                    missing_peer = [
                         rtf for rtf in req_tfs
                         if rtf != tf
                         and max_ts_by_tf.get(rtf, 0) > 0
-                        and c_ts > max_ts_by_tf[rtf]
+                        and c_ts >= min_ts_by_tf.get(rtf, 0)
                         and c_ts not in avail_by_tf.get(rtf, set())
                     ]
-                    if missing_late:
-                        blocked_ts = c_ts
-                        blocked_req_tfs = req_tfs
+                    if missing_peer:
+                        if earliest_blocked_ts is None or c_ts < earliest_blocked_ts:
+                            earliest_blocked_ts = c_ts
+                            earliest_req_tfs = req_tfs
                         break
 
-            # 2) If a co-closing timeframe returned completely empty ([]), hold back the latest shared boundary in bars
-            if blocked_ts is None:
-                for c in reversed(bars):
-                    c_ts = int(c.ts)
-                    req_tfs = self._expected_co_closing_tfs(asset, c_ts, active_tfs=active_tfs)
-                    if len(req_tfs) > 1:
-                        missing_empty = [
-                            rtf for rtf in req_tfs
-                            if rtf != tf and max_ts_by_tf.get(rtf, 0) == 0
-                        ]
-                        if missing_empty:
-                            blocked_ts = c_ts
-                            blocked_req_tfs = req_tfs
-                        break
+            # 2) If a co-closing peer returned completely empty ([]), hold back the latest shared boundary in bars
+            for c in reversed(bars):
+                c_ts = int(c.ts)
+                req_tfs = self._expected_co_closing_tfs(asset, c_ts, active_tfs=active_tfs)
+                if len(req_tfs) > 1:
+                    missing_empty = [
+                        rtf for rtf in req_tfs
+                        if rtf != tf and max_ts_by_tf.get(rtf, 0) == 0
+                    ]
+                    if missing_empty:
+                        if earliest_blocked_ts is None or c_ts < earliest_blocked_ts:
+                            earliest_blocked_ts = c_ts
+                            earliest_req_tfs = req_tfs
+                    break
 
-            if blocked_ts is not None:
-                logger.warning(
-                    f"[{asset} {tf}] Startup/reload halting before unpaired shared close ts={blocked_ts} "
-                    f"(waiting for co-closing timeframes {blocked_req_tfs})."
-                )
-                if asset not in self._pending_simultaneous_batches:
-                    self._pending_simultaneous_batches[asset] = (blocked_ts, list(blocked_req_tfs), 1, time.time())
-                trimmed[tf] = [c for c in bars if int(c.ts) < blocked_ts]
-            else:
-                trimmed[tf] = list(bars)
-        return trimmed
+        if earliest_blocked_ts is not None:
+            logger.warning(
+                f"[{asset}] Startup/reload halting all timeframes before unpaired shared close ts={earliest_blocked_ts} "
+                f"(waiting for co-closing timeframes {earliest_req_tfs})."
+            )
+            if asset not in self._pending_simultaneous_batches:
+                self._pending_simultaneous_batches[asset] = (earliest_blocked_ts, list(earliest_req_tfs), 1, time.time())
+            return {
+                tf: [c for c in bars if int(c.ts) < earliest_blocked_ts]
+                for tf, bars in asset_staged.items()
+            }
+        return {tf: list(bars) for tf, bars in asset_staged.items()}
 
     async def _init_buffers(self) -> None:
         logger.info("Pre-filling circular buffers with historical data...")
@@ -8035,7 +8077,7 @@ class IndicatorOrchestrator:
                 asset_raw_staged[tf] = to_push
                 await asyncio.sleep(1)   # respect rate limits during init
 
-            # WP-3: Trim unpaired shared-close tail (e.g. 1h has T+4h while 4h is at T or empty) before pushing/advising
+            # WP-3: Trim unpaired shared-close tail (e.g. 1h has T+4h while 4h is missing T+4h or empty) before pushing/advising
             synced_staged = self._trim_unpaired_shared_tail(asset, asset_raw_staged)
             for tf in cfg["timeframes"]:
                 buf = self._bufs[asset][tf]
@@ -8045,6 +8087,7 @@ class IndicatorOrchestrator:
                 if len(buf) > 0:
                     ind = _compute_indicators_with_zone(buf)
                     self._latest_indicators.setdefault(asset, {})[tf] = ind
+                    self._seed_rules_from_buffer(asset, tf, buf)
 
         # D1/D2: Backfill any missed closed candles for active tracks BEFORE creating new tracks
         # Replay full contiguous history (staged_to_push) so bars > buffer_size are never dropped before tracker reads them.
@@ -8119,6 +8162,7 @@ class IndicatorOrchestrator:
                 if len(buf) > 0:
                     ind = _compute_indicators_with_zone(buf)
                     self._latest_indicators.setdefault(asset, {})[tf] = ind
+                    self._seed_rules_from_buffer(asset, tf, buf)
 
             # Backfill active tracks & recompute advice for reloaded assets; only advance checkpoint on DB success
             enabled_tfs = CONFIG.get("TRACKER_ENABLED_TIMEFRAMES", ["1h", "4h"])
@@ -8312,15 +8356,18 @@ class IndicatorOrchestrator:
         candle_ts: int,
         dispatch_alerts: bool = True,
     ) -> list[Signal]:
-        """Run RuleEngine.evaluate() in candle order, update per-stream signal history, and optionally dispatch alerts."""
+        """Run RuleEngine.evaluate() in candle order, update per-stream signal history (deduped by type+ts), and optionally dispatch alerts."""
         stream_q = self._recent_signals_by_stream.setdefault((asset, tf), deque(maxlen=50))
+        existing_keys = {(s.get("signal_type"), s.get("ts")) for s in stream_q}
         sigs = self._rules.evaluate(ind)
         for sig in sigs:
             sig.ts = int(candle_ts)
-            logger.info(f"  >> {sig.signal_type}")
-            sig_dict = sig.to_dict()
-            self._recent_signals.appendleft(sig_dict)
-            stream_q.appendleft(sig_dict)
+            if (sig.signal_type, sig.ts) not in existing_keys:
+                logger.info(f"  >> {sig.signal_type}")
+                sig_dict = sig.to_dict()
+                self._recent_signals.appendleft(sig_dict)
+                stream_q.appendleft(sig_dict)
+                existing_keys.add((sig.signal_type, sig.ts))
             if dispatch_alerts:
                 if self._notifier is not None:
                     asyncio.create_task(self._notifier.dispatch_signal(sig))
@@ -8362,7 +8409,9 @@ class IndicatorOrchestrator:
 
         async def _fetch_one(tf: str) -> tuple[str, list[Candle]]:
             self._process_timeframe(asset, tf)
-            candles = await self._fetch_from_checkpoint(asset, cfg, tf, obs_ts=obs_ts)
+            buf_cur = self._bufs.get(asset, {}).get(tf)
+            req_min_limit = 300 if (buf_cur is None or len(buf_cur) < 60) else 5
+            candles = await self._fetch_from_checkpoint(asset, cfg, tf, obs_ts=obs_ts, min_limit=req_min_limit)
             if target_close_ts is not None and int(target_close_ts) <= obs_ts:
                 for _ in range(max(0, int(max_retries))):
                     ready = (
@@ -8374,7 +8423,7 @@ class IndicatorOrchestrator:
                         break
                     if retry_delay_seconds > 0:
                         await asyncio.sleep(retry_delay_seconds)
-                    candles = await self._fetch_from_checkpoint(asset, cfg, tf, obs_ts=obs_ts)
+                    candles = await self._fetch_from_checkpoint(asset, cfg, tf, obs_ts=obs_ts, min_limit=req_min_limit)
             return tf, candles
 
         fetched_pairs = await asyncio.gather(*[_fetch_one(tf) for tf in due_tfs])
@@ -8494,6 +8543,7 @@ class IndicatorOrchestrator:
                 if bootstrap_bars and len(buf) > 0:
                     ind_boot = _compute_indicators_with_zone(buf)
                     self._latest_indicators.setdefault(asset, {})[tf] = ind_boot
+                    self._seed_rules_from_buffer(asset, tf, buf)
                 new_closed = live_new_closed
                 older_bars = [c for c in to_push if int(c.ts) < boot_cutoff]
             else:

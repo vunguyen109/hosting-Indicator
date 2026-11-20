@@ -5427,8 +5427,8 @@ class TestRound12AuditFixes(unittest.TestCase):
 
                     async def _mock_fetch(asset, cfg, tf, limit=300, observed_at_utc=None, start_ts_utc=None):
                         if tf == "1h":
-                            return bars_1h
-                        return bars_4h_full if state["4h_ready"] else []
+                            return bars_1h[-limit:]
+                        return bars_4h_full[-limit:] if state["4h_ready"] else []
 
                     orch._fetch = _mock_fetch
                     orch._effective_observed_ts = lambda cfg, now_ts=None: t4 + 60
@@ -5580,6 +5580,246 @@ class TestRound12AuditFixes(unittest.TestCase):
                     await orch._process_asset_close("BTC", ["1h"], target_close_ts=t5)
                     await orig_sleep(0)
                     self.assertTrue(any(ts == t5 for _, ts in spy.sent))
+                finally:
+                    CONFIG["assets"] = orig_assets
+                    asyncio.sleep = orig_sleep
+
+        asyncio.run(_run())
+
+
+class TestRound13AuditFixes(unittest.TestCase):
+    """Regression suite for Round 12 Audit findings (1 Blocker, 3 Majors)."""
+
+    def test_blocker1_4h_internal_hole_at_t4_halts_startup_and_recovers_both_tfs_when_t4_arrives(self):
+        """Blocker 1: When 4h has [T, T+8h] (missing T+4h) and 1h has up to T+4h, startup halts before T+4h and recomputes both on recovery."""
+        from engine import IndicatorOrchestrator, SignalOutcomeTracker, CONFIG
+
+        t0 = 1700006400
+        t4 = t0 + 4 * 3600
+        t8 = t0 + 8 * 3600
+        bars_1h = [Candle(ts=t0 - (59 - i) * 3600, open=100 + i * 0.2, high=101 + i * 0.2, low=99 + i * 0.2, close=100 + i * 0.2) for i in range(59)] + [
+            Candle(ts=t0 + h * 3600, open=112 + h * 0.3, high=113 + h * 0.3, low=111 + h * 0.3, close=112.5 + h * 0.3)
+            for h in range(5)  # T .. T+4h
+        ]
+        bars_4h_base = [Candle(ts=t0 - (59 - i) * 14400, open=100 + i * 0.2, high=101 + i * 0.2, low=99 + i * 0.2, close=100 + i * 0.2) for i in range(59)] + [
+            Candle(ts=t0, open=112, high=113, low=111, close=112.5),
+        ]
+        # Internal hole: has T and T+8h, MISSING T+4h!
+        bars_4h_hole = bars_4h_base + [Candle(ts=t8, open=114, high=115, low=113, close=114.5)]
+        bars_4h_fixed = bars_4h_base + [
+            Candle(ts=t4, open=112.5, high=114, low=112, close=113.7),
+            Candle(ts=t8, open=114, high=115, low=113, close=114.5),
+        ]
+
+        async def _run():
+            with tempfile.TemporaryDirectory() as tmp_dir:
+                orig_assets = CONFIG["assets"]
+                orig_sleep = asyncio.sleep
+                try:
+                    CONFIG["assets"] = {"BTC": {**orig_assets["BTC"], "timeframes": ["1h", "4h"]}}
+                    async def _no_sleep(_): return None
+                    asyncio.sleep = _no_sleep
+
+                    orch = IndicatorOrchestrator()
+                    orch.outcome_tracker = SignalOutcomeTracker(db_path=os.path.join(tmp_dir, "r13_b1.db"))
+                    state = {"fixed": False}
+
+                    async def _mock_fetch(asset, cfg, tf, limit=300, observed_at_utc=None, start_ts_utc=None):
+                        if tf == "1h":
+                            return bars_1h[-limit:]
+                        return (bars_4h_fixed if state["fixed"] else bars_4h_hole)[-limit:]
+
+                    orch._fetch = _mock_fetch
+                    orch._effective_observed_ts = lambda cfg, now_ts=None: t8 + 60
+
+                    await orch._init_buffers()
+                    # Both 1h and 4h MUST halt strictly before T+4h (1h at T+3h, 4h at T) and queue T+4h!
+                    self.assertEqual(orch._last_processed_close_ts[("BTC", "1h")], t0 + 3 * 3600)
+                    self.assertEqual(orch._last_processed_close_ts[("BTC", "4h")], t0)
+                    self.assertIn("BTC", orch._pending_simultaneous_batches)
+                    self.assertEqual(orch._pending_simultaneous_batches["BTC"][0], t4)
+
+                    # Once T+4h arrives on 4h, BOTH 1h and 4h evaluate T+4h synchronously with valid MTF!
+                    state["fixed"] = True
+                    res = await orch._process_asset_close("BTC", ["1h", "4h"], target_close_ts=t4)
+                    self.assertEqual(orch._last_processed_close_ts[("BTC", "1h")], t4)
+                    self.assertEqual(orch._last_processed_close_ts[("BTC", "4h")], t4)
+                    self.assertIsNotNone(res.get("1h"))
+                    self.assertIsNotNone(res.get("4h"))
+                    self.assertIsNotNone(res["1h"].mtf_agreement)
+                finally:
+                    CONFIG["assets"] = orig_assets
+                    asyncio.sleep = orig_sleep
+
+        asyncio.run(_run())
+
+    def test_major1_empty_4h_recovery_respects_limit_and_fetches_full_indicator_window(self):
+        """Major 1: When empty 4h recovers and mock strictly enforces `limit`, engine requests >=60 bars so ema_slow/atr/mtf_agreement are populated."""
+        from engine import IndicatorOrchestrator, SignalOutcomeTracker, CONFIG
+
+        t0 = 1700006400
+        t4 = t0 + 4 * 3600
+        bars_1h = [Candle(ts=t0 - (79 - i) * 3600, open=100 + i * 0.2, high=101 + i * 0.2, low=99 + i * 0.2, close=100 + i * 0.2) for i in range(80)] + [
+            Candle(ts=t0 + h * 3600, open=116 + h * 0.3, high=117 + h * 0.3, low=115 + h * 0.3, close=116.5 + h * 0.3)
+            for h in range(1, 5)
+        ]
+        bars_4h_80 = [Candle(ts=t0 - (78 - i) * 14400, open=100 + i * 0.2, high=101 + i * 0.2, low=99 + i * 0.2, close=100 + i * 0.2) for i in range(79)] + [
+            Candle(ts=t4, open=116, high=118, low=115, close=117.5),
+        ]
+
+        async def _run():
+            with tempfile.TemporaryDirectory() as tmp_dir:
+                orig_assets = CONFIG["assets"]
+                orig_sleep = asyncio.sleep
+                try:
+                    CONFIG["assets"] = {"BTC": {**orig_assets["BTC"], "timeframes": ["1h", "4h"]}}
+                    async def _no_sleep(_): return None
+                    asyncio.sleep = _no_sleep
+
+                    orch = IndicatorOrchestrator()
+                    orch.outcome_tracker = SignalOutcomeTracker(db_path=os.path.join(tmp_dir, "r13_m1.db"))
+                    state = {"4h_ready": False}
+                    requested_4h_limits = []
+
+                    async def _mock_fetch(asset, cfg, tf, limit=5, observed_at_utc=None, start_ts_utc=None):
+                        if tf == "1h":
+                            return bars_1h[-limit:]
+                        requested_4h_limits.append(limit)
+                        return bars_4h_80[-limit:] if state["4h_ready"] else []
+
+                    orch._fetch = _mock_fetch
+                    orch._effective_observed_ts = lambda cfg, now_ts=None: t4 + 60
+
+                    await orch._init_buffers()
+                    self.assertEqual(len(orch._bufs["BTC"]["4h"]), 0)
+
+                    state["4h_ready"] = True
+                    res = await orch._process_asset_close("BTC", ["1h", "4h"], target_close_ts=t4)
+                    self.assertGreaterEqual(requested_4h_limits[-1], 60)
+                    ind_4h = orch._latest_indicators["BTC"]["4h"]
+                    self.assertIsNotNone(ind_4h.get("ema_slow"))
+                    self.assertIsNotNone(ind_4h.get("atr"))
+                    self.assertIsNotNone(res["1h"].mtf_agreement)
+                finally:
+                    CONFIG["assets"] = orig_assets
+                    asyncio.sleep = orig_sleep
+
+        asyncio.run(_run())
+
+    def test_major2_first_live_bar_after_startup_emits_transition_signals_while_startup_stays_silent(self):
+        """Major 2: Startup seeds RuleEngine._prev silently (0 Discord alerts), and first live bar emits state-transition signals (EMA_CROSS_UP/RSI/ATR)."""
+        from engine import IndicatorOrchestrator, SignalOutcomeTracker, CONFIG
+
+        t0 = 1700006400
+        t1 = t0 + 3600
+        # Gentle downtrend so EMA_fast < EMA_slow at t0, then sharp breakout candle at t1 crosses EMA_fast > EMA_slow + RSI overbought + ATR spike!
+        hist_1h = [
+            Candle(ts=t0 - (59 - i) * 3600, open=120 - i * 0.25, high=120.3 - i * 0.25, low=119.7 - i * 0.25, close=120 - i * 0.25)
+            for i in range(60)
+        ]
+        live_bar = Candle(ts=t1, open=105.0, high=190.0, low=104.5, close=188.0)
+
+        class _SpyNotifier:
+            def __init__(self):
+                self.sent = []
+            async def dispatch_signal(self, sig):
+                self.sent.append((sig.signal_type, sig.ts))
+
+        async def _run():
+            with tempfile.TemporaryDirectory() as tmp_dir:
+                orig_assets = CONFIG["assets"]
+                orig_sleep = asyncio.sleep
+                try:
+                    CONFIG["assets"] = {"BTC": {**orig_assets["BTC"], "timeframes": ["1h"]}}
+                    async def _no_sleep(_): return None
+                    asyncio.sleep = _no_sleep
+
+                    orch = IndicatorOrchestrator()
+                    orch.outcome_tracker = SignalOutcomeTracker(db_path=os.path.join(tmp_dir, "r13_m2.db"))
+                    spy = _SpyNotifier()
+                    orch._notifier = spy
+                    phase = {"live": False}
+
+                    async def _mock_fetch(asset, cfg, tf, limit=300, observed_at_utc=None, start_ts_utc=None):
+                        src = hist_1h + ([live_bar] if phase["live"] else [])
+                        return src[-limit:]
+
+                    orch._fetch = _mock_fetch
+                    orch._effective_observed_ts = lambda cfg, now_ts=None: (t1 + 60) if phase["live"] else (t0 + 60)
+
+                    await orch._init_buffers()
+                    await orig_sleep(0)
+                    # Startup MUST emit zero Discord alerts, while RuleEngine._prev is already seeded!
+                    self.assertEqual(spy.sent, [])
+                    self.assertIn("1h", orch._rules._prev.get("BTC", {}))
+
+                    # First live bar MUST emit state-transition signals (not just BB_BREAKOUT_UP)!
+                    phase["live"] = True
+                    await orch._process_asset_close("BTC", ["1h"], target_close_ts=t1)
+                    await orig_sleep(0)
+                    emitted_types = {st for st, ts in spy.sent if ts == t1}
+                    self.assertIn("EMA_CROSS_UP", emitted_types)
+                    self.assertIn("RSI_OVERBOUGHT", emitted_types)
+                    self.assertIn("ATR_SPIKE", emitted_types)
+                finally:
+                    CONFIG["assets"] = orig_assets
+                    asyncio.sleep = orig_sleep
+
+        asyncio.run(_run())
+
+    def test_major3_startup_backfill_past_trimmed_advice_never_creates_overlapping_track(self):
+        """Major 3: When active track [T..T+4h] closes SL at T+4h during startup backfill while 1h advice is trimmed to T+3h, no overlapping track is created at T+3h."""
+        from engine import IndicatorOrchestrator, SignalOutcomeTracker, TrackStatus, TradeAdvice, CONFIG
+
+        t0 = 1700006400
+        t3 = t0 + 3 * 3600
+        t4 = t0 + 4 * 3600
+        # Strong uptrend so advice at T+3h is BUY
+        bars_1h = [Candle(ts=t0 - (59 - i) * 3600, open=100 + i * 0.5, high=101 + i * 0.5, low=99 + i * 0.5, close=100.5 + i * 0.5) for i in range(59)] + [
+            Candle(ts=t0, open=130, high=131, low=129, close=130.5),
+            Candle(ts=t0 + 3600, open=130.5, high=132, low=130, close=131.5),
+            Candle(ts=t0 + 2 * 3600, open=131.5, high=133, low=131, close=132.5),
+            Candle(ts=t3, open=132.5, high=134, low=132, close=133.5),
+            Candle(ts=t4, open=133.5, high=134, low=110, close=112),  # SL hit at T+4h!
+        ]
+        bars_4h_late = [Candle(ts=t0 - (59 - i) * 14400, open=100 + i * 0.5, high=101 + i * 0.5, low=99 + i * 0.5, close=100.5 + i * 0.5) for i in range(59)] + [
+            Candle(ts=t0, open=130, high=131, low=129, close=130.5),
+        ]
+
+        async def _run():
+            with tempfile.TemporaryDirectory() as tmp_dir:
+                db_path = os.path.join(tmp_dir, "r13_m3.db")
+                # Pre-existing active track created at T (entry 130.5 at T+1h, SL 120 hit at T+4h)
+                tr_pre = SignalOutcomeTracker(db_path=db_path)
+                adv_t0 = TradeAdvice(action="BUY", confidence="Cao", confidence_score=4, entry_type="now", entry_price=130.5, stop_loss=120.0, take_profit_1=160.0)
+                tr_pre.maybe_create_track("BTC", "1h", adv_t0, candle_ts=t0)
+                del tr_pre
+
+                orig_assets = CONFIG["assets"]
+                orig_sleep = asyncio.sleep
+                try:
+                    CONFIG["assets"] = {"BTC": {**orig_assets["BTC"], "timeframes": ["1h", "4h"]}}
+                    async def _no_sleep(_): return None
+                    asyncio.sleep = _no_sleep
+
+                    orch = IndicatorOrchestrator()
+                    orch.outcome_tracker = SignalOutcomeTracker(db_path=db_path)
+                    async def _mock_fetch(asset, cfg, tf, limit=300, observed_at_utc=None, start_ts_utc=None):
+                        return (bars_1h if tf == "1h" else bars_4h_late)[-limit:]
+                    orch._fetch = _mock_fetch
+                    orch._effective_observed_ts = lambda cfg, now_ts=None: t4 + 60
+
+                    await orch._init_buffers()
+
+                    with orch.outcome_tracker._get_connection() as c:
+                        rows = c.execute(
+                            "SELECT track_id, signal_candle_ts, status, closed_at_ts FROM signal_tracks WHERE asset='BTC' AND timeframe='1h' ORDER BY created_at_ts ASC"
+                        ).fetchall()
+                    # MUST have ONLY the 1 original track (closed_sl at T+4h), NEVER a second overlapping track at T+3h!
+                    self.assertEqual(len(rows), 1)
+                    self.assertEqual(rows[0]["signal_candle_ts"], t0)
+                    self.assertEqual(rows[0]["status"], TrackStatus.CLOSED_SL.value)
+                    self.assertEqual(rows[0]["closed_at_ts"], t4)
                 finally:
                     CONFIG["assets"] = orig_assets
                     asyncio.sleep = orig_sleep

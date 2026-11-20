@@ -1,26 +1,24 @@
-# REPORT (Executor — Round 12)
+# REPORT (Executor — Round 13)
 
 ## Đã làm
-Khắc phục triệt để toàn bộ **1 Blocker, 2 Major và 1 Minor** trong `handoff/AUDIT.md` (Round 11):
+Khắc phục triệt để toàn bộ **1 Blocker và 3 Major** trong `handoff/AUDIT.md` (Round 12):
 
 ### Khắc phục Blocker
-1. **WP-3 — Xử lý khung trả rỗng (`[]`) lúc khởi động/hot-reload và bootstrap lịch sử sâu khi khung đó phục hồi (`engine.py`: `IndicatorOrchestrator._trim_unpaired_shared_tail`, `_init_buffers`, `reload_asset_buffers`, `_process_asset_close`)**:
-   - Trong `_trim_unpaired_shared_tail()`: khi một khung cùng đóng trả rỗng (`max_ts_by_tf[rtf] == 0`), vẫn giữ lại mốc giao nhau cuối cùng ở trạng thái chờ (`_pending_simultaneous_batches`) và cắt phần đuôi `>= blocked_ts` của khung kia.
-   - Trong `_init_buffers()` và `reload_asset_buffers()`: không công bố advice hoặc tạo track mới trên tài sản đa khung khi còn khung cùng đóng rỗng (`has_empty_peer`), vẫn giữ đầy đủ backfill cho các active track đang mở.
-   - Trong `_process_asset_close()`: khi một khung trước đó rỗng (`last_proc == 0 and len(buf) == 0`) phục hồi với lịch sử sâu hơn cửa sổ của khung kia (VD `4h` trả 60–300 nến), nạp toàn bộ nến `< target_close_ts` làm dữ liệu khởi tạo (bootstrap) trực tiếp vào buffer và chỉ đưa nến `>= target_close_ts` vào vòng replay đồng bộ `bars_by_ts`, tránh kẹt đồng đóng ở mốc quá khứ xa.
-   - Đã thêm regression test cho ca `4h` trả `[]` lúc khởi động rồi phục hồi với lịch sử sâu hơn cửa sổ `1h`, xác nhận cả `advice` lẫn checkpoint ở `T+4h`.
+1. **WP-3 — Kiểm tra chính xác sự hiện diện của từng timestamp đồng đóng trên toàn bộ phạm vi giao nhau lúc startup/reload (`engine.py`: `IndicatorOrchestrator._trim_unpaired_shared_tail`)**:
+   - Thay vì chỉ kiểm tra `c_ts > max_ts_by_tf[rtf]`, `_trim_unpaired_shared_tail()` kiểm tra mọi mốc đồng đóng `c_ts >= min_ts_by_tf[rtf]` không tồn tại trong `avail_by_tf[rtf]` (bao gồm cả lỗ hổng nội bộ như `4h` có `[T, T+8h]` nhưng thiếu `T+4h`, cũng như trường hợp `rtf` trả `[]`).
+   - Tìm mốc đồng đóng thiếu sớm nhất `earliest_blocked_ts` trên toàn bộ tài sản, cắt đồng loạt tất cả các khung về `< earliest_blocked_ts`, và xếp `(earliest_blocked_ts, earliest_req_tfs)` vào `_pending_simultaneous_batches` để tính lại advice đồng bộ cho cả 2 khung khi nến thiếu đến bù.
+   - Đã thêm regression test cho kịch bản `4h` có `[T, T+8h]` thiếu `T+4h` lúc startup và phục hồi đồng bộ cả `1h`/`4h` khi `T+4h` đến bù.
 
 ### Khắc phục Major
-1. **D1/D2 và WP-3 — Không chặn các nến sớm hơn đã sẵn sàng khi mốc đồng đóng cuối batch thiếu khung kia (`engine.py`: `IndicatorOrchestrator._process_asset_close`)**:
-   - Khi `is_simul_batch` thiếu `target_close_ts` trên một khung, vẫn cập nhật hàng đợi `_pending_simultaneous_batches` nhưng không `return {}` sớm trước vòng replay; cho phép toàn bộ nến `< target_close_ts` đã sẵn sàng (VD `1h` tại `T+1h`, `T+2h`, `T+3h`) được xử lý ngay vào buffer, `RuleEngine`, `advice`, `SignalOutcomeTracker` (khớp lệnh & SL ngay ở lượt poll đầu tiên) rồi dừng sạch trước `target_close_ts`.
-   - Đã thêm regression test kiểm tra market track tạo tại `T` khớp lệnh tại `T+1h` và đóng `CLOSED_SL` tại `T+2h`, checkpoint `1h` tiến tới `T+3h` ngay ở lần poll đầu tiên khi `4h` chưa có `T+4h`.
-2. **D1/D2 và WP-DISCORD — Chặn phát lại cảnh báo Discord lịch sử trong lượt retry sau khởi động/hot-reload (`engine.py`: `IndicatorOrchestrator._startup_history_cutoff_ts`, `_init_buffers`, `reload_asset_buffers`, `_process_asset_close`)**:
-   - Ghi nhận mốc giới hạn lịch sử `_startup_history_cutoff_ts[(asset, tf)] = max(..., int(obs_ts))` trong `_init_buffers()` và `reload_asset_buffers()`.
-   - Trong `_process_asset_close()`, truyền `dispatch_alerts = (ts_step > cutoff_ts)` vào `_evaluate_rules_for_candle()`: các nến lịch sử thuộc mốc khởi động khi retry vẫn dựng đủ `RuleEngine` và `_recent_signals_by_stream` nhưng tắt gửi Discord; các nến live mới (`> cutoff_ts`) gửi Discord bình thường.
-   - Đã thêm regression test kiểm chứng cả lượt retry phục hồi `T+4h` (có `BB_BREAKOUT_DOWN` trong lịch sử, 0 cảnh báo Discord) và nến live `T+5h` sau đó (gửi cảnh báo Discord bình thường).
-
-### Khắc phục Minor
-- Thêm helper `_push_if_not_older(buf, candle)` trong `IndicatorOrchestrator`, bỏ qua các nến lịch sử cũ hơn `buf.latest.ts` trước khi gọi `buf.push()` trong `reload_asset_buffers()` và `_process_asset_close()` (vẫn giữ dữ liệu cũ cho backfill tracker và vẫn cho phép thay thế nến có timestamp bằng `buf.latest.ts`), loại bỏ hoàn toàn spam `WARNING` trong log khi retry.
+1. **WP-3 — Yêu cầu đủ cửa sổ lịch sử (`min_limit=300`) khi khung có buffer rỗng (`< 60` nến) phục hồi (`engine.py`: `IndicatorOrchestrator._process_asset_close`)**:
+   - Trong `_fetch_one(tf)`, truyền `min_limit = 300 if (buf_cur is None or len(buf_cur) < 60) else 5` vào `_fetch_from_checkpoint()`, đảm bảo khung phục hồi sau khi trả `[]` tải đủ nến để tính đầy đủ `ema_slow`, `atr` và `mtf_agreement` (đồng thời vẫn phân trang từ checkpoint nếu có active track cũ hơn 300 nến).
+   - Đã sửa mock trong test Round 12 tôn trọng `limit` và thêm regression test mới với nguồn 80 nến `4h`, xác nhận `requested_limit >= 60`, `ema_slow is not None`, `atr is not None` và `mtf_agreement is not None`.
+2. **D1/D2 và WP-DISCORD — Dựng lại trạng thái `RuleEngine._prev` và lịch sử conflict ở chế độ im lặng lúc startup, hot-reload và bootstrap (`engine.py`: `IndicatorOrchestrator._seed_rules_from_buffer`, `_evaluate_rules_for_candle`, `_init_buffers`, `reload_asset_buffers`, `_process_asset_close`)**:
+   - Thêm `_seed_rules_from_buffer()` chạy `_evaluate_rules_for_candle(..., dispatch_alerts=False)` trên 4 nến đóng gần nhất của buffer lúc startup, hot-reload và bootstrap khung rỗng; đồng thời khử trùng tín hiệu theo `(signal_type, ts)` trong `_recent_signals_by_stream`.
+   - Đã thêm regression test xác nhận startup không gửi cảnh báo Discord nào (0 alert), `RuleEngine._prev["BTC"]["1h"]` đã được dựng, và nến live đầu tiên phát đầy đủ `EMA_CROSS_UP`, `RSI_OVERBOUGHT`, `ATR_SPIKE`.
+3. **D1/D2 — Từ chối tạo track hồi tố chồng lấn khoảng hoạt động của track trước đó (`engine.py`: `SignalOutcomeTracker.maybe_create_track`)**:
+   - Trong `maybe_create_track()`, kiểm tra SQLite trước khi tạo track mới: nếu đã tồn tại track trên cùng `(asset, timeframe)` thỏa `COALESCE(signal_candle_ts, created_at_ts) <= candle_ts AND (closed_at_ts IS NULL OR closed_at_ts > candle_ts)`, từ chối tạo track hồi tố (trả `None`, giữ `_stream_create_status = "skipped"`).
+   - Đã thêm regression test cho kịch bản startup backfill đóng track `[T..T+4h]` tại `T+4h` trong khi advice `1h` dừng ở `T+3h`: SQLite chỉ có duy nhất 1 track gốc đóng tại `T+4h`, tuyệt đối không tạo thêm track chồng lấn tại `T+3h`.
 
 ### Bảng số liệu Q1 (Fixture UTC 6 nến `1h`, 2 lệnh BUY market, `entry=100.0`, `ATR=2.0`)
 - Chính sách đóng cuối fixture đồng nhất: mark-to-market theo `close` của nến cuối với `status='expired'`.
@@ -45,8 +43,8 @@ Khắc phục triệt để toàn bộ **1 Blocker, 2 Major và 1 Minor** trong 
 
 ## Cách kiểm tra / lệnh đã chạy và kết quả
 1. **`python -m pytest -q`**:
-   - **`149 passed in 42.36s`** (0 failed, 0 skipped — bao gồm toàn bộ regression tests gốc + `TestWP2AndTrackerAndMTFAndDiscordAndQ1`, `TestRound2AuditFixes` .. `TestRound12AuditFixes`).
-2. **`git status --porcelain`** (trước khi commit Round 12):
+   - **`153 passed in 43.01s`** (0 failed, 0 skipped — bao gồm toàn bộ regression tests gốc + `TestWP2AndTrackerAndMTFAndDiscordAndQ1`, `TestRound2AuditFixes` .. `TestRound13AuditFixes`).
+2. **`git status --porcelain`** (trước khi commit Round 13):
    ```text
     M PROJECT_ARCHITECTURE.md
     M engine.py
@@ -54,13 +52,13 @@ Khắc phục triệt để toàn bộ **1 Blocker, 2 Major và 1 Minor** trong 
     M scripts/run_loop.sh
     M test_engine.py
    ```
-3. **`git diff --stat`** (trước khi commit Round 12):
+3. **`git diff --stat`** (trước khi commit Round 13):
    ```text
     PROJECT_ARCHITECTURE.md | 610 +++++++++++++++++++++---------------------------
-    engine.py               |  99 ++++++--
+    engine.py               | 146 ++++++++----
     handoff/TASK.md         | 110 ++++++++-
     scripts/run_loop.sh     |  19 +-
-    test_engine.py          | 195 ++++++++++++++++
+    test_engine.py          | 244 ++++++++++++++++++-
    ```
 
 ## Chưa làm / hạn chế / chưa test
