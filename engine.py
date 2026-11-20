@@ -1585,8 +1585,12 @@ class ConfluenceDecisionEngine:
                 if int((s.get("ts") if isinstance(s, dict) else getattr(s, "ts", 0)) or 0) >= cutoff_ts
                 and int((s.get("ts") if isinstance(s, dict) else getattr(s, "ts", 0)) or 0) <= int(current_candle_ts)
             ]
-        relevant.sort(key=lambda x: x.get("ts", 0) if isinstance(x, dict) else getattr(x, "ts", 0))
-        recent_window = relevant[-lookback:] if lookback > 0 else []
+            relevant.sort(key=lambda x: x.get("ts", 0) if isinstance(x, dict) else getattr(x, "ts", 0))
+            # WP-3: Inspect ALL signals within the [current_candle_ts - lookback*tf_sec, current_candle_ts] window
+            recent_window = relevant
+        else:
+            relevant.sort(key=lambda x: x.get("ts", 0) if isinstance(x, dict) else getattr(x, "ts", 0))
+            recent_window = relevant[-lookback:] if lookback > 0 else []
 
         trend_is_up = trend in (TrendState.STRONG_UP, TrendState.LEAN_UP)
         trend_is_down = trend in (TrendState.STRONG_DOWN, TrendState.LEAN_DOWN)
@@ -1600,7 +1604,7 @@ class ConfluenceDecisionEngine:
         return False
 
     def check_mtf_agreement(self, trend_current_tf: TrendState, trend_other_tf: Optional[TrendState]) -> Optional[bool]:
-        if trend_other_tf is None:
+        if trend_other_tf is None or trend_other_tf == TrendState.NEUTRAL:
             return None
         up_states = (TrendState.STRONG_UP, TrendState.LEAN_UP)
         down_states = (TrendState.STRONG_DOWN, TrendState.LEAN_DOWN)
@@ -2188,12 +2192,6 @@ class SignalOutcomeTracker:
                     CREATE INDEX IF NOT EXISTS idx_signal_tracks_created
                     ON signal_tracks(created_at_ts);
                 """)
-                cursor.execute("""
-                    CREATE UNIQUE INDEX IF NOT EXISTS idx_signal_tracks_unique_candle
-                    ON signal_tracks(asset, timeframe, signal_candle_ts)
-                    WHERE signal_candle_ts IS NOT NULL;
-                """)
-
                 # One-time idempotent TZ-suspect marking for pre-WP-2 XAU/OIL historical records
                 meta_row = cursor.execute(
                     "SELECT value FROM tracker_meta WHERE key = 'wp2_tz_migration_ts'"
@@ -2214,6 +2212,46 @@ class SignalOutcomeTracker:
                         "INSERT OR REPLACE INTO tracker_meta(key, value) VALUES ('wp2_tz_migration_ts', ?)",
                         (str(cutoff_ts),),
                     )
+
+                # Backfill signal_candle_ts for reliable clean legacy rows (deduplicating before unique index)
+                cursor.execute(
+                    """
+                    UPDATE signal_tracks
+                    SET signal_candle_ts = created_at_ts
+                    WHERE signal_candle_ts IS NULL
+                      AND (data_quality IS NULL OR data_quality = 'clean')
+                      AND rowid IN (
+                          SELECT MIN(rowid)
+                          FROM signal_tracks
+                          WHERE (data_quality IS NULL OR data_quality = 'clean')
+                          GROUP BY asset, timeframe, COALESCE(signal_candle_ts, created_at_ts)
+                      )
+                      AND NOT EXISTS (
+                          SELECT 1 FROM signal_tracks s2
+                          WHERE s2.asset = signal_tracks.asset
+                            AND s2.timeframe = signal_tracks.timeframe
+                            AND s2.signal_candle_ts = signal_tracks.created_at_ts
+                      );
+                    """
+                )
+                # Backfill minimum safe last_evaluated_candle_ts for legacy rows missing checkpoint
+                cursor.execute(
+                    """
+                    UPDATE signal_tracks
+                    SET last_evaluated_candle_ts = MAX(
+                        COALESCE(closed_at_ts, 0),
+                        COALESCE(entry_filled_at_ts, 0),
+                        created_at_ts
+                    )
+                    WHERE last_evaluated_candle_ts IS NULL;
+                    """
+                )
+
+                cursor.execute("""
+                    CREATE UNIQUE INDEX IF NOT EXISTS idx_signal_tracks_unique_candle
+                    ON signal_tracks(asset, timeframe, signal_candle_ts)
+                    WHERE signal_candle_ts IS NOT NULL;
+                """)
                 conn.commit()
             logger.info(f"[Tracker] SQLite initialized successfully at {self.db_path}")
         except Exception as exc:
@@ -2249,12 +2287,36 @@ class SignalOutcomeTracker:
         try:
             with self._get_connection() as conn:
                 cursor = conn.cursor()
-                q = f"SELECT payload_json FROM signal_tracks WHERE status IN ({','.join(['?']*len(active_statuses))})"
+                q = (
+                    "SELECT payload_json, data_quality, signal_candle_ts, last_evaluated_candle_ts, "
+                    "pending_bars_elapsed, open_bars_elapsed, same_bar_ambiguous, "
+                    "conservative_r, optimistic_r, entry_filled_at_ts "
+                    f"FROM signal_tracks WHERE status IN ({','.join(['?']*len(active_statuses))})"
+                )
                 cursor.execute(q, active_statuses)
                 rows = cursor.fetchall()
                 for r in rows:
                     try:
                         p = json.loads(r["payload_json"])
+                        # Preserve SQL data_quality column (e.g. suspect_tz) so backfill never overwrites it
+                        sql_dq = r["data_quality"] if "data_quality" in r.keys() and r["data_quality"] else None
+                        effective_dq = sql_dq or p.get("data_quality") or "clean"
+                        # Recover minimum safe checkpoint across SQL column + fill/TP timestamps
+                        checkpoint_candidates = [
+                            val for val in (
+                                r["last_evaluated_candle_ts"] if "last_evaluated_candle_ts" in r.keys() else None,
+                                p.get("last_evaluated_candle_ts"),
+                                p.get("tp2_hit_at_ts"),
+                                p.get("tp1_hit_at_ts"),
+                                r["entry_filled_at_ts"] if "entry_filled_at_ts" in r.keys() else None,
+                                p.get("entry_filled_at_ts"),
+                                p.get("created_at_ts"),
+                            )
+                            if val is not None
+                        ]
+                        safe_last_eval = int(max(checkpoint_candidates)) if checkpoint_candidates else int(p["created_at_ts"])
+                        sql_sig_ts = r["signal_candle_ts"] if "signal_candle_ts" in r.keys() else None
+                        effective_sig_ts = sql_sig_ts if sql_sig_ts is not None else p.get("signal_candle_ts")
                         track = SignalTrack(
                             track_id=p["track_id"],
                             created_at_ts=p["created_at_ts"],
@@ -2282,14 +2344,14 @@ class SignalOutcomeTracker:
                             realized_margin_pnl_pct=p.get("realized_margin_pnl_pct", 0.0),
                             expiry_at_ts=p.get("expiry_at_ts", 0),
                             result_note=p.get("result_note", ""),
-                            signal_candle_ts=p.get("signal_candle_ts", p.get("created_at_ts")),
-                            last_evaluated_candle_ts=p.get("last_evaluated_candle_ts", p.get("created_at_ts")),
-                            pending_bars_elapsed=int(p.get("pending_bars_elapsed", 0)),
-                            open_bars_elapsed=int(p.get("open_bars_elapsed", 0)),
-                            data_quality=p.get("data_quality", "clean"),
-                            same_bar_ambiguous=int(p.get("same_bar_ambiguous", 0)),
-                            conservative_r=p.get("conservative_r"),
-                            optimistic_r=p.get("optimistic_r"),
+                            signal_candle_ts=effective_sig_ts,
+                            last_evaluated_candle_ts=safe_last_eval,
+                            pending_bars_elapsed=int(r["pending_bars_elapsed"] if "pending_bars_elapsed" in r.keys() and r["pending_bars_elapsed"] is not None else p.get("pending_bars_elapsed", 0)),
+                            open_bars_elapsed=int(r["open_bars_elapsed"] if "open_bars_elapsed" in r.keys() and r["open_bars_elapsed"] is not None else p.get("open_bars_elapsed", 0)),
+                            data_quality=effective_dq,
+                            same_bar_ambiguous=int(r["same_bar_ambiguous"] if "same_bar_ambiguous" in r.keys() and r["same_bar_ambiguous"] is not None else p.get("same_bar_ambiguous", 0)),
+                            conservative_r=r["conservative_r"] if "conservative_r" in r.keys() and r["conservative_r"] is not None else p.get("conservative_r"),
+                            optimistic_r=r["optimistic_r"] if "optimistic_r" in r.keys() and r["optimistic_r"] is not None else p.get("optimistic_r"),
                         )
                         key = f"{track.asset}_{track.timeframe}"
                         self._active_tracks[key] = track
@@ -2640,6 +2702,20 @@ class SignalOutcomeTracker:
         if int(candle.ts) <= int(last_eval):
             return track
 
+        # Snapshot pre-bar state so SQLite write failure rolls back cleanly without advancing checkpoint
+        prev_state = dict(track.__dict__)
+
+        def _commit_or_rollback(finish: bool = False) -> Optional[SignalTrack]:
+            if finish:
+                if not self._finish_track(track):
+                    track.__dict__.update(prev_state)
+                    return None
+                return track
+            if not self._save_track(track):
+                track.__dict__.update(prev_state)
+                return None
+            return track
+
         track.last_evaluated_candle_ts = int(candle.ts)
         leverage = self.config.get("TRACKER_DEFAULT_LEVERAGE", 5)
 
@@ -2655,8 +2731,7 @@ class SignalOutcomeTracker:
                     track.status = TrackStatus.INVALIDATED.value
                     track.closed_at_ts = int(candle.ts)
                     track.result_note = "Khuyến nghị bị vô hiệu hóa trước khi giá khớp Entry."
-                    self._finish_track(track)
-                    return track
+                    return _commit_or_rollback(finish=True)
 
             track.pending_bars_elapsed += 1
 
@@ -2678,6 +2753,34 @@ class SignalOutcomeTracker:
                     actual_entry = max(track.planned_entry, float(candle.open))
 
             if filled:
+                # D3/D4: Handle gap through SL immediately at fill open (prevents inverted risk_unit & false positive R)
+                gap_through_sl = (
+                    (track.direction == "BUY" and float(candle.open) <= track.stop_loss)
+                    or (track.direction == "SELL" and float(candle.open) >= track.stop_loss)
+                )
+                if gap_through_sl:
+                    planned_risk = max(abs(track.planned_entry - track.stop_loss), 1e-6)
+                    gap_exit = float(candle.open)
+                    gap_r = (
+                        (gap_exit - track.planned_entry) / planned_risk
+                        if track.direction == "BUY"
+                        else (track.planned_entry - gap_exit) / planned_risk
+                    )
+                    gap_pnl_pct = (
+                        ((gap_exit - track.planned_entry) / track.planned_entry)
+                        if track.direction == "BUY"
+                        else ((track.planned_entry - gap_exit) / track.planned_entry)
+                    ) * leverage * 100.0
+                    track.actual_entry = round(float(actual_entry), 4)
+                    track.entry_filled_at_ts = int(candle.ts)
+                    track.sl_hit_at_ts = int(candle.ts)
+                    track.closed_at_ts = int(candle.ts)
+                    track.status = TrackStatus.CLOSED_SL.value
+                    track.realized_r = gap_r
+                    track.realized_margin_pnl_pct = gap_pnl_pct
+                    track.result_note = f"Gap xuyên Stop Loss ngay tại giá mở cửa {gap_exit:.4f} ({gap_r:.2f}R)."
+                    return _commit_or_rollback(finish=True)
+
                 track.status = TrackStatus.OPEN.value
                 track.actual_entry = round(float(actual_entry), 4)
                 track.entry_filled_at_ts = int(candle.ts)
@@ -2687,10 +2790,11 @@ class SignalOutcomeTracker:
                 open_candles = self.config.get("TRACK_OPEN_EXPIRY_CANDLES", {}).get(timeframe, default_open)
                 track.expiry_at_ts = int(candle.ts + open_candles * tf_sec)
                 track.result_note = f"Đã khớp Entry tại {track.actual_entry:.4f}. Bắt đầu theo dõi TP/SL."
-                self._save_track(track)
-                logger.info(f"[Tracker] Track {track.track_id[:8]} filled Entry @ {track.actual_entry}")
-                # ANTI-LOOK-AHEAD BIAS: Do NOT evaluate TP/SL on the same candle that filled Entry!
-                return track
+                res = _commit_or_rollback(finish=False)
+                if res is not None:
+                    logger.info(f"[Tracker] Track {track.track_id[:8]} filled Entry @ {track.actual_entry}")
+                # ANTI-LOOK-AHEAD BIAS: Do NOT evaluate intrabar TP/SL on the same candle that filled Entry!
+                return res
 
             # D3: Expire pending track based on actual closed trading candles elapsed
             pending_limit = self.config.get("TRACK_PENDING_EXPIRY_CANDLES", {}).get(timeframe, 5)
@@ -2698,11 +2802,9 @@ class SignalOutcomeTracker:
                 track.status = TrackStatus.EXPIRED.value
                 track.closed_at_ts = int(candle.ts)
                 track.result_note = "Lệnh chờ hết hạn theo dõi do không khớp Entry trong số nến quy định."
-                self._finish_track(track)
-                return track
+                return _commit_or_rollback(finish=True)
 
-            self._save_track(track)
-            return track
+            return _commit_or_rollback(finish=False)
 
         # ---------------------------------------------------------------------
         # 2. Track is OPEN, PARTIAL_TP1, or PARTIAL_TP2
@@ -2765,16 +2867,16 @@ class SignalOutcomeTracker:
                 # Conservative (SL-first with gap)
                 cons_r = track.realized_r + r_at_exit(sl_exit_price) * rem_frac
 
-                # Optimistic (TP-first, then remaining hits SL if TP3 not reached)
+                # Optimistic (TP-first, then remaining hits SL if position not fully closed)
                 opt_r = track.realized_r
                 opt_rem = rem_frac
                 if track.status == TrackStatus.OPEN.value and tp1_hit and tp1_p is not None:
                     opt_r += r_at_exit(tp1_p) * pct1
                     opt_rem = max(0.0, opt_rem - pct1)
-                if track.status in (TrackStatus.OPEN.value, TrackStatus.PARTIAL_TP1.value) and tp2_hit and tp2_p is not None:
+                if track.status in (TrackStatus.OPEN.value, TrackStatus.PARTIAL_TP1.value) and tp2_hit and tp2_p is not None and opt_rem > 1e-9:
                     opt_r += r_at_exit(tp2_p) * pct2
                     opt_rem = max(0.0, opt_rem - pct2)
-                if tp3_hit and tp3_p is not None:
+                if tp3_hit and tp3_p is not None and opt_rem > 1e-9:
                     opt_r += r_at_exit(tp3_p) * pct3
                     opt_rem = max(0.0, opt_rem - pct3)
                 if opt_rem > 1e-9:
@@ -2791,8 +2893,7 @@ class SignalOutcomeTracker:
                     f"Nến cùng lúc chạm SL và TP (conservative={track.conservative_r:+.2f}R, "
                     f"optimistic={track.optimistic_r:+.2f}R)."
                 )
-                self._finish_track(track)
-                return track
+                return _commit_or_rollback(finish=True)
 
             # ---------------- Case A: Status is OPEN ----------------
             if track.status == TrackStatus.OPEN.value:
@@ -2800,6 +2901,11 @@ class SignalOutcomeTracker:
                     track.tp1_hit_at_ts = int(candle.ts)
                     track.realized_r += r_at_exit(tp1_p) * pct1
                     track.realized_margin_pnl_pct += margin_pnl_at_exit(tp1_p) * pct1
+                    if max(0.0, 1.0 - pct1) <= 1e-9 or len(track.tp_levels) <= 1:
+                        track.status = TrackStatus.CLOSED_TP3.value
+                        track.closed_at_ts = int(candle.ts)
+                        track.result_note = f"Đạt toàn bộ mục tiêu TP1 tại {tp1_p:.4f}, hoàn tất 100% vị thế."
+                        return _commit_or_rollback(finish=True)
                     track.status = TrackStatus.PARTIAL_TP1.value
                     track.result_note = f"Đạt TP1 tại {tp1_p:.4f}, chốt {int(pct1*100)}% vị thế."
 
@@ -2807,6 +2913,11 @@ class SignalOutcomeTracker:
                         track.tp2_hit_at_ts = int(candle.ts)
                         track.realized_r += r_at_exit(tp2_p) * pct2
                         track.realized_margin_pnl_pct += margin_pnl_at_exit(tp2_p) * pct2
+                        if max(0.0, 1.0 - pct1 - pct2) <= 1e-9 or len(track.tp_levels) <= 2:
+                            track.status = TrackStatus.CLOSED_TP3.value
+                            track.closed_at_ts = int(candle.ts)
+                            track.result_note = f"Đạt toàn bộ TP1-TP2 tại {tp2_p:.4f}, hoàn tất 100% vị thế."
+                            return _commit_or_rollback(finish=True)
                         track.status = TrackStatus.PARTIAL_TP2.value
                         track.result_note = f"Đạt TP1 và TP2 tại {tp2_p:.4f}, chốt {int((pct1+pct2)*100)}% vị thế."
 
@@ -2817,11 +2928,9 @@ class SignalOutcomeTracker:
                             track.status = TrackStatus.CLOSED_TP3.value
                             track.closed_at_ts = int(candle.ts)
                             track.result_note = "Đạt toàn bộ TP1-TP3, hoàn tất 100% vị thế thành công."
-                            self._finish_track(track)
-                            return track
+                            return _commit_or_rollback(finish=True)
 
-                    self._save_track(track)
-                    return track
+                    return _commit_or_rollback(finish=False)
 
                 elif sl_hit:
                     sl_r = r_at_exit(sl_exit_price)
@@ -2831,8 +2940,7 @@ class SignalOutcomeTracker:
                     track.realized_r = sl_r
                     track.realized_margin_pnl_pct = margin_pnl_at_exit(sl_exit_price)
                     track.result_note = f"Chạm Stop Loss tại {sl_exit_price:.4f} ({sl_r:.2f}R)."
-                    self._finish_track(track)
-                    return track
+                    return _commit_or_rollback(finish=True)
 
             # ---------------- Case B: Status is PARTIAL_TP1 ----------------
             elif track.status == TrackStatus.PARTIAL_TP1.value:
@@ -2840,6 +2948,11 @@ class SignalOutcomeTracker:
                     track.tp2_hit_at_ts = int(candle.ts)
                     track.realized_r += r_at_exit(tp2_p) * pct2
                     track.realized_margin_pnl_pct += margin_pnl_at_exit(tp2_p) * pct2
+                    if max(0.0, 1.0 - pct1 - pct2) <= 1e-9 or len(track.tp_levels) <= 2:
+                        track.status = TrackStatus.CLOSED_TP3.value
+                        track.closed_at_ts = int(candle.ts)
+                        track.result_note = f"Đạt toàn bộ TP2 tại {tp2_p:.4f}, hoàn tất 100% vị thế."
+                        return _commit_or_rollback(finish=True)
                     track.status = TrackStatus.PARTIAL_TP2.value
                     track.result_note = f"Đạt TP2 tại {tp2_p:.4f}, chốt thêm {int(pct2*100)}% vị thế."
 
@@ -2850,11 +2963,9 @@ class SignalOutcomeTracker:
                         track.status = TrackStatus.CLOSED_TP3.value
                         track.closed_at_ts = int(candle.ts)
                         track.result_note = "Đạt toàn bộ TP3, hoàn tất 100% vị thế thành công."
-                        self._finish_track(track)
-                        return track
+                        return _commit_or_rollback(finish=True)
 
-                    self._save_track(track)
-                    return track
+                    return _commit_or_rollback(finish=False)
 
                 elif sl_hit:
                     remaining_fraction = max(0.0, 1.0 - pct1)
@@ -2865,8 +2976,7 @@ class SignalOutcomeTracker:
                     track.realized_r += sl_r * remaining_fraction
                     track.realized_margin_pnl_pct += margin_pnl_at_exit(sl_exit_price) * remaining_fraction
                     track.result_note = f"Chạm Stop Loss tại {sl_exit_price:.4f} phần {int(remaining_fraction*100)}% vị thế còn lại sau khi đã chốt TP1."
-                    self._finish_track(track)
-                    return track
+                    return _commit_or_rollback(finish=True)
 
             # ---------------- Case C: Status is PARTIAL_TP2 ----------------
             elif track.status == TrackStatus.PARTIAL_TP2.value:
@@ -2877,8 +2987,7 @@ class SignalOutcomeTracker:
                     track.status = TrackStatus.CLOSED_TP3.value
                     track.closed_at_ts = int(candle.ts)
                     track.result_note = f"Đạt mục tiêu tối đa TP3 tại {tp3_p:.4f}. Hoàn tất toàn bộ vị thế."
-                    self._finish_track(track)
-                    return track
+                    return _commit_or_rollback(finish=True)
 
                 elif sl_hit:
                     remaining_fraction = max(0.0, 1.0 - pct1 - pct2)
@@ -2889,8 +2998,7 @@ class SignalOutcomeTracker:
                     track.realized_r += sl_r * remaining_fraction
                     track.realized_margin_pnl_pct += margin_pnl_at_exit(sl_exit_price) * remaining_fraction
                     track.result_note = f"Chạm Stop Loss tại {sl_exit_price:.4f} phần {int(remaining_fraction*100)}% vị thế còn lại sau khi đã chốt TP1 & TP2."
-                    self._finish_track(track)
-                    return track
+                    return _commit_or_rollback(finish=True)
 
             # D3: Check expiry ONLY if neither SL nor TP was hit on this bar
             default_open = 72 if timeframe == "1h" else 18
@@ -2904,10 +3012,9 @@ class SignalOutcomeTracker:
                     "Lệnh hết thời hạn theo dõi, đóng mô phỏng tại giá đóng cửa hiện tại.",
                 )
                 track.status = TrackStatus.EXPIRED.value
-                self._finish_track(track)
-                return track
+                return _commit_or_rollback(finish=True)
 
-            self._save_track(track)
+            return _commit_or_rollback(finish=False)
 
         return track
 
@@ -2941,16 +3048,19 @@ class SignalOutcomeTracker:
         track.closed_at_ts = int(closed_ts)
         track.result_note = note
 
-    def _finish_track(self, track: SignalTrack) -> None:
-        """Move track from active state to terminal state in database and refresh caches."""
+    def _finish_track(self, track: SignalTrack) -> bool:
+        """Move track from active state to terminal state ONLY after SQLite commit succeeds."""
         stream_key = f"{track.asset}_{track.timeframe}"
-        self._active_tracks.pop(stream_key, None)
         track.realized_r = round(track.realized_r, 4)
         track.realized_margin_pnl_pct = round(track.realized_margin_pnl_pct, 2)
-        self._save_track(track)
+        if not self._save_track(track):
+            logger.error(f"[Tracker] Failed to persist terminal track {track.track_id[:8]}; keeping active for retry.")
+            return False
+        self._active_tracks.pop(stream_key, None)
         self._cached_metrics = None
         self._trim_database_if_needed()
         logger.info(f"[Tracker] Finished track {track.track_id[:8]} [{track.asset} {track.timeframe}] Status={track.status} RealizedR={track.realized_r:.2f}R")
+        return True
 
     def get_metrics(
         self,
@@ -3001,9 +3111,11 @@ class SignalOutcomeTracker:
                 pending_count = 0
                 open_count = 0
 
+                non_ambiguous_closed_count = 0
                 closed_count = 0
                 win_count = 0
                 loss_count = 0
+                breakeven_count = 0
                 expired_count = 0
                 pending_expired_count = 0
                 invalidated_count = 0
@@ -3062,9 +3174,12 @@ class SignalOutcomeTracker:
                     if st == TrackStatus.EXPIRED.value and actual_entry is None:
                         pending_expired_count += 1
                         expired_count += 1
-                    elif st in (TrackStatus.CLOSED_TP3.value, TrackStatus.CLOSED_SL.value, TrackStatus.EXPIRED.value):
+                    elif st == TrackStatus.INVALIDATED.value:
+                        invalidated_count += 1
+                    elif actual_entry is not None and st in (TrackStatus.CLOSED_TP3.value, TrackStatus.CLOSED_SL.value, TrackStatus.EXPIRED.value):
                         if st == TrackStatus.EXPIRED.value:
                             expired_count += 1
+                        non_ambiguous_closed_count += 1
                         closed_count += 1
                         total_realized_r += rr
                         if rr > 0:
@@ -3073,6 +3188,8 @@ class SignalOutcomeTracker:
                         elif rr < 0:
                             loss_count += 1
                             sum_loss_r += abs(rr)
+                        else:
+                            breakeven_count += 1
 
                         cumulative_r += rr
                         if cumulative_r > peak_r:
@@ -3088,10 +3205,9 @@ class SignalOutcomeTracker:
                             "cumulative_r": round(cumulative_r, 2),
                         })
 
-                    elif st == TrackStatus.INVALIDATED.value:
-                        invalidated_count += 1
-                    elif st == TrackStatus.AMBIGUOUS.value:
+                    elif actual_entry is not None and st == TrackStatus.AMBIGUOUS.value:
                         ambiguous_count += 1
+                        closed_count += 1
                         c_r = r["conservative_r"] if "conservative_r" in r.keys() and r["conservative_r"] is not None else payload.get("conservative_r", -1.0)
                         o_r = r["optimistic_r"] if "optimistic_r" in r.keys() and r["optimistic_r"] is not None else payload.get("optimistic_r", 0.0)
                         c_r = float(c_r if c_r is not None else -1.0)
@@ -3112,20 +3228,17 @@ class SignalOutcomeTracker:
                 tp2_rate = round((tp2_hit_count / filled_tracks * 100.0), 1) if filled_tracks > 0 else 0.0
                 tp3_rate = round((tp3_hit_count / filled_tracks * 100.0), 1) if filled_tracks > 0 else 0.0
 
-                valid_closed = win_count + loss_count
-                win_rate = round((win_count / valid_closed * 100.0), 1) if valid_closed > 0 else 0.0
+                # Raw metrics: over non-ambiguous filled closed tracks (breakeven included in denominator)
+                win_rate = round((win_count / non_ambiguous_closed_count * 100.0), 1) if non_ambiguous_closed_count > 0 else 0.0
                 profit_factor = round(sum_win_r / sum_loss_r, 2) if sum_loss_r > 0 else None
-                expectancy_r = round(total_realized_r / closed_count, 2) if closed_count > 0 else 0.0
+                expectancy_r = round(total_realized_r / non_ambiguous_closed_count, 2) if non_ambiguous_closed_count > 0 else 0.0
 
-                # T3: Conservative & Optimistic bounds incorporating ambiguous bars
-                denom_with_amb = closed_count + ambiguous_count
-                valid_cons = valid_closed + cons_amb_wins + cons_amb_losses
-                valid_opt = valid_closed + opt_amb_wins + opt_amb_losses
-                conservative_win_rate = round(((win_count + cons_amb_wins) / valid_cons * 100.0), 1) if valid_cons > 0 else 0.0
-                conservative_expectancy_r = round((total_realized_r + cons_amb_r) / denom_with_amb, 2) if denom_with_amb > 0 else 0.0
-                optimistic_win_rate = round(((win_count + opt_amb_wins) / valid_opt * 100.0), 1) if valid_opt > 0 else 0.0
-                optimistic_expectancy_r = round((total_realized_r + opt_amb_r) / denom_with_amb, 2) if denom_with_amb > 0 else 0.0
-                ambiguous_rate_pct = round((ambiguous_count / denom_with_amb * 100.0), 1) if denom_with_amb > 0 else 0.0
+                # T3: Conservative & Optimistic bounds over ALL filled terminal tracks (closed_count includes ambiguous & breakeven)
+                conservative_win_rate = round(((win_count + cons_amb_wins) / closed_count * 100.0), 1) if closed_count > 0 else 0.0
+                conservative_expectancy_r = round((total_realized_r + cons_amb_r) / closed_count, 2) if closed_count > 0 else 0.0
+                optimistic_win_rate = round(((win_count + opt_amb_wins) / closed_count * 100.0), 1) if closed_count > 0 else 0.0
+                optimistic_expectancy_r = round((total_realized_r + opt_amb_r) / closed_count, 2) if closed_count > 0 else 0.0
+                ambiguous_rate_pct = round((ambiguous_count / closed_count * 100.0), 1) if closed_count > 0 else 0.0
 
                 warning = None
                 if closed_count < 30:
@@ -3139,6 +3252,7 @@ class SignalOutcomeTracker:
                     "closed_count": closed_count,
                     "win_count": win_count,
                     "loss_count": loss_count,
+                    "breakeven_count": breakeven_count,
                     "expired_count": expired_count,
                     "pending_expired_count": pending_expired_count,
                     "invalidated_count": invalidated_count,
@@ -3346,13 +3460,51 @@ class TelegramDispatcher:
             await self._session.close()
 
 
+_ALLOWED_DISCORD_WEBHOOK_HOSTS: frozenset[str] = frozenset({
+    "discord.com",
+    "discordapp.com",
+    "ptb.discord.com",
+    "canary.discord.com",
+    "ptb.discordapp.com",
+    "canary.discordapp.com",
+})
+_RE_DISCORD_WEBHOOK_PATH = re.compile(r"^/api/webhooks/\d+/[A-Za-z0-9_-]{10,}$")
+
+
+def _is_valid_discord_webhook_url(url: str, allow_loopback_for_test: bool = False) -> bool:
+    """
+    Validate Discord Webhook URL strictly to prevent SSRF:
+    - HTTPS only (unless allow_loopback_for_test=True for local TestServer)
+    - Allowed Discord hostnames only, no userinfo/query/fragment
+    - Path must match /api/webhooks/<numeric_id>/<token>
+    """
+    clean = (url or "").strip()
+    if not clean or clean.startswith(("YOUR_", "your_")):
+        return False
+    try:
+        parsed = urllib.parse.urlparse(clean)
+    except Exception:
+        return False
+    if parsed.username or parsed.password or parsed.query or parsed.fragment:
+        return False
+    host = (parsed.hostname or "").lower()
+    if allow_loopback_for_test and host in ("127.0.0.1", "localhost"):
+        if parsed.scheme not in ("http", "https"):
+            return False
+    else:
+        if parsed.scheme != "https" or host not in _ALLOWED_DISCORD_WEBHOOK_HOSTS or parsed.port is not None:
+            return False
+    return bool(_RE_DISCORD_WEBHOOK_PATH.match(parsed.path or ""))
+
+
 class DiscordNotifier:
     """
     WP-DISCORD: Async Discord Webhook notifier replacing Telegram as primary alert channel.
+    - Validates Discord webhook URL strictly against SSRF (HTTPS + Discord host/path, allow_redirects=False).
     - Sends HTTP POST JSON payload to DISCORD_WEBHOOK_URL (accepts 200/204).
     - Handles HTTP 429 Too Many Requests by sleeping for retry_after and retrying.
     - Enforces 10s request timeout and strict redaction in all logs/exceptions.
-    - Preserves anti-spam controls (alert_cooldown_minutes, dedup_window_seconds) and alert_history.
+    - Preserves anti-spam controls (alert_cooldown_minutes, dedup_window_seconds) with concurrent in-flight lock.
     """
 
     def __init__(
@@ -3361,9 +3513,11 @@ class DiscordNotifier:
         alert_cooldown_minutes: float = 15.0,
         dedup_window_seconds: float = 300.0,
         timeout_seconds: float = 10.0,
+        allow_loopback_for_test: bool = False,
     ) -> None:
         self._webhook_url: str = ""
         self._is_enabled: bool = False
+        self._allow_loopback_for_test: bool = bool(allow_loopback_for_test)
         self._session: Optional[aiohttp.ClientSession] = None
         self._cooldown_seconds: float = max(0.0, float(alert_cooldown_minutes) * 60.0)
         self._dedup_window_seconds: float = max(0.0, float(dedup_window_seconds))
@@ -3371,6 +3525,8 @@ class DiscordNotifier:
         self.alert_history: deque[dict] = deque(maxlen=200)
         self._last_sent_by_key: dict[tuple[str, str, str], float] = {}
         self._last_sent_by_stream: dict[tuple[str, str], float] = {}
+        self._inflight_keys: set[tuple[str, str, str]] = set()
+        self._inflight_streams: set[tuple[str, str]] = set()
         self.update_config(webhook_url)
 
     @property
@@ -3383,12 +3539,13 @@ class DiscordNotifier:
 
     def update_config(self, webhook_url: str) -> None:
         clean = (webhook_url or "").strip()
+        if clean and not _is_valid_discord_webhook_url(clean, allow_loopback_for_test=self._allow_loopback_for_test):
+            logger.warning(f"Rejected invalid Discord Webhook URL: {redact(clean)}")
+            self._webhook_url = ""
+            self._is_enabled = False
+            return
         self._webhook_url = clean
-        self._is_enabled = bool(
-            clean
-            and clean.lower().startswith(("https://", "http://"))
-            and not clean.startswith(("YOUR_", "your_"))
-        )
+        self._is_enabled = bool(clean)
         if self._is_enabled:
             logger.info("Discord Webhook notification is ENABLED.")
         else:
@@ -3403,7 +3560,7 @@ class DiscordNotifier:
         return self._session
 
     async def send(self, text: str, retries: int = 3) -> bool:
-        """Send a JSON payload to Discord Webhook. Returns True on HTTP 200/204."""
+        """Send a JSON payload to Discord Webhook (redirects disabled). Returns True on HTTP 200/204."""
         if not self._is_enabled:
             return True
         payload = {"content": str(text)[:2000]}
@@ -3413,6 +3570,7 @@ class DiscordNotifier:
                 async with session.post(
                     self._webhook_url,
                     json=payload,
+                    allow_redirects=False,
                     timeout=aiohttp.ClientTimeout(total=self._timeout_seconds),
                 ) as resp:
                     if resp.status in (200, 204):
@@ -3449,6 +3607,10 @@ class DiscordNotifier:
     def _is_suppressed(self, sig: Signal, now_ts: float) -> Optional[str]:
         dedup_key = (sig.asset, sig.timeframe, sig.signal_type)
         stream_key = (sig.asset, sig.timeframe)
+        if dedup_key in self._inflight_keys:
+            return "inflight_dedup"
+        if stream_key in self._inflight_streams and self._cooldown_seconds > 0:
+            return "inflight_cooldown"
         last_dedup = self._last_sent_by_key.get(dedup_key)
         if last_dedup is not None and (now_ts - last_dedup) < self._dedup_window_seconds:
             return "dedup_window"
@@ -3484,21 +3646,28 @@ class DiscordNotifier:
             })
             return True
 
-        ok = await self.send(sig.message)
-        if ok:
-            self._last_sent_by_key[dedup_key] = ts_now
-            self._last_sent_by_stream[stream_key] = ts_now
-        self.alert_history.appendleft({
-            "asset": sig.asset,
-            "timeframe": sig.timeframe,
-            "signal_type": sig.signal_type,
-            "price": sig.price,
-            "ts": int(ts_now),
-            "delivered": ok,
-            "channel": "discord",
-        })
-        logger.info(f"[DISCORD SIGNAL {'SENT' if ok else 'FAIL'}] {sig.asset} {sig.timeframe} {sig.signal_type}")
-        return ok
+        # Synchronously reserve in-flight slots BEFORE awaiting HTTP to prevent concurrent bypass
+        self._inflight_keys.add(dedup_key)
+        self._inflight_streams.add(stream_key)
+        try:
+            ok = await self.send(sig.message)
+            if ok:
+                self._last_sent_by_key[dedup_key] = ts_now
+                self._last_sent_by_stream[stream_key] = ts_now
+            self.alert_history.appendleft({
+                "asset": sig.asset,
+                "timeframe": sig.timeframe,
+                "signal_type": sig.signal_type,
+                "price": sig.price,
+                "ts": int(ts_now),
+                "delivered": ok,
+                "channel": "discord",
+            })
+            logger.info(f"[DISCORD SIGNAL {'SENT' if ok else 'FAIL'}] {sig.asset} {sig.timeframe} {sig.signal_type}")
+            return ok
+        finally:
+            self._inflight_keys.discard(dedup_key)
+            self._inflight_streams.discard(stream_key)
 
     async def close(self) -> None:
         if self._session and not self._session.closed:
@@ -3590,6 +3759,20 @@ def compare_tp_sl_geometries(
                         break
                     tracker.process_closed_candle(sim_asset, timeframe, fut_c)
 
+                # Uniform end-of-fixture mark-to-market close so all geometries share identical closed_count
+                rem_track = tracker._active_tracks.get(f"{sim_asset}_{timeframe}")
+                if rem_track is not None and rem_track.actual_entry is not None and candles_utc:
+                    final_c = candles_utc[-1]
+                    tracker._close_remaining_at_price(
+                        rem_track,
+                        final_c.close,
+                        leverage,
+                        int(final_c.ts),
+                        "End-of-fixture uniform close for Q1 geometry comparison.",
+                    )
+                    rem_track.status = TrackStatus.EXPIRED.value
+                    tracker._finish_track(rem_track)
+
             summary = tracker.get_performance_summary()
             results[name] = {
                 "geometry": geom,
@@ -3630,7 +3813,11 @@ class BinanceFetcher:
         self._session = session
 
     async def fetch_candles(
-        self, symbol: str, interval: str, limit: int = 300
+        self,
+        symbol: str,
+        interval: str,
+        limit: int = 300,
+        observed_at_utc: Optional[int] = None,
     ) -> list[Candle]:
         url    = f"{self._BASE}/api/v3/klines"
         params = {"symbol": symbol, "interval": interval, "limit": limit + 1}
@@ -3643,15 +3830,22 @@ class BinanceFetcher:
                     logger.warning(f"Binance {symbol}/{interval}: HTTP {resp.status}")
                     return []
                 rows = await resp.json(content_type=None)
-                return [
-                    Candle(
-                        ts=int(r[6]) // 1000,   # close-time ms -> s
+                obs_ts = int(time.time()) if observed_at_utc is None else int(observed_at_utc)
+                tf_sec = TF_SECONDS.get(interval, 3600)
+                candles: list[Candle] = []
+                for r in rows:
+                    open_ts_utc = int(r[0]) // 1000
+                    close_ts_utc = open_ts_utc + tf_sec
+                    if close_ts_utc > obs_ts:
+                        continue
+                    candles.append(Candle(
+                        ts=close_ts_utc,
                         open=float(r[1]), high=float(r[2]),
                         low=float(r[3]),  close=float(r[4]),
                         volume=float(r[5]),
-                    )
-                    for r in rows[:-1]   # drop last unclosed bar
-                ]
+                        open_ts_utc=open_ts_utc,
+                    ))
+                return candles[-limit:] if limit > 0 else candles
         except Exception as exc:
             logger.error(f"BinanceFetcher ({symbol}): {redact(exc)}")
             return []
@@ -3928,6 +4122,62 @@ class DiskWatchdog:
 # SECTION 9: CANDLE-CLOSE SCHEDULER  (timer arithmetic)
 # =============================================================================
 
+def _get_nyse_tz() -> datetime.tzinfo:
+    """Return America/New_York tzinfo if available (stdlib zoneinfo), else fixed UTC-5 fallback."""
+    try:
+        from zoneinfo import ZoneInfo
+        return ZoneInfo("America/New_York")
+    except Exception:
+        return datetime.timezone(datetime.timedelta(hours=-5))
+
+
+def next_oil_nyse_poll_schedule(
+    timeframes: list[str],
+    offset: int = 20,
+    now_ts: Optional[float] = None,
+) -> tuple[float, int, list[str]]:
+    """
+    WP-2: Compute next NYSE-anchored poll wait for OIL (USO: regular session 09:30..16:00 ET).
+    - 1h candle closes: 10:30, 11:30, 12:30, 13:30, 14:30, 15:30, 16:00 ET
+    - 4h candle closes: 13:30, 16:00 ET
+    Returns (wait_seconds, target_close_ts_utc, due_timeframes).
+    Never skips a poll if now_ts is inside the [close_ts, close_ts + offset) settle window.
+    """
+    now = time.time() if now_ts is None else float(now_ts)
+    ny_tz = _get_nyse_tz()
+    dt_now_ny = datetime.datetime.fromtimestamp(now, tz=ny_tz)
+
+    schedule_et = {
+        "1h": [(10, 30), (11, 30), (12, 30), (13, 30), (14, 30), (15, 30), (16, 0)],
+        "4h": [(13, 30), (16, 0)],
+    }
+    supported = [tf for tf in timeframes if tf in schedule_et]
+    if not supported:
+        wait = seconds_until_next_close(3600, offset=offset, phase_offset_seconds=1800, now_ts=now)
+        return wait, int(now + wait - offset), list(timeframes)
+
+    candidates: dict[int, list[str]] = {}
+    for day_delta in range(0, 5):
+        day_date = (dt_now_ny + datetime.timedelta(days=day_delta)).date()
+        if day_date.weekday() >= 5:  # Skip Saturday/Sunday NYSE closure
+            continue
+        for tf in supported:
+            for hh, mm in schedule_et[tf]:
+                close_dt_ny = datetime.datetime(day_date.year, day_date.month, day_date.day, hh, mm, 0, tzinfo=ny_tz)
+                close_ts_utc = int(close_dt_ny.astimezone(datetime.timezone.utc).timestamp())
+                poll_ts = close_ts_utc + offset
+                if poll_ts > now:
+                    candidates.setdefault(close_ts_utc, []).append(tf)
+
+    if not candidates:
+        wait = seconds_until_next_close(3600, offset=offset, phase_offset_seconds=1800, now_ts=now)
+        return wait, int(now + wait - offset), supported
+
+    next_close_ts = min(candidates.keys())
+    wait_sec = max(0.0, (next_close_ts + offset) - now)
+    return wait_sec, next_close_ts, sorted(set(candidates[next_close_ts]), key=lambda x: TF_SECONDS.get(x, 3600))
+
+
 def seconds_until_next_close(
     tf_seconds: int,
     offset: int = 5,
@@ -3936,14 +4186,14 @@ def seconds_until_next_close(
 ) -> float:
     """
     Returns seconds to sleep until the next candle boundary + offset.
-    Supports phase_offset_seconds (e.g., 1800s for NYSE OIL/USO :30 candle closes).
-
-    Example: tf_seconds=900 (M15), wall-clock is 300s into current bar
-        remaining = 900 - 300 = 600s
-        sleep     = 600 + 5   = 605s
+    If now_ts is inside the [last_boundary, last_boundary + offset) settle window
+    (elapsed < offset), returns (offset - elapsed) so the due poll is NEVER skipped.
+    Supports phase_offset_seconds (e.g., 1800s for :30 offset grids).
     """
     now = time.time() if now_ts is None else float(now_ts)
-    elapsed   = (now - phase_offset_seconds) % tf_seconds
+    elapsed = (now - phase_offset_seconds) % tf_seconds
+    if elapsed < offset:
+        return offset - elapsed
     remaining = tf_seconds - elapsed
     return remaining + offset
 
@@ -5139,12 +5389,9 @@ HTML_DASHBOARD = r"""<!DOCTYPE html>
         <input type="password" id="cfgTwelveKey" class="form-input" placeholder="Nhập API key TwelveData">
       </div>
       <div class="form-group">
-        <label>Telegram Bot Token (Tùy chọn)</label>
-        <input type="password" id="cfgTgToken" class="form-input" placeholder="123456789:ABCdef...">
-      </div>
-      <div class="form-group">
-        <label>Telegram Chat ID (Tùy chọn)</label>
-        <input type="text" id="cfgTgChat" class="form-input" placeholder="-100xxxxxxxxxx">
+        <label>Discord Webhook URL (Cảnh báo tín hiệu — Tùy chọn)</label>
+        <input type="password" id="cfgDiscordWebhook" class="form-input" placeholder="https://discord.com/api/webhooks/...">
+        <small id="cfgDiscordStatus" style="color:var(--text-muted);font-size:0.75rem;"></small>
       </div>
       <div class="modal-footer">
         <button class="btn-secondary" onclick="closeConfigModal()">Đóng</button>
@@ -5953,7 +6200,7 @@ HTML_DASHBOARD = r"""<!DOCTYPE html>
     }
 
     // --- MODAL CẤU HÌNH ---
-    function openConfigModal() {
+    async function openConfigModal() {
       const tokenInput = document.getElementById('cfgAdminToken');
       if (tokenInput) {
         tokenInput.value = sessionStorage.getItem('admin_token') || '';
@@ -5963,17 +6210,31 @@ HTML_DASHBOARD = r"""<!DOCTYPE html>
         statusBox.style.display = 'none';
         statusBox.textContent = '';
       }
+      const discordStatusEl = document.getElementById('cfgDiscordStatus');
+      if (discordStatusEl) {
+        discordStatusEl.textContent = 'Đang kiểm tra trạng thái Discord...';
+        try {
+          const r = await fetch('/api/config');
+          if (r.ok) {
+            const cfgData = await r.json();
+            discordStatusEl.textContent = cfgData.discord_configured
+              ? '✅ Discord Webhook: Đã cấu hình (URL được ẩn để bảo mật)'
+              : '⚪ Discord Webhook: Chưa cấu hình';
+          }
+        } catch (e) {
+          discordStatusEl.textContent = '';
+        }
+      }
       document.getElementById('configModal').style.display = 'flex';
     }
     function closeConfigModal() {
       document.getElementById('configModal').style.display = 'none';
     }
     async function saveConfig() {
-      const adminToken = (document.getElementById('cfgAdminToken')?.value || '').trim();
-      const twelveKey  = document.getElementById('cfgTwelveKey').value.trim();
-      const tgToken    = document.getElementById('cfgTgToken').value.trim();
-      const tgChat     = document.getElementById('cfgTgChat').value.trim();
-      const statusBox  = document.getElementById('cfgModalStatus');
+      const adminToken     = (document.getElementById('cfgAdminToken')?.value || '').trim();
+      const twelveKey      = (document.getElementById('cfgTwelveKey')?.value || '').trim();
+      const discordWebhook = (document.getElementById('cfgDiscordWebhook')?.value || '').trim();
+      const statusBox      = document.getElementById('cfgModalStatus');
 
       if (adminToken) {
         sessionStorage.setItem('admin_token', adminToken);
@@ -5992,8 +6253,7 @@ HTML_DASHBOARD = r"""<!DOCTYPE html>
           headers: headers,
           body: JSON.stringify({
             twelvedata_api_key: twelveKey,
-            telegram_bot_token: tgToken,
-            telegram_chat_id: tgChat
+            discord_webhook_url: discordWebhook
           })
         });
         const data = await res.json().catch(() => ({}));
@@ -6525,7 +6785,7 @@ class DashboardServer:
         notifier = getattr(self._orchestrator, "_notifier", None)
         discord_configured = bool(
             (notifier and notifier.is_configured)
-            or bool((CONFIG.get("discord_webhook_url") or "").strip().lower().startswith(("https://", "http://")))
+            or _is_valid_discord_webhook_url(str(CONFIG.get("discord_webhook_url") or ""))
         )
         return web.json_response({
             "status": "ok",
@@ -6641,6 +6901,16 @@ class DashboardServer:
         tg_chat      = validated_fields.get("telegram_chat_id", "")
         discord_url  = validated_fields.get("discord_webhook_url", "")
 
+        if discord_url and not _is_valid_discord_webhook_url(discord_url):
+            return web.json_response(
+                {
+                    "status": "error",
+                    "code": "invalid_value",
+                    "message": "Invalid value for discord_webhook_url: must be a valid HTTPS Discord webhook URL",
+                },
+                status=400,
+            )
+
         updates_to_save: dict[str, str] = {}
 
         if twelve_key:
@@ -6678,7 +6948,7 @@ class DashboardServer:
             "telegram_enabled": bool(self._orchestrator._tg and self._orchestrator._tg.is_enabled),
             "discord_configured": bool(
                 (notifier and notifier.is_configured)
-                or bool((CONFIG.get("discord_webhook_url") or "").strip().lower().startswith(("https://", "http://")))
+                or _is_valid_discord_webhook_url(str(CONFIG.get("discord_webhook_url") or ""))
             ),
         })
 
@@ -6857,6 +7127,17 @@ class IndicatorOrchestrator:
         self._binance = BinanceFetcher(self._session)
         self._twelve  = TwelveDataFetcher(self._session, CONFIG["twelvedata_api_key"])
 
+    def _effective_observed_ts(self, cfg: dict, now_ts: Optional[float] = None) -> int:
+        """
+        WP-2: For TwelveData assets, enforce the 20s settle delay on startup/reload/poll so
+        we never ingest or checkpoint a bar during its first 20 seconds after close.
+        """
+        now = int(time.time()) if now_ts is None else int(now_ts)
+        if cfg.get("source") == "twelvedata":
+            settle = int(CONFIG.get("twelvedata_poll_offset_seconds", 20))
+            return now - settle
+        return now
+
     async def _init_buffers(self) -> None:
         logger.info("Pre-filling circular buffers with historical data...")
         for asset, cfg in CONFIG["assets"].items():
@@ -6866,12 +7147,14 @@ class IndicatorOrchestrator:
                 )
                 continue
             self._bufs[asset] = {}
+            obs_ts = self._effective_observed_ts(cfg)
             for tf in cfg["timeframes"]:
                 buf = CircularBuffer(CONFIG["buffer_size"], asset, tf)
                 self._bufs[asset][tf] = buf
-                candles = await self._fetch(asset, cfg, tf, limit=300)
+                candles = await self._fetch(asset, cfg, tf, limit=300, observed_at_utc=obs_ts)
                 for c in candles:
-                    buf.push(c)
+                    if int(c.ts) <= obs_ts:
+                        buf.push(c)
                 logger.info(f"  [{asset} {tf}] loaded {len(buf)} candles")
                 # Immediately compute indicators so Web Dashboard has data on launch
                 if len(buf) > 0:
@@ -6916,14 +7199,16 @@ class IndicatorOrchestrator:
             cfg = CONFIG["assets"][asset]
             if not cfg.get("enabled", True):
                 continue
+            obs_ts = self._effective_observed_ts(cfg)
             for tf in cfg["timeframes"]:
                 buf = self._bufs.get(asset, {}).get(tf)
                 if not buf:
                     buf = CircularBuffer(CONFIG["buffer_size"], asset, tf)
                     self._bufs.setdefault(asset, {})[tf] = buf
-                candles = await self._fetch(asset, cfg, tf, limit=300)
+                candles = await self._fetch(asset, cfg, tf, limit=300, observed_at_utc=obs_ts)
                 for c in candles:
-                    buf.push(c)
+                    if int(c.ts) <= obs_ts:
+                        buf.push(c)
                 logger.info(f"  [{asset} {tf}] loaded {len(buf)} candles (hot-reload)")
                 if len(buf) > 0:
                     ind = _compute_indicators_with_zone(buf)
@@ -6955,95 +7240,213 @@ class IndicatorOrchestrator:
 
     # --------------------------------------------------------------- fetching
     async def _fetch(
-        self, asset: str, cfg: dict, tf: str, limit: int = 2
+        self,
+        asset: str,
+        cfg: dict,
+        tf: str,
+        limit: int = 2,
+        observed_at_utc: Optional[int] = None,
     ) -> list[Candle]:
         src = cfg["source"]
         sym = cfg["symbol"]
         if src == "binance":
-            return await self._binance.fetch_candles(sym, tf, limit)
+            return await self._binance.fetch_candles(sym, tf, limit, observed_at_utc=observed_at_utc)
         if src == "twelvedata":
-            return await self._twelve.fetch_candles(sym, tf, limit)
+            return await self._twelve.fetch_candles(sym, tf, limit, observed_at_utc=observed_at_utc)
         logger.warning(f"Unknown source '{src}' for {asset}")
         return []
 
-    # ------------------------------------------------------------- per-candle
-    async def _process(self, asset: str, tf: str) -> None:
-        """One candle-close cycle: fetch -> push -> compute -> evaluate -> signal."""
-        self._process_timeframe(asset, tf)
+    def _compute_fetch_limit(self, asset: str, tf: str, now_utc: int) -> int:
+        """Determine how many closed bars to fetch so live backfill covers any track checkpoint gap."""
+        tf_sec = TF_SECONDS.get(tf, 3600)
+        limit = 5
+        if self.outcome_tracker:
+            active = self.outcome_tracker._active_tracks.get(f"{asset}_{tf}")
+            if active is not None:
+                last_eval = (
+                    active.last_evaluated_candle_ts
+                    if active.last_evaluated_candle_ts is not None
+                    else active.created_at_ts
+                )
+                missed_bars = max(0, (now_utc - int(last_eval)) // tf_sec) + 2
+                limit = max(limit, min(300, int(missed_bars)))
+        return limit
+
+    async def _process_asset_close(
+        self,
+        asset: str,
+        due_tfs: list[str],
+        target_close_ts: Optional[int] = None,
+        retry_delay_seconds: float = 0.0,
+    ) -> dict[str, Optional[TradeAdvice]]:
+        """
+        WP-3 Synchronized Scheduler Path:
+        Phase 1: Fetch and push closed candles + recompute indicators for ALL due timeframes FIRST.
+                 If a due timeframe is temporarily missing target_close_ts, retries once after retry_delay_seconds.
+        Phase 2: Evaluate RuleEngine, MTF As-Of ConfluenceDecisionEngine.decide(), and SignalOutcomeTracker
+                 (including live backfill from each track's own last_evaluated_candle_ts over the buffer).
+        Guarantees 1h_first == 4h_first regardless of fetch return order on the live runtime path.
+        """
         cfg = CONFIG["assets"].get(asset, {})
         if not cfg or not cfg.get("enabled", True):
-            return
-        candles = await self._fetch(asset, cfg, tf, limit=5)
-        if not candles:
-            logger.warning(f"No candles: {asset} {tf}")
-            return
+            return {}
 
         now_utc = int(time.time())
-        last_proc = self._last_processed_close_ts.get((asset, tf), 0)
-        buf = self._bufs[asset][tf]
-        if last_proc == 0 and buf.latest:
-            last_proc = int(buf.latest.ts)
+        obs_ts = self._effective_observed_ts(cfg, now_ts=now_utc) if target_close_ts is None else max(now_utc, int(target_close_ts))
+        updated_tfs: dict[str, list[Candle]] = {}
 
-        new_closed = [
-            c for c in sorted(candles, key=lambda x: int(x.ts))
-            if int(c.ts) <= now_utc and int(c.ts) > last_proc
-        ]
-        if not new_closed:
-            logger.debug(f"[{asset} {tf}] no new closed candle (last_proc={last_proc}), skipped")
-            return
+        # Phase 1: Fetch all due timeframes concurrently & update buffers/indicators before any decide()
+        async def _fetch_one(tf: str) -> tuple[str, list[Candle]]:
+            self._process_timeframe(asset, tf)
+            lim = self._compute_fetch_limit(asset, tf, obs_ts)
+            candles = await self._fetch(asset, cfg, tf, limit=lim, observed_at_utc=obs_ts)
+            if target_close_ts is not None and retry_delay_seconds > 0:
+                has_target = any(int(c.ts) >= int(target_close_ts) for c in candles)
+                if not has_target:
+                    await asyncio.sleep(retry_delay_seconds)
+                    candles = await self._fetch(asset, cfg, tf, limit=lim, observed_at_utc=obs_ts)
+            return tf, candles
 
-        for c in new_closed:
-            buf.push(c)
+        fetched_pairs = await asyncio.gather(*[_fetch_one(tf) for tf in due_tfs])
 
-        latest = new_closed[-1]
-        self._last_processed_close_ts[(asset, tf)] = int(latest.ts)
-        ind = _compute_indicators_with_zone(buf)
-        # Store in latest indicators cache for Web UI & snapshot API
-        self._latest_indicators.setdefault(asset, {})[tf] = ind
+        for tf, candles in fetched_pairs:
+            buf = self._bufs.setdefault(asset, {}).get(tf)
+            if buf is None:
+                buf = CircularBuffer(CONFIG["buffer_size"], asset, tf)
+                self._bufs[asset][tf] = buf
 
-        # Compact log line
-        rsi = f"{ind['rsi']:.1f}" if ind.get("rsi") is not None else "N/A"
-        atr = f"{ind['atr']:.4f}" if ind.get("atr") is not None else "N/A"
-        logger.info(f"[{asset} {tf}] close={latest.close:.4f} RSI={rsi} ATR={atr}")
-        stream_q = self._recent_signals_by_stream.setdefault((asset, tf), deque(maxlen=50))
-        for sig in self._rules.evaluate(ind):
-            sig.ts = int(latest.ts)
-            logger.info(f"  >> {sig.signal_type}")
-            sig_dict = sig.to_dict()
-            self._recent_signals.appendleft(sig_dict)
-            stream_q.appendleft(sig_dict)
-            if self._notifier is not None:
-                asyncio.create_task(self._notifier.dispatch_signal(sig))
-            elif self._tg is not None:
-                asyncio.create_task(self._tg.dispatch_signal(sig))
+            if not candles:
+                logger.warning(f"No candles: {asset} {tf}")
+                continue
 
-        # Compute trade advice (Web UI only -- NO external alert dispatch)
-        self._compute_advice_for_asset(asset, tf, ind, decision_ts_utc=int(latest.ts))
-        advice = self._latest_advice.get(asset, {}).get(tf)
+            last_proc = self._last_processed_close_ts.get((asset, tf), 0)
+            if last_proc == 0 and buf.latest:
+                last_proc = int(buf.latest.ts)
 
-        # Signal Outcome Tracker (Paper-tracking / Forward-testing)
+            ordered = sorted(candles, key=lambda x: int(x.ts))
+            closed_valid = [c for c in ordered if int(c.ts) <= obs_ts]
+            for c in closed_valid:
+                buf.push(c)
+
+            new_closed = [c for c in closed_valid if int(c.ts) > last_proc]
+            if new_closed:
+                latest = new_closed[-1]
+                self._last_processed_close_ts[(asset, tf)] = int(latest.ts)
+                ind = _compute_indicators_with_zone(buf)
+                self._latest_indicators.setdefault(asset, {})[tf] = ind
+                updated_tfs[tf] = new_closed
+            else:
+                # Even without a newer stream candle, check if an active track lags behind buf (e.g. after DB retry)
+                if self.outcome_tracker and f"{asset}_{tf}" in self.outcome_tracker._active_tracks and len(buf) > 0:
+                    self.outcome_tracker.backfill_active_tracks(asset, tf, list(buf._buf))
+
+        # Phase 2: All due buffers & indicators are now up-to-date -> evaluate rules, MTF advice, and tracker
+        results: dict[str, Optional[TradeAdvice]] = {}
         enabled_tfs = CONFIG.get("TRACKER_ENABLED_TIMEFRAMES", ["1h", "4h"])
-        if self.outcome_tracker and tf in enabled_tfs:
-            # A. Backfill any missed intermediate closed candles + evaluate latest closed candle
-            if len(new_closed) > 1:
-                self.outcome_tracker.backfill_active_tracks(asset, tf, new_closed[:-1])
-            self.outcome_tracker.process_closed_candle(
-                asset=asset,
-                timeframe=tf,
-                candle=latest,
-                latest_advice=advice,
-            )
-            # B. Sau đó mới xét tạo track mới từ advice hiện tại
-            if advice:
-                self.outcome_tracker.maybe_create_track(
+        for tf in due_tfs:
+            if tf not in updated_tfs:
+                continue
+            new_closed = updated_tfs[tf]
+            latest = new_closed[-1]
+            buf = self._bufs[asset][tf]
+            ind = self._latest_indicators[asset][tf]
+
+            rsi = f"{ind['rsi']:.1f}" if ind.get("rsi") is not None else "N/A"
+            atr = f"{ind['atr']:.4f}" if ind.get("atr") is not None else "N/A"
+            logger.info(f"[{asset} {tf}] close={latest.close:.4f} RSI={rsi} ATR={atr}")
+            stream_q = self._recent_signals_by_stream.setdefault((asset, tf), deque(maxlen=50))
+            for sig in self._rules.evaluate(ind):
+                sig.ts = int(latest.ts)
+                logger.info(f"  >> {sig.signal_type}")
+                sig_dict = sig.to_dict()
+                self._recent_signals.appendleft(sig_dict)
+                stream_q.appendleft(sig_dict)
+                if self._notifier is not None:
+                    asyncio.create_task(self._notifier.dispatch_signal(sig))
+                elif self._tg is not None:
+                    asyncio.create_task(self._tg.dispatch_signal(sig))
+
+            advice = self._compute_advice_for_asset(asset, tf, ind, decision_ts_utc=int(latest.ts))
+            results[tf] = advice
+
+            if self.outcome_tracker and tf in enabled_tfs:
+                # D1/D2: Backfill sequentially from track's own last_evaluated_candle_ts using all buffer bars before latest
+                prior_bars = [c for c in list(buf._buf) if int(c.ts) < int(latest.ts)]
+                if prior_bars:
+                    self.outcome_tracker.backfill_active_tracks(asset, tf, prior_bars)
+                self.outcome_tracker.process_closed_candle(
                     asset=asset,
                     timeframe=tf,
-                    advice=advice,
-                    candle_ts=int(latest.ts),
+                    candle=latest,
+                    latest_advice=advice,
                 )
+                if advice:
+                    self.outcome_tracker.maybe_create_track(
+                        asset=asset,
+                        timeframe=tf,
+                        advice=advice,
+                        candle_ts=int(latest.ts),
+                    )
+        return results
+
+    # ------------------------------------------------------------- per-candle
+    async def _process(self, asset: str, tf: str) -> None:
+        """Single-timeframe cycle delegating to synchronized _process_asset_close()."""
+        await self._process_asset_close(asset, [tf])
 
     # ------------------------------------------------------------------ loops
+    def _next_asset_schedule(self, asset: str, now_ts: Optional[float] = None) -> tuple[float, int, list[str]]:
+        """
+        Compute next synchronized close boundary for an asset across all its supported timeframes.
+        Groups timeframes closing at the exact same timestamp (e.g. 1h & 4h at 12:00 UTC) into one due_tfs batch.
+        """
+        cfg = CONFIG["assets"].get(asset, {})
+        supported = set(CONFIG.get("SUPPORTED_TIMEFRAMES", ["1h", "4h"]))
+        tfs = [tf for tf in cfg.get("timeframes", []) if tf in supported]
+        is_td = cfg.get("source") == "twelvedata"
+        poll_offset = int(
+            CONFIG.get("twelvedata_poll_offset_seconds", 20)
+            if is_td
+            else CONFIG.get("poll_offset_seconds", 5)
+        )
+        now = time.time() if now_ts is None else float(now_ts)
+
+        if asset == "OIL":
+            return next_oil_nyse_poll_schedule(tfs, offset=poll_offset, now_ts=now)
+
+        phase_map = cfg.get("phase_offset_seconds", 0)
+        by_close_ts: dict[int, list[str]] = {}
+        for tf in tfs:
+            tf_sec = TF_SECONDS.get(tf, 3600)
+            phase_offset = int(phase_map.get(tf, 0) if isinstance(phase_map, dict) else phase_map or 0)
+            wait_sec = seconds_until_next_close(tf_sec, poll_offset, phase_offset_seconds=phase_offset, now_ts=now)
+            close_ts = int(round(now + wait_sec - poll_offset))
+            by_close_ts.setdefault(close_ts, []).append(tf)
+
+        next_close_ts = min(by_close_ts.keys())
+        wait_min = max(0.0, (next_close_ts + poll_offset) - now)
+        due = sorted(set(by_close_ts[next_close_ts]), key=lambda x: TF_SECONDS.get(x, 3600))
+        return wait_min, next_close_ts, due
+
+    async def _asset_scheduler_loop(self, asset: str) -> None:
+        """Synchronized per-asset scheduler grouping simultaneous timeframe closes (1h + 4h)."""
+        logger.info(f"Synchronized scheduler loop started for {asset}")
+        while True:
+            wait, target_close_ts, due_tfs = self._next_asset_schedule(asset)
+            logger.debug(f"[{asset}] sleep {wait:.1f}s for due_tfs={due_tfs} close_ts={target_close_ts}")
+            await asyncio.sleep(wait)
+            try:
+                await self._process_asset_close(
+                    asset,
+                    due_tfs,
+                    target_close_ts=target_close_ts,
+                    retry_delay_seconds=3.0,
+                )
+            except Exception as exc:
+                logger.error(f"[{asset}] scheduler loop error: {exc}", exc_info=True)
+
     async def _asset_loop(self, asset: str, tf: str) -> None:
+        """Legacy single-timeframe loop wrapper (kept for backward compatibility)."""
         cfg = CONFIG["assets"].get(asset, {})
         tf_sec = TF_SECONDS.get(tf, 900)
         is_td = cfg.get("source") == "twelvedata"
@@ -7058,11 +7461,15 @@ class IndicatorOrchestrator:
             f"Loop started: {asset} {tf} (period={tf_sec}s, offset={poll_offset}s, phase={phase_offset}s)"
         )
         while True:
-            wait = seconds_until_next_close(tf_sec, poll_offset, phase_offset_seconds=phase_offset)
+            if asset == "OIL":
+                wait, target_close_ts, _ = next_oil_nyse_poll_schedule([tf], offset=poll_offset)
+            else:
+                wait = seconds_until_next_close(tf_sec, poll_offset, phase_offset_seconds=phase_offset)
+                target_close_ts = int(round(time.time() + wait - poll_offset))
             logger.debug(f"[{asset} {tf}] sleep {wait:.1f}s")
             await asyncio.sleep(wait)
             try:
-                await self._process(asset, tf)
+                await self._process_asset_close(asset, [tf], target_close_ts=target_close_ts)
             except Exception as exc:
                 logger.error(f"[{asset} {tf}] loop error: {exc}", exc_info=True)
 
@@ -7117,11 +7524,10 @@ class IndicatorOrchestrator:
             )
 
         tasks = [
-            asyncio.create_task(self._asset_loop(a, tf), name=f"{a}_{tf}")
+            asyncio.create_task(self._asset_scheduler_loop(a), name=f"{a}_scheduler")
             for a, cfg in CONFIG["assets"].items()
             if cfg.get("enabled", True)
-            for tf in cfg["timeframes"]
-            if tf in CONFIG.get("SUPPORTED_TIMEFRAMES", ["1h", "4h"])
+            and any(tf in CONFIG.get("SUPPORTED_TIMEFRAMES", ["1h", "4h"]) for tf in cfg["timeframes"])
         ]
         tasks.append(asyncio.create_task(self._flush_loop(),       name="flush"))
         tasks.append(asyncio.create_task(

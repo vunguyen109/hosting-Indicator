@@ -1,52 +1,59 @@
-# REPORT (Executor)
+# REPORT (Executor — Round 2)
 
 ## Đã làm
-Hoàn thành trọn bộ 4 gói trong `handoff/TASK.md` (Round 1):
+Khắc phục triệt để toàn bộ **2 Blocker, 9 Major và 3 Minor** được nêu trong `handoff/AUDIT.md` (Round 1), đồng thời giữ nguyên 100% tiêu chí của Gói 1–4 trong `handoff/TASK.md`:
 
-### Gói 1 (`WP-2`): Chuẩn hóa Timestamp UTC, Lọc Nến Đóng & Đồng bộ Lưới Giờ Giao Dịch
-- **Chuẩn hóa UTC & `TwelveDataFetcher.fetch_candles()`**: Luôn truyền `"timezone": "UTC"` trong query `params`; parse `datetime` tường minh với `datetime.timezone.utc`; quy ước thống nhất `Candle.open_ts_utc` và `Candle.ts` (`close_ts_utc = open_ts_utc + TF_SECONDS[interval]`), đồng bộ với mốc đóng nến Binance.
-- **Lọc nến chưa đóng & nến synthetic phẳng cuối tuần**: Bỏ 100% nến có `close_ts_utc > observed_at_utc` và lọc bỏ nến phẳng cuối tuần (`open == high == low == close` và `volume == 0`) của `XAU/USD` và `USO` trong khung giờ Metals/NYSE đóng cửa.
-- **`CircularBuffer.push()`**: Chặn nến lùi thời gian (`ts < last_ts`, ghi `logger.warning` và bỏ qua) và thay thế tại chỗ khi trùng timestamp (`ts == last_ts`).
-- **Lịch poll & xử lý `XAG`**: Tăng độ trễ chờ chốt nến TwelveData lên `twelvedata_poll_offset_seconds = 20`; mở rộng `seconds_until_next_close(..., phase_offset_seconds=...)` hỗ trợ lưới đóng nến lệch `:30` cho `OIL/USO` (`1800s`) kèm theo dõi `_last_processed_close_ts`; vô hiệu hóa `XAG` với `enabled: False, disabled_reason: "disabled_plan_limit"` để tránh tốn quota request lỗi.
-- **SQLite `data_quality` migration**: Thêm cột `data_quality TEXT NOT NULL DEFAULT 'clean'` (idempotent) và đánh dấu `suspect_tz` một lần cho các bản ghi lịch sử `XAU`/`OIL` trước bản vá (lưu mốc vào bảng `tracker_meta`).
+### Khắc phục Blocker
+1. **WP-3 — Đồng bộ MTF trên đường chạy scheduler thực tế (`engine.py`: `_asset_scheduler_loop`, `_next_asset_schedule`, `_process_asset_close`, `run`)**:
+   - Gom các khung thời gian đóng cùng mốc thời gian (VD `1h` và `4h` tại `12:00 UTC`) theo từng tài sản trong `_asset_scheduler_loop(asset)`.
+   - `_process_asset_close()` chia làm 2 pha rõ ràng: **Pha 1** fetch đồng thời toàn bộ khung đến hạn (có retry khi 1 khung trễ), cập nhật xong tất cả `CircularBuffer` và `_latest_indicators` trước; **Pha 2** mới chạy `RuleEngine`, MTF As-Of `_compute_advice_for_asset()` và `SignalOutcomeTracker`. Đảm bảo bất biến thứ tự (`1h_first == 4h_first`) trên đường poll thực tế.
+2. **WP-2/D1/D2/D5 — Migration & khôi phục trạng thái track cũ (`engine.py`: `_init_db`, `_load_active_tracks`)**:
+   - Đánh dấu `suspect_tz` cho bản ghi lịch sử `XAU`/`OIL` trước khi backfill `signal_candle_ts = created_at_ts` cho các bản ghi `clean` (xử lý chống trùng trước khi tạo `UNIQUE` index) và backfill `last_evaluated_candle_ts` tối thiểu từ `MAX(closed_at_ts, entry_filled_at_ts, created_at_ts)`.
+   - `_load_active_tracks()` đọc trực tiếp các cột SQL (`data_quality`, `signal_candle_ts`, `last_evaluated_candle_ts`, `pending_bars_elapsed`, `open_bars_elapsed`, `same_bar_ambiguous`, `conservative_r`, `optimistic_r`, `entry_filled_at_ts`), bảo toàn nhãn `suspect_tz` và khôi phục checkpoint an toàn từ `max(last_eval, tp2_hit, tp1_hit, entry_filled, created_at)` để không đánh giá lại nến đã khớp.
 
-### Gói 2 (`D1, D2, D5 & WP-3`): Khôi phục Tracker sau Restart, Chống Tạo Track Trùng & MTF Tất Định
-- **Chống nhân đôi track (`D5`)**: Thêm cột `signal_candle_ts`, `last_evaluated_candle_ts`, chỉ mục duy nhất `UNIQUE(asset, timeframe, signal_candle_ts)` và dùng `INSERT OR IGNORE` trong `maybe_create_track()` (kèm alias `record_advice()`).
-- **Backfill nến bị lỡ (`D1, D2`)**: Cài đặt `SignalOutcomeTracker.backfill_active_tracks()` duyệt tuần tự mọi nến đóng có `close_ts_utc > last_evaluated_candle_ts`, gọi trong `_init_buffers()`, `reload_asset_buffers()` và `_process()` trước khi xét tạo track mới; đảm bảo idempotent (không đánh giá lại nến cũ) và không bắn lại thông báo `RuleEngine` trên nến lịch sử lúc khởi động.
-- **MTF As-Of Tất Định (`WP-3`), `Q-A` & `detect_conflict()`**:
-  - Thêm `_compute_indicators_as_of(buf, decision_ts_utc)` chỉ sử dụng nến thỏa `close_ts_utc <= decision_ts_utc`.
-  - Thêm `IndicatorOrchestrator.process_simultaneous_closes()` cập nhật xong toàn bộ buffer/indicator trước khi gọi `decide()`, đảm bảo bất biến thứ tự (`1h_first == 4h_first`).
-  - Áp dụng phạt `-1` vào `confidence_score` khi `mtf_agree is None` (tương tự `mtf_agree is False`).
-  - Sửa `detect_conflict()` lọc đúng cửa sổ `CONFLICT_LOOKBACK_CANDLES = 2` nến gần nhất theo `current_candle_ts - 2 * tf_sec` và tách `_recent_signals_by_stream` theo `(asset, timeframe)`.
+### Khắc phục Major
+1. **WP-2 — Thống nhất biên đóng UTC giữa Binance và TwelveData (`engine.py`: `BinanceFetcher.fetch_candles`)**:
+   - Binance tính `open_ts_utc = int(r[0]) // 1000` và `close_ts_utc = open_ts_utc + TF_SECONDS[interval]` giống hệt TwelveData, đồng thời lọc nghiêm ngặt theo `close_ts_utc <= observed_at_utc`.
+2. **WP-2 — Lịch TwelveData không bỏ lỡ mốc trong cửa sổ settle 20s & OIL neo phiên NYSE (`engine.py`: `seconds_until_next_close`, `next_oil_nyse_poll_schedule`, `_effective_observed_ts`)**:
+   - Khi `elapsed < offset` (đang nằm trong cửa sổ settle 20s), trả về `offset - elapsed` thay vì bỏ qua sang chu kỳ sau.
+   - Bổ sung `next_oil_nyse_poll_schedule()` neo theo phiên chính thức NYSE `09:30..16:00 America/New_York` (`1h`: `10:30..16:00 ET`; `4h`: `13:30, 16:00 ET`).
+   - Startup (`_init_buffers`) và hot-reload (`reload_asset_buffers`) dùng `_effective_observed_ts()` lùi 20s cho TwelveData để không checkpoint nến chưa settle.
+3. **D1/D2 — Live backfill từ checkpoint của track & rollback khi lỗi ghi SQLite (`engine.py`: `_compute_fetch_limit`, `process_closed_candle`, `_finish_track`, `_process_asset_close`)**:
+   - Tính số nến cần fetch dựa trên độ trễ của `track.last_evaluated_candle_ts`, backfill tuần tự từ `buf` trước nến mới nhất.
+   - Snapshot trạng thái `track.__dict__` trước khi xử lý; chỉ tiến checkpoint và xóa khỏi `_active_tracks` sau khi SQLite `commit()` thành công (nếu lỗi ghi thì rollback giữ nguyên track active để thử lại).
+4. **D3/D4 — Gap xuyên SL ngay lúc fill (`engine.py`: `SignalOutcomeTracker.process_closed_candle`)**:
+   - Xử lý đối xứng cả `BUY` (`candle.open <= stop_loss`) và `SELL` (`candle.open >= stop_loss`) khi gap xuyên SL ngay lúc mở nến fill: đóng ngay `CLOSED_SL` tại `candle.open`, tính `realized_r` theo `planned_risk` (cho kết quả âm `< -1.0R`), giữ nguyên chống look-ahead cho các trường hợp khớp bình thường.
+5. **T3 — Chuẩn hóa mẫu số `closed_count`, hòa vốn & ambiguous (`engine.py`: `SignalOutcomeTracker.get_metrics`)**:
+   - Tập `closed_count` gồm toàn bộ lệnh đã khớp (`actual_entry IS NOT NULL`) ở trạng thái kết thúc (`closed_tp3`, `closed_sl`, `expired` đã khớp, và `ambiguous`).
+   - Lệnh hòa vốn (`realized_r == 0.0`, `breakeven_count`) được đưa vào mẫu số win rate; `raw_win_rate`/`raw_expectancy_r` tính trên tập đã khớp không ambiguous; `conservative_*` / `optimistic_*` / `ambiguous_rate_pct` tính trên toàn bộ `closed_count`.
+6. **Q1 — Đóng track 2-TP khi khối lượng còn lại về 0 & đồng nhất `closed_count` (`engine.py`: `process_closed_candle`, `compare_tp_sl_geometries`)**:
+   - Đóng `CLOSED_TP3` kèm `closed_at_ts` ngay khi phần còn lại `<= 1e-9` hoặc hết bậc TP (VD lệnh 2-TP 50%/50%).
+   - `compare_tp_sl_geometries()` áp dụng đóng mark-to-market đồng nhất tại nến cuối fixture cho mọi track còn mở để toàn bộ hình học có cùng mẫu số `closed_count`.
+7. **WP-DISCORD — Chặn SSRF URL Webhook & tắt HTTP redirect (`engine.py`: `_is_valid_discord_webhook_url`, `DiscordNotifier`, `handle_save_config`, `handle_get_config`)**:
+   - Xác thực chặt HTTPS + hostname Discord hợp lệ + path `/api/webhooks/<id>/<token>` ở cả env lẫn `POST /api/config` (trả `400` cho URL sai); tắt redirect (`allow_redirects=False`) trong `session.post()`.
+8. **WP-DISCORD — Khóa chống race condition khi gửi đồng thời (`engine.py`: `DiscordNotifier._inflight_keys`, `_inflight_streams`, `dispatch_signal`)**:
+   - Giữ chỗ đồng bộ trước khi `await self.send(...)`, giải phóng trong `finally` để các lệnh gửi đồng thời không vượt qua dedup/cooldown.
+9. **WP-3 — `detect_conflict()` xét toàn bộ tín hiệu trong cửa sổ 2 nến (`engine.py`: `ConfluenceDecisionEngine.detect_conflict`)**:
+   - Không cắt `[-lookback:]` theo số lượng tín hiệu khi đã lọc theo cửa sổ thời gian `[current_candle_ts - lookback*tf_sec, current_candle_ts]`.
 
-### Gói 3 (`D3, D4, T3`): Mô hình Khớp Lệnh, Kiểm tra Phía Entry, Thứ tự Intrabar & Thống kê Chuẩn
-- **Kiểm tra phía `wait_pullback` (`Q-B`)**: `BUY` chỉ gán `wait_pullback` tại `EMA20` khi `ema20 <= close` và `(close - ema20)/atr >= pullback_threshold`; `SELL` chỉ gán `wait_pullback` khi `ema20 >= close` và `(ema20 - close)/atr >= pullback_threshold`; ngược lại chuyển sang `entry_type = "now"` tại `close`.
-- **Mô hình khớp lệnh (`D4`)**: `now` khớp tại `candle.open`; `BUY Limit` khớp khi `candle.low <= planned_entry` với `actual_entry = min(planned_entry, candle.open)`; `SELL Limit` khớp khi `candle.high >= planned_entry` với `actual_entry = max(planned_entry, candle.open)`.
-- **Đếm nến Expiry, Ưu tiên SL/TP trước Expiry, Gap qua SL & Nến Ambiguous (`D3, V3`)**:
-  - Đếm hạn theo số nến giao dịch thực sự đóng (`pending_bars_elapsed` hạn `5` nến; `open_bars_elapsed` hạn `72` nến `1h` / `18` nến `4h`).
-  - Trên nến đạt hạn expiry, đánh giá SL/TP trước khi xét `expired`.
-  - Tính giá thoát gap qua SL (`min(stop_loss, candle.open)` cho `BUY`, `max(stop_loss, candle.open)` cho `SELL`) thay vì kẹp cứng `-1.0R`.
-  - Ghi nhận `same_bar_ambiguous = 1`, `conservative_r` (SL-first) và `optimistic_r` (TP-first) cho nến chạm đồng thời SL & TP.
-- **Thống kê chuẩn (`T3`)**: `get_metrics()` / `get_performance_summary()` mặc định chỉ thống kê `data_quality = 'clean'`, tách `pending_expired_count` (`actual_entry IS NULL`) khỏi mẫu số `closed_count`, xuất đầy đủ `raw_win_rate`, `raw_expectancy_r`, `conservative_win_rate`, `conservative_expectancy_r`, `optimistic_win_rate`, `optimistic_expectancy_r`, `ambiguous_count`, `ambiguous_rate_pct`.
-
-### Gói 4 (`WP-DISCORD` & `Q1`): Discord Webhook & Đánh giá Hình học TP/SL
-- **`DiscordNotifier` (`WP-DISCORD`)**: Gửi HTTP POST JSON tới `DISCORD_WEBHOOK_URL` (chấp nhận `200/204`, retry khi `429` theo `retry_after`, timeout `10s`), giữ chống spam (`alert_cooldown_minutes`, `dedup_window_seconds`) và `alert_history`; redact URL trong mọi log/exception; bổ sung `GET /api/config` chỉ trả trạng thái boolean (`discord_configured`, `twelvedata_configured`, `telegram_enabled`) và hỗ trợ cập nhật `discord_webhook_url` qua `POST /api/config`.
-- **Đánh giá hình học TP/SL (`Q1`)**: Cài đặt `compare_tp_sl_geometries()` so sánh công bằng `baseline_1.5_2.0_3.0` (`SL=1.5*ATR, TP1=2.0*ATR, TP2=3.0*ATR`) với `tight_1.5_1.5_2.5` và `wide_2.0_2.5_4.0` trên cùng fixture nến UTC và chính sách Gói 3.
+### Khắc phục Minor
+1. **Q-A (`engine.py`: `check_mtf_agreement`)**: Trả `None` khi `trend_other_tf` là `None` hoặc `TrendState.NEUTRAL`.
+2. **WP-DISCORD UI (`engine.py`: `HTML_DASHBOARD`)**: Cập nhật modal cấu hình sang trường mật khẩu `Discord Webhook URL` (`cfgDiscordWebhook`) và hiển thị trạng thái từ `GET /api/config` (`discord_configured`).
+3. **Bổ sung Unit Tests thực tế (`test_engine.py`: `TestRound2AuditFixes`)**: Thêm 8 test chuyên biệt xác minh từng Blocker, Major, Minor (bao gồm 72-bar expiry thực, legacy DB migration qua `_init_buffers()`, scheduler MTF 2 chiều, Binance/TwelveData boundary, OIL NYSE schedule, SQLite rollback, gap fill BUY/SELL, SSRF + concurrent Discord dispatch).
 
 ## File đã thay đổi
 - `engine.py`
 - `test_engine.py`
 - `handoff/REPORT.md`
 
-*(Lưu ý: `PROJECT_ARCHITECTURE.md`, `handoff/TASK.md`, và `scripts/run_loop.sh` là các thay đổi chưa commit có sẵn trong working tree trước khi bắt đầu Round 1; Executor không chạm vào các file này và không stage vào commit của Executor).*
+*(Không chạm vào `handoff/AUDIT.md`, `AGENTS.md`, `GEMINI.md`, `scripts/`, `PROJECT_ARCHITECTURE.md`, `handoff/TASK.md`).*
 
 ## Cách kiểm tra / lệnh đã chạy và kết quả
-- `python -m pytest -q` → **`96 passed in 12.67s`** (toàn bộ 89 tests regression hiện có + 7 test mới cho Gói 1–4 đều pass 100%).
-- Cập nhật assertion `GET /api/config` tại `test_engine.py:1780` từ `405` sang `200` (kiểm tra cờ boolean `discord_configured` và không lộ secret) theo đúng yêu cầu Gói 4 (`TASK.md:70`), và gắn logger `"indicator"` cho `TestOutcomeTrackerCandidateCheckLog` để pass ổn định trên cả `pytest` lẫn `unittest`.
+- Lệnh: `python -m pytest -q`
+- Kết quả: **`104 passed in 22.27s`** (0 failed, 0 skipped — gồm 89 regression tests gốc + 15 test suites mới cho Gói 1–4 và Round 2 Audit fixes).
 
 ## Chưa làm / hạn chế / chưa test
-- Chưa chạy integration test trực tiếp với Discord Webhook thật hoặc TwelveData live API thật (đã kiểm thử bằng local `aiohttp.test_utils.TestServer` thật cho HTTP `204`, `429`, timeout và timezone UTC).
-- Giữ class `TelegramDispatcher` như lớp tương thích ngược để không phá vỡ các test bảo mật `TestWPSecurity` hiện có, trong khi `IndicatorOrchestrator` và `DiskWatchdog` sử dụng `DiscordNotifier` làm kênh chính.
+- Chưa gọi live tới Discord Webhook thật hay API TwelveData/Binance production (tất cả đều được kiểm thử bằng local `aiohttp.test_utils.TestServer`, mock async và SQLite thực trong thư mục tạm).
 
 ## Câu hỏi cho người giám sát
 - Không có.
