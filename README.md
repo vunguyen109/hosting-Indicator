@@ -1,7 +1,7 @@
 # Hosting Indicator Engine
 
 **Low-Resource Quant Signal Service & Web Dashboard** — Python 3.11 | asyncio | aiohttp  
-Tài sản: BTC/USDT · XAU/USD (Gold) · Dầu thô (USO ETF Proxy) | Khung thời gian: M15 · H1  
+Tài sản: BTC/USDT · ETH/USDT · XAU/USD (Gold) · Dầu thô (USO ETF Proxy) | Khung thời gian: `1h` · `4h`  
 Tín hiệu: EMA Cross · RSI OB/OS · Bollinger Bands · ATR Volatility Spike  
 Giao diện: **Web UI Dashboard (Dark Mode)** · Live Console · **Discord Webhook** *(Cảnh báo chính)* · Telegram Bot *(Legacy/Tùy chọn)*
 
@@ -11,7 +11,7 @@ Giao diện: **Web UI Dashboard (Dark Mode)** · Live Console · **Discord Webho
 
 1. [Tổng quan kiến trúc](#1-tổng-quan-kiến-trúc)
 2. [Yêu cầu tối thiểu](#2-yêu-cầu-tối-thiểu)
-3. [Giao diện Web UI & Chế độ không cần Telegram](#3-giao-diện-web-ui--chế-độ-không-cần-telegram)
+3. [Giao diện Web UI & Chế độ không cần Webhook](#3-giao-diện-web-ui--chế-độ-không-cần-webhook)
 4. [Chuẩn bị Repository trước khi deploy](#4-chuẩn-bị-repository-trước-khi-deploy)
 5. [Deploy lên Botkeep qua GitHub](#5-deploy-lên-botkeep-qua-github)
 6. [Cấu hình Secrets & Environment Variables](#6-cấu-hình-secrets--environment-variables)
@@ -28,14 +28,14 @@ Giao diện: **Web UI Dashboard (Dark Mode)** · Live Console · **Discord Webho
 
 ```
 Data Sources          RAM (Circular Buffers)        Processing Engine           Output Destinations
-Binance REST  ──────► BTC M15 (300 nến) ──┐                                  ┌─► Web Dashboard (HTTP :8080/SERVER_PORT)
-                      BTC  H1 (300 nến) ──┤                                  │   (Bảng chỉ báo realtime + 50 signals)
-TwelveData    ──────► XAU M15 (300 nến) ──┼─► IndicatorEngine (RSI/EMA/BB/ATR)├─► REST API (/api/snapshot)
-                      XAU  H1 (300 nến) ──┤        │                         ├─► Live Console Log (Stdout)
-                      OIL M15 (300 nến) ──┤        ▼                         │
-                      OIL  H1 (300 nến) ──┘   RuleEngine (Phát tín hiệu) ────┴─► Telegram Bot (Tùy chọn)
-                                                   │
-                                                   └─► state.json (Lưu mỗi 15 phút vào ./data/)
+Binance REST  ──────► BTC 1h / 4h (300 nến) ──┐                                ┌─► Web Dashboard (HTTP :8080/SERVER_PORT)
+                      ETH 1h / 4h (300 nến) ──┤                                │   (Bảng chỉ báo realtime + 50 signals)
+TwelveData    ──────► XAU 1h / 4h (300 nến) ──┼─► IndicatorEngine (RSI/EMA/BB/ATR)├─► REST API (/api/snapshot)
+                      OIL 1h / 4h (300 nến) ──┘        │                       ├─► Live Console Log (Stdout)
+                                                       ▼                       │
+                                                  RuleEngine (Phát tín hiệu) ──┴─► Discord Webhook (Chính) / Telegram (Legacy)
+                                                       │
+                                                       └─► state.json + SQLite signal_tracker.db (./data/)
 ```
 
 | Tài nguyên | Sử dụng thực tế | Giới hạn Botkeep (Free Plan) | Tỷ lệ sử dụng |
@@ -160,7 +160,7 @@ pip install -r requirements.txt && python -u engine.py
 # 1. Cài đặt thư viện
 pip install aiohttp==3.9.5
 
-# 2. Chạy engine (không cần token Telegram)
+# 2. Chạy engine (không bắt buộc Discord Webhook)
 python engine.py
 
 # 3. Mở trình duyệt xem Dashboard:
@@ -174,14 +174,15 @@ Log khởi động thành công:
   Python 3.12.x
   Dashboard available at http://0.0.0.0:8080
 ============================================================
-2026-10-11T23:30:00 [INFO    ] indicator: Telegram bot not configured -> Running in Web UI & Console mode.
-2026-10-11T23:30:00 [INFO    ] indicator: Web Dashboard listening on http://0.0.0.0:8080
-2026-10-11T23:30:00 [INFO    ] indicator: Pre-filling circular buffers with historical data...
-2026-10-11T23:30:02 [INFO    ] indicator:   [BTC 15m] loaded 300 candles
-2026-10-11T23:30:04 [INFO    ] indicator:   [BTC 1h] loaded 300 candles
-2026-10-11T23:30:06 [INFO    ] indicator:   [XAU 15min] loaded 300 candles
-2026-10-11T23:30:08 [INFO    ] indicator:   [OIL 15min] loaded 300 candles
-2026-10-11T23:30:10 [INFO    ] indicator: All 8 tasks started -- engine running 24/7
+2026-11-20T00:00:00 [INFO    ] indicator: Discord Webhook not configured -> Running in Web UI & Console mode.
+2026-11-20T00:00:00 [INFO    ] indicator: Web Dashboard listening on http://0.0.0.0:8080
+2026-11-20T00:00:00 [INFO    ] indicator: Pre-filling circular buffers with historical data...
+2026-11-20T00:00:02 [INFO    ] indicator:   [BTC 1h] loaded 300 candles
+2026-11-20T00:00:03 [INFO    ] indicator:   [BTC 4h] loaded 300 candles
+2026-11-20T00:00:04 [INFO    ] indicator:   [ETH 1h] loaded 300 candles
+2026-11-20T00:00:06 [INFO    ] indicator:   [XAU 1h] loaded 300 candles
+2026-11-20T00:00:08 [INFO    ] indicator:   [OIL 1h] loaded 300 candles
+2026-11-20T00:00:10 [INFO    ] indicator: All asset scheduler loops started -- engine running 24/7
 ```
 
 ---

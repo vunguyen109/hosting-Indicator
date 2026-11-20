@@ -2971,8 +2971,9 @@ class SignalOutcomeTracker:
         # 1. Track is in PENDING_ENTRY
         # ---------------------------------------------------------------------
         if track.status == TrackStatus.PENDING_ENTRY.value:
-            # Check if advice was invalidated before entry
-            if latest_advice:
+            # Check if advice was invalidated before entry (ONLY for pending limit orders;
+            # market orders fill deterministically at candle.open BEFORE end-of-bar advice forms!)
+            if latest_advice and track.entry_type != "now":
                 val = getattr(latest_advice, "validity", {})
                 val_status = val.get("status") if isinstance(val, dict) else str(val)
                 if val_status == AdviceValidityStatus.INVALIDATED.value:
@@ -7726,6 +7727,7 @@ class IndicatorOrchestrator:
         self._last_processed_close_ts: dict[tuple[str, str], int]   = {}
         self._startup_history_cutoff_ts: dict[tuple[str, str], int] = {}
         self._delivered_signal_keys: dict[tuple[str, str, str, int], bool] = {}
+        self._pending_retry_signals: dict[tuple[str, str, str, int], Signal] = {}
         self._pending_simultaneous_batches: dict[str, tuple[int, list[str], int, float]] = {}
         self._pending_batch_retry_seconds: float = 5.0
         self._pending_batch_max_attempts: int = 6
@@ -7974,9 +7976,10 @@ class IndicatorOrchestrator:
     @staticmethod
     def _merge_historical_into_buffer(buf: CircularBuffer, historical_bars: list[Candle]) -> bool:
         """
-        WP-3: When a partially populated buffer (len < 60, e.g. 5 bars on startup) later receives a full
-        historical window, merge confirmed older bars chronologically by timestamp into `buf` without
-        losing existing newer bars or emitting out-of-order warnings. Returns True if buffer grew.
+        WP-3: Merge all confirmed historical bars chronologically by timestamp into `buf`
+        (including bars earlier than buffer bottom OR filling internal holes between bottom and top),
+        preserving newer entries on timestamp collision without emitting out-of-order warnings.
+        Returns True if buffer grew.
         """
         if not historical_bars:
             return False
@@ -7985,12 +7988,9 @@ class IndicatorOrchestrator:
             for c in sorted(historical_bars, key=lambda x: int(x.ts)):
                 buf.push(c)
             return len(buf) > prev_len
-        oldest_in_buf = int(buf._buf[0].ts)
-        has_earlier = any(int(c.ts) < oldest_in_buf for c in historical_bars)
-        if not has_earlier:
-            for c in sorted(historical_bars, key=lambda x: int(x.ts)):
-                IndicatorOrchestrator._push_if_not_older(buf, c)
-            return len(buf) > prev_len
+        existing_ts = {int(c.ts) for c in buf._buf}
+        if not any(int(c.ts) not in existing_ts for c in historical_bars):
+            return False
         merged_by_ts: dict[int, Candle] = {int(c.ts): c for c in historical_bars}
         for c in buf._buf:
             merged_by_ts[int(c.ts)] = c
@@ -8390,7 +8390,7 @@ class IndicatorOrchestrator:
         return co_closing
 
     async def _dispatch_signal_once(self, sig: Signal, deliv_key: tuple[str, str, str, int]) -> None:
-        """Dispatch a signal to active notifier and record delivery key ONLY if delivery did not fail."""
+        """Dispatch a signal to active notifier, recording delivery ONLY on success and keeping failed ones for retry."""
         try:
             if self._notifier is not None:
                 res = await self._notifier.dispatch_signal(sig)
@@ -8400,6 +8400,7 @@ class IndicatorOrchestrator:
                 return
             if res is not False:
                 self._delivered_signal_keys[deliv_key] = True
+                self._pending_retry_signals.pop(deliv_key, None)
                 if len(self._delivered_signal_keys) > 2000:
                     oldest_k = next(iter(self._delivered_signal_keys))
                     self._delivered_signal_keys.pop(oldest_k, None)
@@ -8414,10 +8415,11 @@ class IndicatorOrchestrator:
         candle_ts: int,
         dispatch_alerts: bool = True,
     ) -> list[Signal]:
-        """Run RuleEngine.evaluate() in candle order, update per-stream signal history (deduped by type+ts), and dispatch at most once per delivered (asset, tf, type, ts)."""
+        """Run RuleEngine.evaluate() in candle order, update per-stream signal history (deduped by type+ts), dispatch at most once per delivered signal, and retry previously failed deliveries on replay."""
         stream_q = self._recent_signals_by_stream.setdefault((asset, tf), deque(maxlen=50))
         existing_keys = {(s.get("signal_type"), s.get("ts")) for s in stream_q}
         sigs = self._rules.evaluate(ind)
+        dispatched_this_call: set[tuple[str, str, str, int]] = set()
         for sig in sigs:
             sig.ts = int(candle_ts)
             if (sig.signal_type, sig.ts) not in existing_keys:
@@ -8429,7 +8431,21 @@ class IndicatorOrchestrator:
             if dispatch_alerts and (self._notifier is not None or self._tg is not None):
                 deliv_key = (asset, tf, sig.signal_type, sig.ts)
                 if deliv_key not in self._delivered_signal_keys:
+                    self._pending_retry_signals[deliv_key] = sig
+                    dispatched_this_call.add(deliv_key)
                     asyncio.create_task(self._dispatch_signal_once(sig, deliv_key))
+        # Retry any previously failed transition signals for this exact (asset, tf, candle_ts) on replay
+        if dispatch_alerts and (self._notifier is not None or self._tg is not None):
+            ts_int = int(candle_ts)
+            for p_key, p_sig in list(self._pending_retry_signals.items()):
+                if (
+                    p_key[0] == asset
+                    and p_key[1] == tf
+                    and p_key[3] == ts_int
+                    and p_key not in self._delivered_signal_keys
+                    and p_key not in dispatched_this_call
+                ):
+                    asyncio.create_task(self._dispatch_signal_once(p_sig, p_key))
         return sigs
 
     async def _process_asset_close(

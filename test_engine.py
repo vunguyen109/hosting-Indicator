@@ -6032,6 +6032,160 @@ class TestRound14AuditFixes(unittest.TestCase):
         asyncio.run(_run())
 
 
+class TestRound15AuditFixes(unittest.TestCase):
+    """Regression suite for Round 14 Audit findings (1 Major, 2 Code Minors)."""
+
+    def test_major1_sparse_5_bar_buffer_same_bottom_merges_internal_history_on_retry(self):
+        """Major 1: When 4h starts with 5 sparse bars whose earliest ts equals the full 80-bar bottom, retry merges all 75 internal bars so ema_slow/atr/mtf_agreement populate."""
+        from engine import IndicatorOrchestrator, SignalOutcomeTracker, CONFIG
+
+        t0 = 1700006400
+        t4 = t0 + 4 * 3600
+        bars_1h_full = [Candle(ts=t0 - (79 - i) * 3600, open=100 + i * 0.2, high=101 + i * 0.2, low=99 + i * 0.2, close=100 + i * 0.2) for i in range(80)] + [
+            Candle(ts=t0 + h * 3600, open=116 + h * 0.3, high=117 + h * 0.3, low=115 + h * 0.3, close=116.5 + h * 0.3)
+            for h in range(1, 5)
+        ]
+        bars_4h_80 = [Candle(ts=t0 - (78 - i) * 14400, open=100 + i * 0.2, high=101 + i * 0.2, low=99 + i * 0.2, close=100 + i * 0.2) for i in range(79)] + [
+            Candle(ts=t4, open=116, high=118, low=115, close=117.5),
+        ]
+        # Sparse 5 bars sharing the exact SAME bottom as bars_4h_80[0] and 4 contiguous tail bars ending at t0 (missing bars 1..74 internally!)
+        sparse_4h_5 = [bars_4h_80[0], bars_4h_80[75], bars_4h_80[76], bars_4h_80[77], bars_4h_80[78]]
+        bars_1h_init = bars_1h_full[-20:]
+
+        async def _run():
+            with tempfile.TemporaryDirectory() as tmp_dir:
+                orig_assets = CONFIG["assets"]
+                orig_sleep = asyncio.sleep
+                try:
+                    CONFIG["assets"] = {"BTC": {**orig_assets["BTC"], "timeframes": ["1h", "4h"]}}
+                    async def _no_sleep(_): return None
+                    asyncio.sleep = _no_sleep
+
+                    orch = IndicatorOrchestrator()
+                    orch.outcome_tracker = SignalOutcomeTracker(db_path=os.path.join(tmp_dir, "r15_m1.db"))
+                    state = {"full": False}
+
+                    async def _mock_fetch(asset, cfg, tf, limit=5, observed_at_utc=None, start_ts_utc=None):
+                        if tf == "1h":
+                            return (bars_1h_full if state["full"] else bars_1h_init)[-limit:]
+                        return bars_4h_80[-limit:] if state["full"] else sparse_4h_5
+
+                    orch._fetch = _mock_fetch
+                    orch._effective_observed_ts = lambda cfg, now_ts=None: t4 + 60
+
+                    await orch._init_buffers()
+                    self.assertEqual(len(orch._bufs["BTC"]["4h"]), 5)
+                    self.assertEqual(orch._bufs["BTC"]["4h"]._buf[0].ts, bars_4h_80[0].ts)
+
+                    # Retry delivers full 80 bars with same bottom -> MUST fill internal holes to 80 bars!
+                    state["full"] = True
+                    res = await orch._process_asset_close("BTC", ["1h", "4h"], target_close_ts=t4)
+                    self.assertEqual(len(orch._bufs["BTC"]["4h"]), 80)
+                    ind_4h = orch._latest_indicators["BTC"]["4h"]
+                    self.assertIsNotNone(ind_4h.get("ema_slow"))
+                    self.assertIsNotNone(ind_4h.get("atr"))
+                    self.assertIsNotNone(res["1h"].mtf_agreement)
+                finally:
+                    CONFIG["assets"] = orig_assets
+                    asyncio.sleep = orig_sleep
+
+        asyncio.run(_run())
+
+    def test_minor1_sqlite_failure_holds_checkpoint_dedups_delivered_and_retries_failed_signal(self):
+        """Minor 1: With an active track causing real SQLite write failure, checkpoint stays held, delivered BB_BREAKOUT_UP is sent once, and failed EMA_CROSS_UP is retried on replay."""
+        from engine import IndicatorOrchestrator, SignalOutcomeTracker, TradeAdvice
+
+        t0 = 1700006400
+        t1 = t0 + 3600
+        hist = [
+            Candle(ts=t0 - (59 - i) * 3600, open=120 - i * 0.25, high=120.3 - i * 0.25, low=119.7 - i * 0.25, close=120 - i * 0.25)
+            for i in range(60)
+        ]
+        breakout = Candle(ts=t1, open=105.0, high=190.0, low=104.5, close=188.0)  # Emits both BB_BREAKOUT_UP & EMA_CROSS_UP!
+
+        class _SelectiveNotifier:
+            def __init__(self):
+                self.attempts = []
+                self.fail_ema_once = True
+            async def dispatch_signal(self, sig):
+                self.attempts.append((sig.signal_type, sig.ts))
+                if sig.signal_type == "EMA_CROSS_UP" and self.fail_ema_once:
+                    self.fail_ema_once = False
+                    return False  # Simulate transient delivery failure
+                return True
+
+        async def _run():
+            with tempfile.TemporaryDirectory() as tmp_dir:
+                orch = IndicatorOrchestrator()
+                tracker = SignalOutcomeTracker(db_path=os.path.join(tmp_dir, "r15_min1.db"))
+                orch.outcome_tracker = tracker
+                spy = _SelectiveNotifier()
+                orch._notifier = spy
+
+                buf = CircularBuffer(300, "BTC", "1h")
+                for c in hist: buf.push(c)
+                orch._bufs["BTC"] = {"1h": buf}
+                orch._last_processed_close_ts[("BTC", "1h")] = t0
+                orch._seed_rules_from_buffer("BTC", "1h", buf)
+
+                # Create a REAL active track so process_closed_candle calls _save_track and triggers _stream_write_failed!
+                adv = TradeAdvice(action="BUY", confidence="Cao", confidence_score=4, entry_type="now", entry_price=105.0, stop_loss=95.0, take_profit_1=250.0)
+                tracker.maybe_create_track("BTC", "1h", adv, candle_ts=t0)
+
+                async def _mock_fetch(asset, cfg, tf, limit=5, observed_at_utc=None, start_ts_utc=None):
+                    return [breakout]
+                orch._fetch = _mock_fetch
+
+                # Poll 1: SQLite write fails -> checkpoint MUST stay at t0; BB_BREAKOUT_UP succeeds, EMA_CROSS_UP fails once!
+                orig_save = tracker._save_track
+                tracker._save_track = lambda *a, **kw: False
+                await orch._process_asset_close("BTC", ["1h"], target_close_ts=t1)
+                await asyncio.sleep(0)
+                self.assertTrue(tracker._stream_write_failed.get(("BTC", "1h")))
+                self.assertEqual(orch._last_processed_close_ts[("BTC", "1h")], t0)
+                self.assertEqual(sum(1 for st, ts in spy.attempts if st == "BB_BREAKOUT_UP" and ts == t1), 1)
+                self.assertEqual(sum(1 for st, ts in spy.attempts if st == "EMA_CROSS_UP" and ts == t1), 1)
+
+                # Poll 2: SQLite recovers and replays t1 -> checkpoint advances to t1,
+                # BB_BREAKOUT_UP stays at 1 (deduped), EMA_CROSS_UP retries to 2 (succeeds)!
+                tracker._save_track = orig_save
+                await orch._process_asset_close("BTC", ["1h"], target_close_ts=t1)
+                await asyncio.sleep(0)
+                self.assertEqual(orch._last_processed_close_ts[("BTC", "1h")], t1)
+                self.assertEqual(sum(1 for st, ts in spy.attempts if st == "BB_BREAKOUT_UP" and ts == t1), 1)
+                self.assertEqual(sum(1 for st, ts in spy.attempts if st == "EMA_CROSS_UP" and ts == t1), 2)
+
+        asyncio.run(_run())
+
+    def test_minor2_market_order_fills_at_open_identically_in_live_and_backfill_even_if_end_advice_invalidated(self):
+        """Minor 2: Market order ('now') fills at next candle's open BEFORE end-of-bar advice validity is checked, matching backfill path."""
+        from engine import SignalOutcomeTracker, TrackStatus, TradeAdvice, AdviceValidityStatus
+
+        t0 = 1700006400
+        t1 = t0 + 3600
+        next_bar = Candle(ts=t1, open=102.0, high=104.0, low=101.0, close=103.0)
+        adv_buy = TradeAdvice(action="BUY", confidence="Cao", confidence_score=4, entry_type="now", entry_price=100.0, stop_loss=95.0, take_profit_1=120.0)
+        adv_inv = TradeAdvice(action="WAIT", confidence="Thấp", confidence_score=1)
+        adv_inv.validity = {"status": AdviceValidityStatus.INVALIDATED.value}
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            # Path A: Live process_closed_candle with explicit INVALIDATED end-of-bar advice
+            tr_live = SignalOutcomeTracker(db_path=os.path.join(tmp_dir, "live_mkt.db"))
+            tr_live.maybe_create_track("BTC", "1h", adv_buy, candle_ts=t0)
+            res_live = tr_live.process_closed_candle("BTC", "1h", next_bar, latest_advice=adv_inv)
+
+            # Path B: Restart backfill (latest_advice=None)
+            tr_back = SignalOutcomeTracker(db_path=os.path.join(tmp_dir, "back_mkt.db"))
+            tr_back.maybe_create_track("BTC", "1h", adv_buy, candle_ts=t0)
+            tr_back.backfill_active_tracks("BTC", "1h", [next_bar])
+            res_back = tr_back._active_tracks["BTC_1h"]
+
+            self.assertEqual(res_live.status, TrackStatus.OPEN.value)
+            self.assertEqual(res_back.status, TrackStatus.OPEN.value)
+            self.assertAlmostEqual(res_live.actual_entry, 102.0, places=2)
+            self.assertAlmostEqual(res_back.actual_entry, 102.0, places=2)
+
+
 if __name__ == "__main__":
     unittest.main()
 
