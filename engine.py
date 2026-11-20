@@ -2505,22 +2505,32 @@ class SignalOutcomeTracker:
         """
         WP-2/D1: Quarantine an active legacy suspect_tz track whose checkpoint is off the canonical UTC grid
         so it never blocks historical backfill or live polling after restart.
+        Rolls back in-memory track fields if SQLite persistence fails.
         """
         key = f"{asset}_{timeframe}"
         track = self._active_tracks.get(key)
         if track is None or track.data_quality != "suspect_tz":
             return False
+        prev_status = track.status
+        prev_closed_at_ts = track.closed_at_ts
+        prev_result_note = track.result_note
         track.status = TrackStatus.EXPIRED.value
         track.closed_at_ts = int(track.last_evaluated_candle_ts or track.created_at_ts)
         track.result_note = reason
         try:
             if not self._save_track(track):
+                track.status = prev_status
+                track.closed_at_ts = prev_closed_at_ts
+                track.result_note = prev_result_note
                 return False
             self._active_tracks.pop(key, None)
             self._cached_metrics = None
             logger.warning(f"[Tracker] Quarantined off-grid suspect_tz track {track.track_id[:8]} ({key}): {reason}")
             return True
         except Exception as exc:
+            track.status = prev_status
+            track.closed_at_ts = prev_closed_at_ts
+            track.result_note = prev_result_note
             logger.error(f"[Tracker] Failed to quarantine suspect_tz track {key}: {exc}")
             return False
 
@@ -3597,6 +3607,7 @@ class SignalOutcomeTracker:
                     "pending_count": pending_count,
                     "open_count": open_count,
                     "closed_count": closed_count,
+                    "raw_sample_count": non_ambiguous_closed_count,
                     "bounds_sample_count": bounds_sample_count,
                     "ambiguous_missing_bounds_count": ambiguous_missing_bounds_count,
                     "win_count": win_count,
@@ -4069,6 +4080,7 @@ def compare_tp_sl_geometries(
         ]
 
     results: dict[str, dict] = {}
+    per_signal_records: dict[str, dict[int, tuple[str, float]]] = {}
     for geom in geometries:
         name = geom["name"]
         sl_mult = float(geom["sl_atr"])
@@ -4076,6 +4088,7 @@ def compare_tp_sl_geometries(
         tp2_mult = float(geom["tp2_atr"])
         pct1 = float(geom.get("tp1_close_pct", 0.5))
         pct2 = float(geom.get("tp2_close_pct", 1.0 - pct1))
+        per_signal_records[name] = {}
 
         with tempfile.TemporaryDirectory() as tmp_dir:
             db_path = os.path.join(tmp_dir, f"q1_{name}.db")
@@ -4139,10 +4152,20 @@ def compare_tp_sl_geometries(
                     rem_track.status = TrackStatus.EXPIRED.value
                     tracker._finish_track(rem_track)
 
+                with tracker._get_connection() as c_sig:
+                    row_sig = c_sig.execute(
+                        "SELECT status, realized_r, actual_entry FROM signal_tracks WHERE asset = ? LIMIT 1",
+                        (sim_asset,),
+                    ).fetchone()
+                    if row_sig is not None and row_sig["actual_entry"] is not None:
+                        per_signal_records[name][idx] = (str(row_sig["status"]), float(row_sig["realized_r"] or 0.0))
+
             summary = tracker.get_performance_summary()
             results[name] = {
                 "geometry": geom,
                 "closed_count": summary["closed_count"],
+                "raw_sample_count": summary["raw_sample_count"],
+                "bounds_sample_count": summary["bounds_sample_count"],
                 "pending_expired_count": summary["pending_expired_count"],
                 "ambiguous_count": summary["ambiguous_count"],
                 "ambiguous_rate_pct": summary["ambiguous_rate_pct"],
@@ -4154,6 +4177,24 @@ def compare_tp_sl_geometries(
                 "optimistic_expectancy_r": summary["optimistic_expectancy_r"],
                 "profit_factor": summary["profit_factor"],
             }
+
+    # Q1/T3: Pairwise common non-ambiguous signal subset across all compared geometries so raw comparisons never mix denominators
+    if results:
+        geom_names = list(results.keys())
+        common_clean_idxs = set.intersection(*[
+            {
+                idx for idx, (st, _) in per_signal_records[g].items()
+                if st != TrackStatus.AMBIGUOUS.value
+            }
+            for g in geom_names
+        ])
+        for g in geom_names:
+            paired_rs = [per_signal_records[g][idx][1] for idx in sorted(common_clean_idxs)]
+            p_cnt = len(paired_rs)
+            p_wins = sum(1 for r in paired_rs if r > 0.0)
+            results[g]["paired_clean_sample_count"] = p_cnt
+            results[g]["paired_clean_win_rate"] = round((p_wins / p_cnt * 100.0), 1) if p_cnt > 0 else 0.0
+            results[g]["paired_clean_expectancy_r"] = round((sum(paired_rs) / p_cnt), 2) if p_cnt > 0 else 0.0
     return results
 
 
@@ -7834,11 +7875,16 @@ class IndicatorOrchestrator:
                         valid_times = _nyse_session_close_times_et(dt_a.date(), tf)
                         is_off_grid = (dt_a.hour, dt_a.minute) not in valid_times or dt_a.second != 0
                     if is_off_grid:
-                        self.outcome_tracker.quarantine_suspect_tz_track(
+                        quarantined = self.outcome_tracker.quarantine_suspect_tz_track(
                             asset,
                             tf,
                             reason="Cách ly tự động: checkpoint lịch sử lệch múi giờ (suspect_tz) không khớp lưới UTC chuẩn.",
                         )
+                        if not quarantined:
+                            logger.warning(
+                                f"[{asset} {tf}] Deferring UTC grid recovery because suspect_tz quarantine persistence failed."
+                            )
+                            return [], []
                         new_closed = [c for c in closed_valid if int(c.ts) > int(last_proc)]
                         return closed_valid, new_closed
             for c in closed_valid:
@@ -8127,7 +8173,12 @@ class IndicatorOrchestrator:
             return {}
 
         now_utc = int(time.time())
-        obs_ts = self._effective_observed_ts(cfg, now_ts=now_utc) if target_close_ts is None else max(now_utc, int(target_close_ts))
+        eff_obs = self._effective_observed_ts(cfg, now_ts=now_utc)
+        if cfg.get("source") == "twelvedata":
+            # WP-2: Always enforce the 20s TwelveData settle delay even on scheduled/delayed polls
+            obs_ts = eff_obs
+        else:
+            obs_ts = eff_obs if target_close_ts is None else max(eff_obs, int(target_close_ts))
         updated_tfs: dict[str, list[Candle]] = {}
         eval_ts_map: dict[str, int] = {}
         prev_last_proc_map: dict[str, int] = {}
@@ -8327,21 +8378,37 @@ class IndicatorOrchestrator:
             if after_bars:
                 pending_after_bars[tf] = after_bars
 
-        # Phase 2B: Now that ALL simultaneous timeframes have finalized decisions at T,
-        # push and evaluate any newer contiguous bars (> T) one by one.
+        # Phase 2B: Replay any newer contiguous bars (> T) in strictly chronological timestamp order
+        # across ALL due timeframes: at each close timestamp, push ALL co-closing timeframes to their
+        # buffers & update indicators BEFORE calling _compute_advice_for_asset() or tracker!
+        bars_by_ts: dict[int, list[tuple[str, Candle]]] = {}
         for tf in due_tfs:
-            after_bars = pending_after_bars.get(tf)
-            if not after_bars:
+            for next_c in pending_after_bars.get(tf, []):
+                bars_by_ts.setdefault(int(next_c.ts), []).append((tf, next_c))
+
+        halted_tfs: set[str] = set()
+        for ts_step in sorted(bars_by_ts.keys()):
+            step_items = [(tf, c) for tf, c in bars_by_ts[ts_step] if tf not in halted_tfs]
+            if not step_items:
                 continue
-            buf = self._bufs[asset][tf]
-            if self.outcome_tracker and tf in enabled_tfs:
-                for next_c in after_bars:
-                    buf.push(next_c)
-                    ind_next = _compute_indicators_as_of(buf, int(next_c.ts))
-                    if ind_next is None:
-                        break
+            # Step 1: Push all co-closing bars at ts_step & compute exact as-of indicators first
+            step_inds: dict[str, Optional[dict]] = {}
+            for tf, next_c in step_items:
+                buf = self._bufs[asset][tf]
+                buf.push(next_c)
+                ind_next = _compute_indicators_as_of(buf, ts_step)
+                step_inds[tf] = ind_next
+                if ind_next is not None:
                     self._latest_indicators.setdefault(asset, {})[tf] = ind_next
-                    adv_next = self._compute_advice_for_asset(asset, tf, ind_next, decision_ts_utc=int(next_c.ts))
+
+            # Step 2: Evaluate MTF advice & tracker for every co-closing timeframe at ts_step
+            for tf, next_c in step_items:
+                ind_next = step_inds.get(tf)
+                if ind_next is None:
+                    halted_tfs.add(tf)
+                    continue
+                if self.outcome_tracker and tf in enabled_tfs:
+                    adv_next = self._compute_advice_for_asset(asset, tf, ind_next, decision_ts_utc=ts_step)
                     self.outcome_tracker.process_closed_candle(
                         asset=asset,
                         timeframe=tf,
@@ -8349,25 +8416,20 @@ class IndicatorOrchestrator:
                         latest_advice=adv_next,
                     )
                     if self.outcome_tracker._stream_write_failed.get((asset, tf), False):
-                        break
+                        halted_tfs.add(tf)
+                        continue
                     if adv_next:
                         self.outcome_tracker.maybe_create_track(
                             asset=asset,
                             timeframe=tf,
                             advice=adv_next,
-                            candle_ts=int(next_c.ts),
+                            candle_ts=ts_step,
                         )
                         if self.outcome_tracker._stream_create_status.get((asset, tf)) == "error":
-                            self._pending_advice_inserts[(asset, tf)] = (int(next_c.ts), adv_next)
-                            break
-                    self._last_processed_close_ts[(asset, tf)] = int(next_c.ts)
-            else:
-                for next_c in after_bars:
-                    buf.push(next_c)
-                    ind_next = _compute_indicators_as_of(buf, int(next_c.ts))
-                    if ind_next is not None:
-                        self._latest_indicators.setdefault(asset, {})[tf] = ind_next
-                self._last_processed_close_ts[(asset, tf)] = int(after_bars[-1].ts)
+                            self._pending_advice_inserts[(asset, tf)] = (ts_step, adv_next)
+                            halted_tfs.add(tf)
+                            continue
+                self._last_processed_close_ts[(asset, tf)] = ts_step
         return results
 
     # ------------------------------------------------------------- per-candle

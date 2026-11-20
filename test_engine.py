@@ -4714,6 +4714,239 @@ class TestRound8AuditFixes(unittest.TestCase):
         asyncio.run(_run())
 
 
+class TestRound9AuditFixes(unittest.TestCase):
+    """Regression suite for Round 8 Audit findings (1 Blocker, 3 Majors)."""
+
+    def test_blocker1_phase2b_multi_simultaneous_closes_order_independent(self):
+        """Blocker 1: When a single batch spans TWO simultaneous close boundaries (T and T+4h), advice at BOTH T and T+4h is identical regardless of due_tfs order."""
+        from engine import IndicatorOrchestrator, SignalOutcomeTracker
+
+        t0 = 1700006400  # Simultaneous 1h & 4h close T
+        t4 = t0 + 4 * 3600  # Second simultaneous 1h & 4h close T+4h
+
+        def _build_orch(db_path: str):
+            orch = IndicatorOrchestrator()
+            orch.outcome_tracker = SignalOutcomeTracker(db_path=db_path)
+            buf_1h = CircularBuffer(300, "BTC", "1h")
+            buf_4h = CircularBuffer(300, "BTC", "4h")
+            for i in range(59):
+                p = 100.0 + i * 0.5
+                buf_1h.push(Candle(ts=t0 - (59 - i) * 3600, open=p - 0.2, high=p + 0.5, low=p - 0.5, close=p))
+                buf_4h.push(Candle(ts=t0 - (59 - i) * 14400, open=p - 0.2, high=p + 0.5, low=p - 0.5, close=p))
+            orch._bufs["BTC"] = {"1h": buf_1h, "4h": buf_4h}
+            orch._last_processed_close_ts[("BTC", "1h")] = t0 - 3600
+            orch._last_processed_close_ts[("BTC", "4h")] = t0 - 14400
+
+            # At T: bullish continuation. At T+4h: 4h turns sharply bearish while 1h rebounds -> order matters if not synchronized!
+            bars_1h = [
+                Candle(ts=t0, open=129.5, high=131.0, low=129.0, close=130.5),
+                Candle(ts=t0 + 3600, open=130.5, high=131.0, low=125.0, close=126.0),
+                Candle(ts=t0 + 2 * 3600, open=126.0, high=127.0, low=120.0, close=121.0),
+                Candle(ts=t0 + 3 * 3600, open=121.0, high=122.0, low=115.0, close=116.0),
+                Candle(ts=t4, open=116.0, high=132.0, low=115.0, close=131.5),
+            ]
+            bars_4h = [
+                Candle(ts=t0, open=129.5, high=131.0, low=129.0, close=130.5),
+                Candle(ts=t4, open=130.5, high=131.0, low=95.0, close=96.0),
+            ]
+
+            async def _mock_fetch(asset, cfg, tf, limit=5, observed_at_utc=None, start_ts_utc=None):
+                return bars_1h if tf == "1h" else bars_4h
+
+            orch._fetch = _mock_fetch
+            recorded = {}
+            orig_compute = orch._compute_advice_for_asset
+            def _spy_compute(asset, tf, ind, decision_ts_utc=None):
+                adv = orig_compute(asset, tf, ind, decision_ts_utc=decision_ts_utc)
+                recorded[(tf, int(decision_ts_utc))] = (adv.action, adv.confidence_score, adv.mtf_agreement) if adv else None
+                return adv
+
+            orch._compute_advice_for_asset = _spy_compute
+            return orch, recorded
+
+        async def _run():
+            with tempfile.TemporaryDirectory() as tmp_dir:
+                o1, rec1 = _build_orch(os.path.join(tmp_dir, "r9_o1.db"))
+                o2, rec2 = _build_orch(os.path.join(tmp_dir, "r9_o2.db"))
+
+                await o1._process_asset_close("BTC", ["1h", "4h"], target_close_ts=t0)
+                await o2._process_asset_close("BTC", ["4h", "1h"], target_close_ts=t0)
+
+                for ts_chk in (t0, t4):
+                    for tf_chk in ("1h", "4h"):
+                        self.assertIn((tf_chk, ts_chk), rec1)
+                        self.assertIn((tf_chk, ts_chk), rec2)
+                        self.assertEqual(rec1[(tf_chk, ts_chk)], rec2[(tf_chk, ts_chk)])
+
+        asyncio.run(_run())
+
+    def test_major1_twelvedata_delayed_poll_respects_20s_settle_delay(self):
+        """Major 1: Delayed XAU poll at T+1h+5s MUST NOT ingest T+1h bar; it is ingested only once now >= T+1h+20s."""
+        import datetime as _dt
+        from unittest.mock import patch
+        from engine import IndicatorOrchestrator, SignalOutcomeTracker
+
+        t0 = int(_dt.datetime(2026, 11, 18, 10, 0, 0, tzinfo=_dt.timezone.utc).timestamp())
+        t1 = t0 + 3600  # T+1h close boundary
+
+        async def _run():
+            with tempfile.TemporaryDirectory() as tmp_dir:
+                orch = IndicatorOrchestrator()
+                orch.outcome_tracker = SignalOutcomeTracker(db_path=os.path.join(tmp_dir, "td20.db"))
+                buf = CircularBuffer(300, "XAU", "1h")
+                buf.push(Candle(ts=t0, open=2000, high=2005, low=1995, close=2000))
+                orch._bufs["XAU"] = {"1h": buf}
+                orch._last_processed_close_ts[("XAU", "1h")] = t0
+
+                feed = [
+                    Candle(ts=t0, open=2000, high=2005, low=1995, close=2000),
+                    Candle(ts=t1, open=2000, high=2010, low=1998, close=2008),
+                ]
+
+                async def _mock_fetch(asset, cfg, tf, limit=5, observed_at_utc=None, start_ts_utc=None):
+                    return [c for c in feed if c.ts <= int(observed_at_utc)]
+
+                orch._fetch = _mock_fetch
+
+                # Poll delayed until T+1h+5s -> eff_obs = T+1h-15s < T+1h -> T+1h MUST NOT be accepted yet!
+                with patch("engine.time.time", return_value=float(t1 + 5)):
+                    await orch._process_asset_close("XAU", ["1h"], target_close_ts=t0)
+                self.assertEqual(orch._last_processed_close_ts[("XAU", "1h")], t0)
+
+                # At T+1h+20s -> eff_obs = T+1h -> T+1h IS accepted and checkpoint advances to T+1h!
+                with patch("engine.time.time", return_value=float(t1 + 20)):
+                    await orch._process_asset_close("XAU", ["1h"], target_close_ts=t1)
+                self.assertEqual(orch._last_processed_close_ts[("XAU", "1h")], t1)
+
+        asyncio.run(_run())
+
+    def test_major2_quarantine_db_write_failure_rolls_back_ram_and_retries_next_poll(self):
+        """Major 2: If SQLite write fails during suspect_tz quarantine, RAM stays open, checkpoint does not advance, and next poll retries & succeeds."""
+        import sqlite3
+        import json as _json
+        import datetime as _dt
+        from engine import IndicatorOrchestrator, SignalOutcomeTracker, TrackStatus
+
+        off_grid_ts = int(_dt.datetime(2026, 11, 18, 5, 0, 0, tzinfo=_dt.timezone.utc).timestamp())
+        utc_04 = int(_dt.datetime(2026, 11, 18, 4, 0, 0, tzinfo=_dt.timezone.utc).timestamp())
+        utc_08 = int(_dt.datetime(2026, 11, 18, 8, 0, 0, tzinfo=_dt.timezone.utc).timestamp())
+        utc_12 = int(_dt.datetime(2026, 11, 18, 12, 0, 0, tzinfo=_dt.timezone.utc).timestamp())
+        utc_16 = int(_dt.datetime(2026, 11, 18, 16, 0, 0, tzinfo=_dt.timezone.utc).timestamp())
+
+        async def _run():
+            with tempfile.TemporaryDirectory() as tmp_dir:
+                db_path = os.path.join(tmp_dir, "quarantine_fail.db")
+                conn = sqlite3.connect(db_path)
+                conn.execute("""
+                    CREATE TABLE signal_tracks (
+                        track_id TEXT PRIMARY KEY, created_at_ts INTEGER NOT NULL, asset TEXT NOT NULL,
+                        timeframe TEXT NOT NULL, direction TEXT NOT NULL, confidence TEXT NOT NULL,
+                        confidence_score INTEGER NOT NULL, status TEXT NOT NULL, entry_type TEXT NOT NULL,
+                        planned_entry REAL NOT NULL, actual_entry REAL, stop_loss REAL NOT NULL,
+                        tp1 REAL, tp2 REAL, tp3 REAL, realized_r REAL DEFAULT 0.0,
+                        realized_margin_pnl_pct REAL DEFAULT 0.0,
+                        entry_filled_at_ts INTEGER, closed_at_ts INTEGER, expiry_at_ts INTEGER NOT NULL,
+                        result_note TEXT, payload_json TEXT NOT NULL
+                    )
+                """)
+                payload = {
+                    "track_id": "legacy_xau_fail_1",
+                    "created_at_ts": off_grid_ts - 14400,
+                    "created_at_str": "2026-11-18 01:00:00 UTC",
+                    "asset": "XAU",
+                    "timeframe": "4h",
+                    "direction": "BUY",
+                    "confidence": "Cao",
+                    "confidence_score": 4,
+                    "status": "open",
+                    "entry_type": "now",
+                    "planned_entry": 2000.0,
+                    "actual_entry": 2000.0,
+                    "entry_filled_at_ts": off_grid_ts,
+                    "stop_loss": 1990.0,
+                    "tp_levels": [{"label": "TP1", "price": 2030.0, "close_pct": 1.0, "margin_profit_pct": 5.0}],
+                    "initial_advice_validity": "fresh",
+                    "advice_reasoning": [],
+                    "expiry_at_ts": off_grid_ts + 18 * 14400,
+                    "result_note": "open",
+                }
+                conn.execute(
+                    "INSERT INTO signal_tracks VALUES ('legacy_xau_fail_1', ?, 'XAU', '4h', 'BUY', 'Cao', 4, 'open', 'now', 2000.0, 2000.0, 1990.0, 2030.0, NULL, NULL, 0.0, 0.0, ?, NULL, ?, 'open', ?)",
+                    (off_grid_ts - 14400, off_grid_ts, off_grid_ts + 18 * 14400, _json.dumps(payload)),
+                )
+                conn.commit()
+                conn.close()
+
+                orch = IndicatorOrchestrator()
+                tracker = SignalOutcomeTracker(db_path=db_path)
+                orch.outcome_tracker = tracker
+
+                feed = [
+                    Candle(ts=utc_04, open=2000, high=2005, low=1998, close=2002),
+                    Candle(ts=utc_08, open=2002, high=2008, low=2000, close=2006),
+                    Candle(ts=utc_12, open=2006, high=2010, low=2003, close=2008),
+                    Candle(ts=utc_16, open=2008, high=2012, low=2005, close=2010),
+                ]
+                async def _mock_fetch(asset, cfg, tf, limit=300, observed_at_utc=None, start_ts_utc=None):
+                    return feed
+
+                orch._fetch = _mock_fetch
+                orig_save = tracker._save_track
+
+                # Poll 1: Simulate SQLite write failure -> RAM MUST stay 'open', stream checkpoint MUST NOT advance!
+                tracker._save_track = lambda track, insert_or_ignore=False: False
+                await orch._process_asset_close("XAU", ["4h"], target_close_ts=utc_16)
+                self.assertIn("XAU_4h", tracker._active_tracks)
+                self.assertEqual(tracker._active_tracks["XAU_4h"].status, TrackStatus.OPEN.value)
+                self.assertEqual(orch._last_processed_close_ts.get(("XAU", "4h"), 0), 0)
+
+                # Poll 2: Restore SQLite write -> quarantine succeeds, track closed in DB, stream recovers to utc_16!
+                tracker._save_track = orig_save
+                await orch._process_asset_close("XAU", ["4h"], target_close_ts=utc_16)
+                self.assertNotIn("XAU_4h", tracker._active_tracks)
+                self.assertEqual(orch._last_processed_close_ts[("XAU", "4h")], utc_16)
+                with tracker._get_connection() as c:
+                    row = c.execute("SELECT status, data_quality FROM signal_tracks WHERE track_id='legacy_xau_fail_1'").fetchone()
+                self.assertEqual(row["status"], TrackStatus.EXPIRED.value)
+                self.assertEqual(row["data_quality"], "suspect_tz")
+
+        asyncio.run(_run())
+
+    def test_major3_q1_comparison_reports_raw_sample_count_and_paired_clean_subset(self):
+        """Major 3: When baseline has 1 ambiguous trade and wide has 0 ambiguous trades, Q1 exposes raw_sample_count & paired_clean_sample_count."""
+        from engine import compare_tp_sl_geometries
+
+        base = 1700000400
+        # Modified fixture: bar 2 high=104.5 hits baseline TP1 (104.0) & SL (97.0) -> AMBIGUOUS for baseline,
+        # but does NOT hit wide TP1 (105.0) -> deterministic CLOSED_SL for wide (0 ambiguous)!
+        candles = [
+            Candle(ts=base + 0 * 3600, open=100, high=101, low=99, close=100),
+            Candle(ts=base + 1 * 3600, open=100, high=101, low=99, close=100),
+            Candle(ts=base + 2 * 3600, open=100, high=104.5, low=92, close=98),
+            Candle(ts=base + 3 * 3600, open=100, high=101, low=99, close=100),
+            Candle(ts=base + 4 * 3600, open=93, high=94, low=91, close=92),
+            Candle(ts=base + 5 * 3600, open=92, high=93, low=90, close=91),
+        ]
+        entries = [
+            {"candle_index": 0, "direction": "BUY", "entry_type": "now", "planned_entry": 100.0, "atr": 2.0},
+            {"candle_index": 2, "direction": "BUY", "entry_type": "now", "planned_entry": 100.0, "atr": 2.0},
+        ]
+        res = compare_tp_sl_geometries(candles, entries)
+        b = res["baseline_1.5_2.0_3.0"]
+        w = res["wide_2.0_2.5_4.0"]
+        self.assertEqual(b["closed_count"], 2)
+        self.assertEqual(w["closed_count"], 2)
+        self.assertEqual(b["ambiguous_count"], 1)
+        self.assertEqual(w["ambiguous_count"], 0)
+        # Raw sample sizes differ transparently (1 vs 2), while bounds_sample_count (2 vs 2) and paired_clean_sample_count (1 vs 1) are matched!
+        self.assertEqual(b["raw_sample_count"], 1)
+        self.assertEqual(w["raw_sample_count"], 2)
+        self.assertEqual(b["bounds_sample_count"], 2)
+        self.assertEqual(w["bounds_sample_count"], 2)
+        self.assertEqual(b["paired_clean_sample_count"], 1)
+        self.assertEqual(w["paired_clean_sample_count"], 1)
+
+
 if __name__ == "__main__":
     unittest.main()
 
