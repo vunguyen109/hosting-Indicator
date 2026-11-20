@@ -1190,7 +1190,7 @@ class TestOutcomeTrackerCandidateCheckLog(unittest.TestCase):
             ],
             reasoning=["unit test candidate_check true"],
         )
-        with self.assertLogs(level="INFO") as cm:
+        with self.assertLogs("indicator", level="INFO") as cm:
             track = self.tracker.maybe_create_track(
                 asset="XAU_TEST",
                 timeframe="1h",
@@ -1227,7 +1227,7 @@ class TestOutcomeTrackerCandidateCheckLog(unittest.TestCase):
             stop_loss=4100.0,
             take_profit_1=4190.0,
         )
-        with self.assertLogs(level="INFO") as cm:
+        with self.assertLogs("indicator", level="INFO") as cm:
             track = self.tracker.maybe_create_track(
                 asset="XAU_TEST2",
                 timeframe="1h",
@@ -1777,9 +1777,16 @@ class TestWPSecurity(unittest.TestCase):
                 self.assertNotIn("888777666", ok_raw)
                 self.assertNotIn("ValidAdminSecretToken_2026", ok_raw)
 
-                # 7. Verify GET /api/config returns 405 (matching baseline) and GET /api/snapshot never exposes ADMIN_TOKEN
+                # 7. Verify GET /api/config returns 200 with boolean flags only (WP-DISCORD) and never exposes secrets
                 r_get_cfg = await client.get("/api/config")
-                self.assertEqual(r_get_cfg.status, 405)
+                self.assertEqual(r_get_cfg.status, 200)
+                get_cfg_json = await r_get_cfg.json()
+                get_cfg_raw = await r_get_cfg.text()
+                self.assertIn("discord_configured", get_cfg_json)
+                self.assertIsInstance(get_cfg_json["discord_configured"], bool)
+                self.assertNotIn("updated_td_key_xyz", get_cfg_raw)
+                self.assertNotIn("888777666", get_cfg_raw)
+                self.assertNotIn("ValidAdminSecretToken_2026", get_cfg_raw)
 
                 r_snap = await client.get("/api/snapshot")
                 self.assertEqual(r_snap.status, 200)
@@ -2236,6 +2243,402 @@ class TestWPSecurity(unittest.TestCase):
         finally:
             CONFIG["log_file"] = orig_log_file
             setup_logging()
+
+
+class TestWP2AndTrackerAndMTFAndDiscordAndQ1(unittest.TestCase):
+    """Comprehensive tests for Gói 1 (WP-2), Gói 2 (D1/D2/D5/WP-3), Gói 3 (D3/D4/T3), Gói 4 (WP-DISCORD & Q1)."""
+
+    def test_wp2_twelvedata_utc_parsing_unclosed_and_weekend_filters(self):
+        """Gói 1: TwelveData passes timezone=UTC, parses UTC independent of OS TZ, drops unclosed & weekend flat bars."""
+        import aiohttp
+        from aiohttp import web
+        from aiohttp.test_utils import TestServer
+
+        captured_params = {}
+
+        async def _run():
+            async def handle_ts(request: web.Request) -> web.Response:
+                captured_params.update(dict(request.query))
+                sym = request.query.get("symbol", "")
+                if sym == "USO":
+                    # Poll at 2026-11-18 16:00:21 UTC (Wednesday):
+                    # Bar 1: 14:30..15:30 UTC (closed -> keep)
+                    # Bar 2: 15:30..16:30 UTC (unclosed at 16:00:21 -> drop)
+                    # Bar 3: Saturday 2026-11-14 15:30..16:30 UTC (weekend -> drop)
+                    values = [
+                        {"datetime": "2026-11-14 15:30:00", "open": "70.0", "high": "70.0", "low": "70.0", "close": "70.0", "volume": "0"},
+                        {"datetime": "2026-11-18 14:30:00", "open": "71.0", "high": "72.0", "low": "70.5", "close": "71.5", "volume": "1000"},
+                        {"datetime": "2026-11-18 15:30:00", "open": "71.5", "high": "72.5", "low": "71.0", "close": "72.0", "volume": "500"},
+                    ]
+                else:
+                    # XAU/USD: one flat Saturday synthetic bar + one valid weekday bar
+                    values = [
+                        {"datetime": "2026-11-14 12:00:00", "open": "4100.0", "high": "4100.0", "low": "4100.0", "close": "4100.0", "volume": "0"},
+                        {"datetime": "2026-11-18 14:00:00", "open": "4100.0", "high": "4120.0", "low": "4095.0", "close": "4115.0", "volume": "0"},
+                    ]
+                return web.json_response({"status": "ok", "values": values})
+
+            app = web.Application()
+            app.router.add_get("/time_series", handle_ts)
+            server = TestServer(app)
+            await server.start_server()
+            try:
+                async with aiohttp.ClientSession() as session:
+                    td = TwelveDataFetcher(session, "fake_td_key_123456", min_gap=0.0)
+                    td._BASE = f"http://127.0.0.1:{server.port}"
+
+                    import datetime as _dt
+                    obs_ts = int(_dt.datetime(2026, 11, 18, 16, 0, 21, tzinfo=_dt.timezone.utc).timestamp())
+
+                    uso_candles = await td.fetch_candles("USO", "1h", limit=5, observed_at_utc=obs_ts)
+                    self.assertEqual(captured_params.get("timezone"), "UTC")
+                    self.assertEqual(len(uso_candles), 1)
+                    expected_open = int(_dt.datetime(2026, 11, 18, 14, 30, 0, tzinfo=_dt.timezone.utc).timestamp())
+                    self.assertEqual(uso_candles[0].open_ts_utc, expected_open)
+                    self.assertEqual(uso_candles[0].close_ts_utc, expected_open + 3600)
+
+                    xau_candles = await td.fetch_candles("XAU/USD", "1h", limit=5, observed_at_utc=obs_ts)
+                    self.assertEqual(len(xau_candles), 1)
+                    expected_xau_open = int(_dt.datetime(2026, 11, 18, 14, 0, 0, tzinfo=_dt.timezone.utc).timestamp())
+                    self.assertEqual(xau_candles[0].ts, expected_xau_open + 3600)
+            finally:
+                await server.close()
+
+        asyncio.run(_run())
+
+    def test_wp2_circular_buffer_monotonic_dedup_and_out_of_order(self):
+        """Gói 1: CircularBuffer.push() ignores ts < last_ts and replaces ts == last_ts."""
+        buf = CircularBuffer(10, "BTC", "1h")
+        buf.push(Candle(ts=3600, open=100, high=105, low=95, close=102))
+        buf.push(Candle(ts=7200, open=102, high=108, low=101, close=107))
+        # Out-of-order candle -> ignored
+        buf.push(Candle(ts=3600, open=90, high=91, low=89, close=90))
+        self.assertEqual(len(buf), 2)
+        self.assertEqual(buf.latest.ts, 7200)
+        # Same ts -> replaced in place
+        buf.push(Candle(ts=7200, open=102, high=109, low=100, close=108.5))
+        self.assertEqual(len(buf), 2)
+        self.assertEqual(buf.latest.close, 108.5)
+
+    def test_wp2_scheduler_oil_phase_offset_xag_disabled_and_data_quality_migration(self):
+        """Gói 1: OIL :30 phase offset, 20s TD offset, XAG disabled_plan_limit, SQLite data_quality migration."""
+        from engine import seconds_until_next_close
+        import sqlite3
+
+        self.assertEqual(CONFIG["twelvedata_poll_offset_seconds"], 20)
+        self.assertFalse(CONFIG["assets"]["XAG"].get("enabled", True))
+        self.assertEqual(CONFIG["assets"]["XAG"].get("disabled_reason"), "disabled_plan_limit")
+
+        # At 15:00:00 UTC (epoch divisible by 3600), OIL with phase_offset=1800 closes at 15:30:00 UTC (+20s = 1820s)
+        wait_oil = seconds_until_next_close(3600, offset=20, phase_offset_seconds=1800, now_ts=1700002800.0)
+        self.assertAlmostEqual(wait_oil, 1820.0, places=2)
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            db_path = os.path.join(tmp_dir, "legacy.db")
+            # Create legacy table without data_quality column and insert old XAU + BTC records
+            conn = sqlite3.connect(db_path)
+            conn.execute("""
+                CREATE TABLE signal_tracks (
+                    track_id TEXT PRIMARY KEY, created_at_ts INTEGER NOT NULL,
+                    asset TEXT NOT NULL, timeframe TEXT NOT NULL, direction TEXT NOT NULL,
+                    confidence TEXT NOT NULL, confidence_score INTEGER NOT NULL, status TEXT NOT NULL,
+                    entry_type TEXT NOT NULL, planned_entry REAL NOT NULL, actual_entry REAL,
+                    stop_loss REAL NOT NULL, tp1 REAL, tp2 REAL, tp3 REAL,
+                    realized_r REAL DEFAULT 0, realized_margin_pnl_pct REAL DEFAULT 0,
+                    entry_filled_at_ts INTEGER, closed_at_ts INTEGER, expiry_at_ts INTEGER NOT NULL,
+                    result_note TEXT, payload_json TEXT NOT NULL
+                )
+            """)
+            conn.execute(
+                "INSERT INTO signal_tracks VALUES ('old_xau', 1700000000, 'XAU', '1h', 'BUY', 'Cao', 4, 'closed_tp3', 'now', 2000, 2000, 1990, 2010, 2020, 2030, 1.5, 5.0, 1700003600, 1700007200, 1700100000, '', '{}')"
+            )
+            conn.execute(
+                "INSERT INTO signal_tracks VALUES ('old_btc', 1700000000, 'BTC', '1h', 'BUY', 'Cao', 4, 'closed_tp3', 'now', 50000, 50000, 49000, 51000, 52000, 53000, 1.5, 5.0, 1700003600, 1700007200, 1700100000, '', '{}')"
+            )
+            conn.commit()
+            conn.close()
+
+            tracker = SignalOutcomeTracker(db_path=db_path)
+            with tracker._get_connection() as c:
+                rows = {r["track_id"]: r["data_quality"] for r in c.execute("SELECT track_id, data_quality FROM signal_tracks").fetchall()}
+            self.assertEqual(rows["old_xau"], "suspect_tz")
+            self.assertEqual(rows["old_btc"], "clean")
+
+            # Default get_performance_summary excludes suspect_tz (only old_btc counted)
+            m_clean = tracker.get_performance_summary()
+            self.assertEqual(m_clean["closed_count"], 1)
+            m_all = tracker.get_performance_summary(include_suspect=True)
+            self.assertEqual(m_all["closed_count"], 2)
+
+    def test_d1_d2_d5_restart_idempotent_unique_track_and_backfill(self):
+        """Gói 2: UNIQUE(asset, timeframe, signal_candle_ts) + backfill missed candles after restart without double-eval."""
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            db_path = os.path.join(tmp_dir, "restart.db")
+            tracker1 = SignalOutcomeTracker(db_path=db_path)
+            adv = TradeAdvice(
+                action="BUY", confidence="Cao", confidence_score=4,
+                entry_type="now", entry_price=100.0, stop_loss=95.0,
+                take_profit_1=105.0, take_profit_2=110.0,
+                tp_levels=[
+                    {"label": "TP1", "price": 105.0, "close_pct": 0.5, "margin_profit_pct": 5.0},
+                    {"label": "TP2", "price": 110.0, "close_pct": 0.5, "margin_profit_pct": 10.0},
+                ],
+            )
+            t1 = tracker1.record_advice("BTC", "1h", adv, candle_ts=10000)
+            self.assertIsNotNone(t1)
+            # Duplicate on same signal_candle_ts must be ignored
+            t_dup = tracker1.record_advice("BTC", "1h", adv, candle_ts=10000)
+            self.assertIsNone(t_dup)
+
+            # Simulate reboot: new tracker loads active track from SQLite
+            tracker2 = SignalOutcomeTracker(db_path=db_path)
+            self.assertIn("BTC_1h", tracker2._active_tracks)
+
+            # Backfill 3 candles: ts=10000 (already eval -> skip), ts=13600 (fills entry at open=100), ts=17200 (hits TP1=105)
+            missed = [
+                Candle(ts=10000, open=99.0, high=101.0, low=98.0, close=100.0),
+                Candle(ts=13600, open=100.0, high=102.0, low=99.0, close=101.0),
+                Candle(ts=17200, open=101.0, high=106.0, low=100.5, close=105.5),
+            ]
+            tracker2.backfill_active_tracks("BTC", "1h", missed)
+            active = tracker2._active_tracks["BTC_1h"]
+            self.assertEqual(active.status, TrackStatus.PARTIAL_TP1.value)
+            self.assertEqual(active.last_evaluated_candle_ts, 17200)
+
+            # Re-running backfill with same candles is completely idempotent
+            prev_r = active.realized_r
+            tracker2.backfill_active_tracks("BTC", "1h", missed)
+            self.assertEqual(tracker2._active_tracks["BTC_1h"].realized_r, prev_r)
+
+    def test_wp3_mtf_as_of_three_cases_order_invariant_and_qa_penalty_and_conflict_window(self):
+        """Gói 2: MTF Before/Simultaneous/After(no future leak), 1h_first==4h_first, mtf_agree=None -1 penalty, conflict lookback=2."""
+        def _build_trend_candles(start_ts: int, step_sec: int, n: int, start_price: float, delta: float):
+            out = []
+            for i in range(n):
+                p = start_price + i * delta
+                out.append(Candle(ts=start_ts + (i + 1) * step_sec, open=p, high=p + 2.0, low=p - 2.0, close=p + delta * 0.5))
+            return out
+
+        # Case 1 & 2: Simultaneous close at T = 1000000 (divisible by 14400) -> 1h_first == 4h_first
+        t_base = 1700006400  # divisible by 14400
+        c_1h_hist = _build_trend_candles(t_base - 60 * 3600, 3600, 59, 100.0, 1.0)
+        c_4h_hist = _build_trend_candles(t_base - 60 * 14400, 14400, 59, 100.0, 2.0)
+        c_1h_now = Candle(ts=t_base, open=159.0, high=162.0, low=158.0, close=160.0)
+        c_4h_now = Candle(ts=t_base, open=218.0, high=222.0, low=217.0, close=220.0)
+
+        orch_a = IndicatorOrchestrator()
+        orch_b = IndicatorOrchestrator()
+        for o in (orch_a, orch_b):
+            o._bufs["BTC"] = {
+                "1h": CircularBuffer(300, "BTC", "1h"),
+                "4h": CircularBuffer(300, "BTC", "4h"),
+            }
+            for c in c_1h_hist:
+                o._bufs["BTC"]["1h"].push(c)
+            for c in c_4h_hist:
+                o._bufs["BTC"]["4h"].push(c)
+
+        res_1h_first = orch_a.process_simultaneous_closes("BTC", {"1h": c_1h_now, "4h": c_4h_now})
+        res_4h_first = orch_b.process_simultaneous_closes("BTC", {"4h": c_4h_now, "1h": c_1h_now})
+        self.assertEqual(res_1h_first["1h"].to_dict(), res_4h_first["1h"].to_dict())
+        self.assertEqual(res_1h_first["4h"].to_dict(), res_4h_first["4h"].to_dict())
+
+        # Case 3 (After / Future-bar excluded): Add a bearish future 4h candle at t_base + 14400 to orch_a
+        # Evaluating 1h as-of t_base MUST ignore the future 4h candle and match res_1h_first["1h"]
+        orch_a._bufs["BTC"]["4h"].push(Candle(ts=t_base + 14400, open=220.0, high=221.0, low=10.0, close=10.0))
+        ind_1h_t = orch_a._latest_indicators["BTC"]["1h"]
+        adv_as_of = orch_a._compute_advice_for_asset("BTC", "1h", ind_1h_t, decision_ts_utc=t_base)
+        self.assertEqual(adv_as_of.action, res_1h_first["1h"].action)
+        self.assertEqual(adv_as_of.mtf_agreement, res_1h_first["1h"].mtf_agreement)
+
+        # Q-A: mtf_agree is None receives -1 confidence_score penalty vs mtf_agree is True
+        ce = ConfluenceDecisionEngine(CONFIG)
+        snap = {
+            "ts": t_base, "close": 60600.0, "ema_fast": 60500.0, "ema_slow": 60000.0,
+            "rsi": 55.0, "bb_upper": 61000.0, "bb_mid": 60250.0, "bb_lower": 59500.0, "atr": 500.0,
+        }
+        adv_none = ce.decide("BTC", "1h", snap, [], other_tf_snapshot=None)
+        adv_agree = ce.decide("BTC", "1h", snap, [], other_tf_snapshot={"ema_fast": 60500.0, "ema_slow": 60000.0, "atr": 500.0})
+        self.assertIsNone(adv_none.mtf_agreement)
+        self.assertTrue(adv_agree.mtf_agreement)
+        self.assertLess(adv_none.confidence_score, adv_agree.confidence_score)
+
+        # Conflict lookback=2 candles: old signal > 2*3600s ago must NOT trigger conflict
+        old_sig = [{"asset": "BTC", "timeframe": "1h", "signal_type": "EMA_CROSS_DOWN", "ts": t_base - 3 * 3600}]
+        self.assertFalse(ce.detect_conflict(old_sig, "BTC", "1h", TrendState.STRONG_UP, current_candle_ts=t_base))
+        recent_sig = [{"asset": "BTC", "timeframe": "1h", "signal_type": "EMA_CROSS_DOWN", "ts": t_base - 2 * 3600}]
+        self.assertTrue(ce.detect_conflict(recent_sig, "BTC", "1h", TrendState.STRONG_UP, current_candle_ts=t_base))
+
+    def test_goi3_pullback_side_limit_gap_expiry_precedence_sl_gap_and_t3_metrics(self):
+        """Gói 3: Q-B side check, D4 fill/gap, D3 SL/TP before expiry on 72nd bar, gap-through-SL, T3 metrics."""
+        ce = ConfluenceDecisionEngine(CONFIG)
+        # Q-B: BUY where ema20 > close must force entry_type="now" at close
+        snap_buy_above = {
+            "close": 100.0, "ema_fast": 105.0, "ema_slow": 95.0,
+            "rsi": 55.0, "bb_upper": 110.0, "bb_mid": 100.0, "bb_lower": 90.0, "atr": 5.0,
+        }
+        adv_b = ce.decide("BTC", "1h", snap_buy_above, [])
+        self.assertEqual(adv_b.action, "BUY")
+        self.assertEqual(adv_b.entry_type, "now")
+        self.assertEqual(adv_b.entry_price, 100.0)
+
+        # Q-B: SELL where ema20 < close must force entry_type="now" at close
+        snap_sell_below = {
+            "close": 100.0, "ema_fast": 95.0, "ema_slow": 105.0,
+            "rsi": 45.0, "bb_upper": 110.0, "bb_mid": 100.0, "bb_lower": 90.0, "atr": 5.0,
+        }
+        adv_s = ce.decide("BTC", "1h", snap_sell_below, [])
+        self.assertEqual(adv_s.action, "SELL")
+        self.assertEqual(adv_s.entry_type, "now")
+        self.assertEqual(adv_s.entry_price, 100.0)
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            db_path = os.path.join(tmp_dir, "goi3.db")
+            cfg = dict(CONFIG)
+            cfg["TRACK_OPEN_EXPIRY_CANDLES"] = {"1h": 3, "4h": 18}
+            cfg["TRACK_PENDING_EXPIRY_CANDLES"] = {"1h": 2, "4h": 5}
+            tracker = SignalOutcomeTracker(db_path=db_path, config=cfg)
+
+            # 1. BUY Limit with favorable gap open < planned_entry -> actual_entry = min(planned, open) = open
+            adv_lim = TradeAdvice(
+                action="BUY", confidence="Cao", confidence_score=4,
+                entry_type="wait_pullback", entry_zone=100.0, stop_loss=90.0,
+                take_profit_1=110.0,
+                tp_levels=[
+                    {"label": "TP1", "price": 110.0, "close_pct": 0.5, "margin_profit_pct": 5.0},
+                    {"label": "TP2", "price": 120.0, "close_pct": 0.5, "margin_profit_pct": 10.0},
+                ],
+            )
+            tracker.maybe_create_track("BTC", "1h", adv_lim, candle_ts=1000)
+            filled = tracker.process_closed_candle("BTC", "1h", Candle(ts=4600, open=98.0, high=101.0, low=97.0, close=99.0))
+            self.assertEqual(filled.status, TrackStatus.OPEN.value)
+            self.assertEqual(filled.actual_entry, 98.0)
+
+            # 2. Gap through SL on 3rd (expiry) bar -> SL takes precedence over expiry AND uses gap open price!
+            # Bar 1 & Bar 2 open: no hit
+            tracker.process_closed_candle("BTC", "1h", Candle(ts=8200, open=99.0, high=102.0, low=96.0, close=100.0))
+            tracker.process_closed_candle("BTC", "1h", Candle(ts=11800, open=100.0, high=102.0, low=96.0, close=100.0))
+            # Bar 3 (reaches open_limit=3): opens at 86.0 (gapped below SL=90.0) -> CLOSED_SL (NOT EXPIRED), R = (86-98)/(98-90) = -1.5R
+            sl_res = tracker.process_closed_candle("BTC", "1h", Candle(ts=15400, open=86.0, high=92.0, low=85.0, close=91.0))
+            self.assertEqual(sl_res.status, TrackStatus.CLOSED_SL.value)
+            self.assertAlmostEqual(sl_res.realized_r, -1.5, places=2)
+
+            # 3. Pending expired track (actual_entry is None) must be separated into pending_expired_count, NOT closed_count
+            tracker.maybe_create_track("ETH", "1h", adv_lim, candle_ts=2000)
+            tracker.process_closed_candle("ETH", "1h", Candle(ts=5600, open=105.0, high=108.0, low=104.0, close=106.0))
+            exp_res = tracker.process_closed_candle("ETH", "1h", Candle(ts=9200, open=106.0, high=109.0, low=105.0, close=107.0))
+            self.assertEqual(exp_res.status, TrackStatus.EXPIRED.value)
+            self.assertIsNone(exp_res.actual_entry)
+
+            # 4. Ambiguous bar on XAU -> records conservative_r & optimistic_r
+            adv_amb = TradeAdvice(
+                action="BUY", confidence="Cao", confidence_score=4,
+                entry_type="now", entry_price=100.0, stop_loss=95.0, take_profit_1=105.0,
+                tp_levels=[{"label": "TP1", "price": 105.0, "close_pct": 1.0, "margin_profit_pct": 5.0}],
+            )
+            tracker.maybe_create_track("XAU", "1h", adv_amb, candle_ts=3000)
+            tracker.process_closed_candle("XAU", "1h", Candle(ts=6600, open=100.0, high=101.0, low=99.0, close=100.0))
+            amb = tracker.process_closed_candle("XAU", "1h", Candle(ts=10200, open=100.0, high=106.0, low=94.0, close=100.0))
+            self.assertEqual(amb.status, TrackStatus.AMBIGUOUS.value)
+            self.assertEqual(amb.same_bar_ambiguous, 1)
+            self.assertAlmostEqual(amb.conservative_r, -1.0, places=2)
+            self.assertAlmostEqual(amb.optimistic_r, 1.0, places=2)
+
+            summary = tracker.get_performance_summary()
+            self.assertEqual(summary["closed_count"], 1)  # Only BTC SL; ETH pending_expired excluded
+            self.assertEqual(summary["pending_expired_count"], 1)
+            self.assertEqual(summary["ambiguous_count"], 1)
+            self.assertEqual(summary["ambiguous_rate_pct"], 50.0)
+            for k in (
+                "raw_win_rate", "raw_expectancy_r",
+                "conservative_win_rate", "conservative_expectancy_r",
+                "optimistic_win_rate", "optimistic_expectancy_r",
+            ):
+                self.assertIn(k, summary)
+
+    def test_goi4_discord_notifier_204_429_timeout_cooldown_redaction_and_q1_geometry(self):
+        """Gói 4: DiscordNotifier HTTP 204, 429 retry_after, timeout, cooldown/dedup, redaction & Q1 geometry comparison."""
+        import aiohttp
+        from aiohttp import web
+        from aiohttp.test_utils import TestServer
+        from engine import DiscordNotifier, compare_tp_sl_geometries, redact
+
+        attempts = {"429": 0}
+
+        async def _run():
+            async def h_ok(request: web.Request) -> web.Response:
+                return web.Response(status=204)
+
+            async def h_429(request: web.Request) -> web.Response:
+                attempts["429"] += 1
+                if attempts["429"] == 1:
+                    return web.json_response({"retry_after": 0.02}, status=429)
+                return web.Response(status=204)
+
+            async def h_slow(request: web.Request) -> web.Response:
+                await asyncio.sleep(0.3)
+                return web.Response(status=204)
+
+            app = web.Application()
+            app.router.add_post("/api/webhooks/111/secret_ok_token_xyz", h_ok)
+            app.router.add_post("/api/webhooks/222/secret_429_token_xyz", h_429)
+            app.router.add_post("/api/webhooks/333/secret_slow_token_xyz", h_slow)
+            server = TestServer(app)
+            await server.start_server()
+            base = f"http://127.0.0.1:{server.port}"
+            try:
+                # 1. HTTP 204 success + dedup/cooldown + alert_history
+                dn_ok = DiscordNotifier(
+                    f"{base}/api/webhooks/111/secret_ok_token_xyz",
+                    alert_cooldown_minutes=15,
+                    dedup_window_seconds=300,
+                )
+                sig = Signal(asset="BTC", timeframe="1h", signal_type="EMA_CROSS_UP", message="Golden Cross", price=60000.0)
+                sent1 = await dn_ok.dispatch_signal(sig, now_ts=1000.0)
+                sent2 = await dn_ok.dispatch_signal(sig, now_ts=1010.0)  # suppressed by dedup
+                self.assertTrue(sent1)
+                self.assertFalse(sent2)
+                self.assertEqual(len(dn_ok.alert_history), 1)
+                await dn_ok.close()
+
+                # 2. HTTP 429 retry_after -> succeeds on retry
+                dn_429 = DiscordNotifier(f"{base}/api/webhooks/222/secret_429_token_xyz")
+                ok_429 = await dn_429.send("Rate limit test", retries=2)
+                self.assertTrue(ok_429)
+                self.assertEqual(attempts["429"], 2)
+                await dn_429.close()
+
+                # 3. Timeout handling
+                dn_slow = DiscordNotifier(f"{base}/api/webhooks/333/secret_slow_token_xyz", timeout_seconds=0.05)
+                ok_slow = await dn_slow.send("Timeout test", retries=1)
+                self.assertFalse(ok_slow)
+                await dn_slow.close()
+            finally:
+                await server.close()
+
+        asyncio.run(_run())
+
+        # Redaction check on Discord webhook URL
+        secret_url = "https://discord.com/api/webhooks/1234567890/SuperSecretDiscordToken_ABC987"
+        self.assertNotIn("SuperSecretDiscordToken_ABC987", redact(f"Failed POST {secret_url}"))
+
+        # Q1: Fair comparison of TP/SL geometries on UTC closed candles
+        candles = [
+            Candle(ts=1700000000 + i * 3600, open=100.0 + i * 0.5, high=102.0 + i * 0.8, low=99.0 + i * 0.3, close=100.5 + i * 0.5)
+            for i in range(15)
+        ]
+        entries = [
+            {"candle_index": 0, "direction": "BUY", "entry_type": "now", "planned_entry": 100.5, "atr": 2.0},
+            {"candle_index": 2, "direction": "BUY", "entry_type": "now", "planned_entry": 101.5, "atr": 2.0},
+        ]
+        q1_res = compare_tp_sl_geometries(candles, entries)
+        self.assertIn("baseline_1.5_2.0_3.0", q1_res)
+        self.assertIn("tight_1.5_1.5_2.5", q1_res)
+        self.assertIn("wide_2.0_2.5_4.0", q1_res)
+        for name, metrics in q1_res.items():
+            self.assertIn("closed_count", metrics)
+            self.assertIn("conservative_expectancy_r", metrics)
+            self.assertIn("optimistic_expectancy_r", metrics)
 
 
 if __name__ == "__main__":
