@@ -1,24 +1,26 @@
-# REPORT (Executor — Round 13)
+# REPORT (Executor — Round 14)
 
 ## Đã làm
-Khắc phục triệt để toàn bộ **1 Blocker và 3 Major** trong `handoff/AUDIT.md` (Round 12):
-
-### Khắc phục Blocker
-1. **WP-3 — Kiểm tra chính xác sự hiện diện của từng timestamp đồng đóng trên toàn bộ phạm vi giao nhau lúc startup/reload (`engine.py`: `IndicatorOrchestrator._trim_unpaired_shared_tail`)**:
-   - Thay vì chỉ kiểm tra `c_ts > max_ts_by_tf[rtf]`, `_trim_unpaired_shared_tail()` kiểm tra mọi mốc đồng đóng `c_ts >= min_ts_by_tf[rtf]` không tồn tại trong `avail_by_tf[rtf]` (bao gồm cả lỗ hổng nội bộ như `4h` có `[T, T+8h]` nhưng thiếu `T+4h`, cũng như trường hợp `rtf` trả `[]`).
-   - Tìm mốc đồng đóng thiếu sớm nhất `earliest_blocked_ts` trên toàn bộ tài sản, cắt đồng loạt tất cả các khung về `< earliest_blocked_ts`, và xếp `(earliest_blocked_ts, earliest_req_tfs)` vào `_pending_simultaneous_batches` để tính lại advice đồng bộ cho cả 2 khung khi nến thiếu đến bù.
-   - Đã thêm regression test cho kịch bản `4h` có `[T, T+8h]` thiếu `T+4h` lúc startup và phục hồi đồng bộ cả `1h`/`4h` khi `T+4h` đến bù.
+Khắc phục triệt để toàn bộ **3 Major và 2 Minor** trong `handoff/AUDIT.md` (Round 13 — 0 Blocker):
 
 ### Khắc phục Major
-1. **WP-3 — Yêu cầu đủ cửa sổ lịch sử (`min_limit=300`) khi khung có buffer rỗng (`< 60` nến) phục hồi (`engine.py`: `IndicatorOrchestrator._process_asset_close`)**:
-   - Trong `_fetch_one(tf)`, truyền `min_limit = 300 if (buf_cur is None or len(buf_cur) < 60) else 5` vào `_fetch_from_checkpoint()`, đảm bảo khung phục hồi sau khi trả `[]` tải đủ nến để tính đầy đủ `ema_slow`, `atr` và `mtf_agreement` (đồng thời vẫn phân trang từ checkpoint nếu có active track cũ hơn 300 nến).
-   - Đã sửa mock trong test Round 12 tôn trọng `limit` và thêm regression test mới với nguồn 80 nến `4h`, xác nhận `requested_limit >= 60`, `ema_slow is not None`, `atr is not None` và `mtf_agreement is not None`.
-2. **D1/D2 và WP-DISCORD — Dựng lại trạng thái `RuleEngine._prev` và lịch sử conflict ở chế độ im lặng lúc startup, hot-reload và bootstrap (`engine.py`: `IndicatorOrchestrator._seed_rules_from_buffer`, `_evaluate_rules_for_candle`, `_init_buffers`, `reload_asset_buffers`, `_process_asset_close`)**:
-   - Thêm `_seed_rules_from_buffer()` chạy `_evaluate_rules_for_candle(..., dispatch_alerts=False)` trên 4 nến đóng gần nhất của buffer lúc startup, hot-reload và bootstrap khung rỗng; đồng thời khử trùng tín hiệu theo `(signal_type, ts)` trong `_recent_signals_by_stream`.
-   - Đã thêm regression test xác nhận startup không gửi cảnh báo Discord nào (0 alert), `RuleEngine._prev["BTC"]["1h"]` đã được dựng, và nến live đầu tiên phát đầy đủ `EMA_CROSS_UP`, `RSI_OVERBOUGHT`, `ATR_SPIKE`.
-3. **D1/D2 — Từ chối tạo track hồi tố chồng lấn khoảng hoạt động của track trước đó (`engine.py`: `SignalOutcomeTracker.maybe_create_track`)**:
-   - Trong `maybe_create_track()`, kiểm tra SQLite trước khi tạo track mới: nếu đã tồn tại track trên cùng `(asset, timeframe)` thỏa `COALESCE(signal_candle_ts, created_at_ts) <= candle_ts AND (closed_at_ts IS NULL OR closed_at_ts > candle_ts)`, từ chối tạo track hồi tố (trả `None`, giữ `_stream_create_status = "skipped"`).
-   - Đã thêm regression test cho kịch bản startup backfill đóng track `[T..T+4h]` tại `T+4h` trong khi advice `1h` dừng ở `T+3h`: SQLite chỉ có duy nhất 1 track gốc đóng tại `T+4h`, tuyệt đối không tạo thêm track chồng lấn tại `T+3h`.
+1. **WP-3 — Hợp nhất lịch sử đã xác nhận vào buffer có sẵn `< 60` nến trước khi replay (`engine.py`: `IndicatorOrchestrator._merge_historical_into_buffer`, `_process_asset_close`)**:
+   - Thêm `_merge_historical_into_buffer(buf, historical_bars)` để hợp nhất các nến lịch sử cũ hơn vừa tải theo đúng thứ tự timestamp tăng dần (giữ bản mới nhất nếu trùng timestamp, không làm mất nến mới và không phát cảnh báo lùi timestamp).
+   - Khi buffer của một khung có dưới 60 nến (VD startup chỉ có 5 nến `4h`), lượt retry tải đủ cửa sổ lịch sử sẽ hợp nhất vào buffer, tính lại chỉ báo và seed `RuleEngine` trước khi chạy replay đồng bộ.
+   - Đã thêm regression test dùng buffer có sẵn 5 nến `4h` và nguồn tôn trọng `limit` (80 nến `4h`), xác nhận sau lượt retry `len(buf_4h) >= 60`, `ema_slow is not None`, `atr is not None` và `mtf_agreement is not None`.
+2. **D1/D2 — Chặn chèn track hồi tố cũ hơn hoặc chồng lấn bất kỳ track nào đã ghi trên cùng luồng (`engine.py`: `SignalOutcomeTracker.maybe_create_track`)**:
+   - Mở rộng kiểm tra SQLite trong `maybe_create_track()`: từ chối tạo track mới tại `candle_ts` nếu trên cùng `(asset, timeframe)` đã tồn tại bản ghi thỏa `COALESCE(signal_candle_ts, created_at_ts) >= candle_ts OR closed_at_ts IS NULL OR closed_at_ts > candle_ts`.
+   - Đã thêm regression test restart khi DB đã có track đã đóng `[T+4h..T+5h]` và khung `4h` thiếu `T+4h` khiến startup lùi advice `1h` về `T+3h`: khẳng định SQLite giữ nguyên đúng 1 track gốc tại `T+4h`, không tạo track hồi tố tại `T+3h`.
+3. **D3/V3 — Đồng nhất xử lý TP một phần trên nến hết hạn giữa giá mở cửa và intrabar (`engine.py`: `SignalOutcomeTracker.process_closed_candle`)**:
+   - Đặt cờ `tp_hit_this_bar = True` khi nhánh `open_tp1`/`open_tp2`/`open_tp3` khớp TP tại `candle.open`, và chỉ áp dụng expiry trên nến đủ hạn (72 cho `1h`, 18 cho `4h`) khi `not is_fill_bar and not tp_hit_this_bar`.
+   - Đã thêm regression test cho cả khung `1h` (nến 72) và `4h` (nến 18) chạm TP1 một phần tại `candle.open=110` và intrabar (`open=108, high=111`): cả hai cùng giữ `PARTIAL_TP1` với `+0.80R`.
+
+### Khắc phục Minor
+1. **WP-DISCORD — Không gửi lặp cảnh báo đã giao thành công khi replay sau lỗi SQLite (`engine.py`: `IndicatorOrchestrator._delivered_signal_keys`, `_dispatch_signal_once`, `_evaluate_rules_for_candle`)**:
+   - Theo dõi kết quả gửi thành công theo `(asset, timeframe, signal_type, candle_ts)` trong `_delivered_signal_keys` (giới hạn 2000 khóa gần nhất). Chỉ bỏ qua tín hiệu đã giao thành công; tín hiệu gửi thất bại vẫn được thử lại ở lần poll sau.
+   - Đã thêm regression test mô phỏng gửi `BB_BREAKOUT_UP` thành công rồi lỗi ghi SQLite, xác nhận lượt poll sau không phát trùng tín hiệu lần thứ hai.
+2. **WP-DISCORD — Cập nhật tài liệu vận hành (`README.md`)**:
+   - Cập nhật phần giới thiệu, yêu cầu tối thiểu và bảng biến môi trường trong `README.md` sang `DISCORD_WEBHOOK_URL` làm kênh cảnh báo chính (cùng `ADMIN_TOKEN`), giữ Telegram ở vai trò legacy tùy chọn.
 
 ### Bảng số liệu Q1 (Fixture UTC 6 nến `1h`, 2 lệnh BUY market, `entry=100.0`, `ATR=2.0`)
 - Chính sách đóng cuối fixture đồng nhất: mark-to-market theo `close` của nến cuối với `status='expired'`.
@@ -37,28 +39,31 @@ Khắc phục triệt để toàn bộ **1 Blocker và 3 Major** trong `handoff/
 ## File đã thay đổi
 - `engine.py`
 - `test_engine.py`
+- `README.md`
 - `handoff/REPORT.md`
 
 *(Các file `PROJECT_ARCHITECTURE.md`, `handoff/TASK.md`, `scripts/run_loop.sh` có thay đổi cục bộ sẵn trong working tree trước Round 1; Executor không chạm và không stage các file này).*
 
 ## Cách kiểm tra / lệnh đã chạy và kết quả
 1. **`python -m pytest -q`**:
-   - **`153 passed in 43.01s`** (0 failed, 0 skipped — bao gồm toàn bộ regression tests gốc + `TestWP2AndTrackerAndMTFAndDiscordAndQ1`, `TestRound2AuditFixes` .. `TestRound13AuditFixes`).
-2. **`git status --porcelain`** (trước khi commit Round 13):
+   - **`157 passed in 47.82s`** (0 failed, 0 skipped — bao gồm toàn bộ regression tests gốc + `TestWP2AndTrackerAndMTFAndDiscordAndQ1`, `TestRound2AuditFixes` .. `TestRound14AuditFixes`).
+2. **`git status --porcelain`** (trước khi commit Round 14):
    ```text
     M PROJECT_ARCHITECTURE.md
+    M README.md
     M engine.py
     M handoff/TASK.md
     M scripts/run_loop.sh
     M test_engine.py
    ```
-3. **`git diff --stat`** (trước khi commit Round 13):
+3. **`git diff --stat`** (trước khi commit Round 14):
    ```text
     PROJECT_ARCHITECTURE.md | 610 +++++++++++++++++++++---------------------------
-    engine.py               | 146 ++++++++----
+    README.md               |  23 +-
+    engine.py               |  95 ++++++--
     handoff/TASK.md         | 110 ++++++++-
     scripts/run_loop.sh     |  19 +-
-    test_engine.py          | 244 ++++++++++++++++++-
+    test_engine.py          | 205 ++++++++++++++++
    ```
 
 ## Chưa làm / hạn chế / chưa test

@@ -3,7 +3,7 @@
 **Low-Resource Quant Signal Service & Web Dashboard** — Python 3.11 | asyncio | aiohttp  
 Tài sản: BTC/USDT · XAU/USD (Gold) · Dầu thô (USO ETF Proxy) | Khung thời gian: M15 · H1  
 Tín hiệu: EMA Cross · RSI OB/OS · Bollinger Bands · ATR Volatility Spike  
-Giao diện: **Web UI Dashboard (Dark Mode)** · Live Console · Telegram Bot *(Tùy chọn)*
+Giao diện: **Web UI Dashboard (Dark Mode)** · Live Console · **Discord Webhook** *(Cảnh báo chính)* · Telegram Bot *(Legacy/Tùy chọn)*
 
 ---
 
@@ -54,22 +54,23 @@ Trước khi deploy, bạn cần chuẩn bị:
 - [x] **Tài khoản Botkeep** tại [botkeep.cloud/app](https://botkeep.cloud/app)
 - [x] **Tài khoản GitHub** đã fork hoặc push repository này lên branch `main`
 - [x] **TwelveData API Key** *(Bắt buộc cho Vàng & Dầu)*: Đăng ký miễn phí tại [twelvedata.com](https://twelvedata.com) (800 req/ngày miễn phí).
-- [ ] **Telegram Bot Token & Chat ID** *(TÙY CHỌN)*: Nếu chưa tạo bot Telegram, engine vẫn chạy bình thường 100% và hiển thị đầy đủ thông tin trên **Web UI** và **Console log**.
+- [ ] **Discord Webhook URL (`DISCORD_WEBHOOK_URL`)** *(Khuyến nghị cho cảnh báo realtime)*: Tạo Webhook trong cài đặt kênh Discord (`https://discord.com/api/webhooks/<id>/<token>`). Nếu bỏ trống, engine vẫn chạy bình thường 100% ở chế độ **Web UI & Console log**.
+- [ ] **Telegram Bot Token & Chat ID** *(Legacy / Tùy chọn)*: Chỉ giữ lại để tương thích ngược; kênh cảnh báo chính của `run()` là **Discord Webhook**.
 
 ---
 
-## 3. Giao diện Web UI & Chế độ không cần Telegram
+## 3. Giao diện Web UI & Chế độ không cần Webhook
 
-### 3.1. Chưa có Telegram Bot thì xem thông tin ở đâu?
+### 3.1. Chưa cấu hình Discord Webhook thì xem thông tin ở đâu?
 Hệ thống được tích hợp sẵn **Single-page Web Dashboard** và **REST API** bằng `aiohttp.web`:
-1. **Bảng chỉ báo Realtime (Live Indicators Table):** Cập nhật giá đóng cửa, RSI (14), Trend EMA (20/50), Bollinger Bands (Lower / Mid / Upper), ATR (14) của cả 3 tài sản (BTC, Vàng XAU, Dầu thô USO) trên khung 15m và 1h.
+1. **Bảng chỉ báo Realtime (Live Indicators Table):** Cập nhật giá đóng cửa, RSI (14), Trend EMA (20/50), Bollinger Bands (Lower / Mid / Upper), ATR (14) của các tài sản đang bật (`BTC`, `ETH`, `XAU`, `OIL/USO`) trên khung `1h` và `4h`.
 2. **Dòng tín hiệu trực tiếp (Live Signals Feed):** Lưu bộ đệm 50 tín hiệu gần nhất trong RAM, phân loại rõ ràng:
    - `BULLISH ▲ / BEARISH ▼`
    - `RSI OVERBOUGHT / RSI OVERSOLD`
    - `BB BREAKOUT UP / DOWN`
    - `ATR VOLATILITY SPIKE`
 3. **Cơ chế tự động làm mới (Auto-refresh):** Giao diện tự động fetch API `/api/snapshot` mỗi 3 giây.
-4. **Console Output:** Khi chưa cấu hình Telegram, tín hiệu sẽ tự động in ra màn hình console dạng `>> [SIGNAL DETECTED]` thay vì báo lỗi.
+4. **Console Output:** Khi chưa cấu hình `DISCORD_WEBHOOK_URL`, tín hiệu sẽ tự động in ra màn hình console dạng `>> [SIGNAL DETECTED]` thay vì báo lỗi.
 
 ---
 
@@ -130,12 +131,14 @@ Trong giao diện quản lý server trên Botkeep, vào mục **Settings → Env
 
 | Biến môi trường | Bắt buộc? | Giá trị mẫu | Mô tả |
 |---|---|---|---|
-| `TWELVE_API_KEY` | **Bắt buộc** | `abc123xyz...` | Lấy miễn phí tại [twelvedata.com](https://twelvedata.com) |
+| `TWELVE_API_KEY` | **Bắt buộc (XAU/OIL)** | `abc123xyz...` | Lấy miễn phí tại [twelvedata.com](https://twelvedata.com) |
+| `DISCORD_WEBHOOK_URL` | *Khuyến nghị* | `https://discord.com/api/webhooks/123456/token...` | Kênh cảnh báo chính (Discord Webhook). Bỏ trống nếu chỉ dùng Web UI & Console |
+| `ADMIN_TOKEN` | *Khuyến nghị* | `chuoi-ngau-nhien-toi-thieu-32-ky-tu` | Bearer token bảo vệ API `POST /api/config` |
 | `SERVER_PORT` | Tự động | *Botkeep tự cấp* | Botkeep tự gán port; engine tự động nhận diện |
-| `TG_BOT_TOKEN` | *Tùy chọn* | `123456:AAxxxx...` | Để trống nếu chưa có bot Telegram |
-| `TG_CHAT_ID` | *Tùy chọn* | `-100123456789` | Để trống nếu chưa có bot Telegram |
+| `TG_BOT_TOKEN` | *Legacy / Tùy chọn* | `123456:AAxxxx...` | Tương thích ngược Telegram (không cần thiết khi dùng Discord) |
+| `TG_CHAT_ID` | *Legacy / Tùy chọn* | `-100123456789` | Tương thích ngược Telegram |
 
-> 💡 **Mẹo:** Nếu bạn để trống `TG_BOT_TOKEN`, engine tự động chuyển sang chế độ **Web UI & Console Mode**, không phát sinh bất kỳ lỗi kết nối nào!
+> 💡 **Mẹo:** Nếu bạn để trống `DISCORD_WEBHOOK_URL`, engine tự động chuyển sang chế độ **Web UI & Console Mode**, không phát sinh bất kỳ lỗi kết nối nào!
 
 ---
 

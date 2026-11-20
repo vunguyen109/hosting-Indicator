@@ -5827,6 +5827,211 @@ class TestRound13AuditFixes(unittest.TestCase):
         asyncio.run(_run())
 
 
+class TestRound14AuditFixes(unittest.TestCase):
+    """Regression suite for Round 13 Audit findings (3 Majors, 1 Code Minor)."""
+
+    def test_major1_partial_5_bar_4h_buffer_merges_full_history_on_retry(self):
+        """Major 1: When 4h buffer starts with only 5 bars (<60) and retry fetches 80 bars respecting limit, engine merges full history so ema_slow/atr/mtf_agreement are populated."""
+        from engine import IndicatorOrchestrator, SignalOutcomeTracker, CONFIG
+
+        t0 = 1700006400
+        t4 = t0 + 4 * 3600
+        bars_1h = [Candle(ts=t0 - (79 - i) * 3600, open=100 + i * 0.2, high=101 + i * 0.2, low=99 + i * 0.2, close=100 + i * 0.2) for i in range(80)] + [
+            Candle(ts=t0 + h * 3600, open=116 + h * 0.3, high=117 + h * 0.3, low=115 + h * 0.3, close=116.5 + h * 0.3)
+            for h in range(1, 5)
+        ]
+        bars_4h_80 = [Candle(ts=t0 - (78 - i) * 14400, open=100 + i * 0.2, high=101 + i * 0.2, low=99 + i * 0.2, close=100 + i * 0.2) for i in range(79)] + [
+            Candle(ts=t4, open=116, high=118, low=115, close=117.5),
+        ]
+
+        async def _run():
+            with tempfile.TemporaryDirectory() as tmp_dir:
+                orig_assets = CONFIG["assets"]
+                orig_sleep = asyncio.sleep
+                try:
+                    CONFIG["assets"] = {"BTC": {**orig_assets["BTC"], "timeframes": ["1h", "4h"]}}
+                    async def _no_sleep(_): return None
+                    asyncio.sleep = _no_sleep
+
+                    orch = IndicatorOrchestrator()
+                    orch.outcome_tracker = SignalOutcomeTracker(db_path=os.path.join(tmp_dir, "r14_m1.db"))
+                    state = {"full_4h": False}
+
+                    async def _mock_fetch(asset, cfg, tf, limit=5, observed_at_utc=None, start_ts_utc=None):
+                        if tf == "1h":
+                            return bars_1h[-limit:]
+                        # Startup gives only 5 bars up to T (missing T+4h and missing deep history); retry gives full 80 bars!
+                        if not state["full_4h"]:
+                            return bars_4h_80[-6:-1]  # 5 bars ending at T
+                        return bars_4h_80[-limit:]
+
+                    orch._fetch = _mock_fetch
+                    orch._effective_observed_ts = lambda cfg, now_ts=None: t4 + 60
+
+                    await orch._init_buffers()
+                    self.assertEqual(len(orch._bufs["BTC"]["4h"]), 5)
+                    self.assertEqual(orch._last_processed_close_ts[("BTC", "4h")], t0)
+
+                    # Retry with full 80-bar history -> buffer MUST merge older bars (>=60), compute ema_slow/atr & MTF!
+                    state["full_4h"] = True
+                    res = await orch._process_asset_close("BTC", ["1h", "4h"], target_close_ts=t4)
+                    self.assertGreaterEqual(len(orch._bufs["BTC"]["4h"]), 60)
+                    ind_4h = orch._latest_indicators["BTC"]["4h"]
+                    self.assertIsNotNone(ind_4h.get("ema_slow"))
+                    self.assertIsNotNone(ind_4h.get("atr"))
+                    self.assertIsNotNone(res["1h"].mtf_agreement)
+                finally:
+                    CONFIG["assets"] = orig_assets
+                    asyncio.sleep = orig_sleep
+
+        asyncio.run(_run())
+
+    def test_major2_startup_never_inserts_retroactive_track_before_later_closed_track(self):
+        """Major 2: If DB already holds a closed track at [T+4h..T+5h] and startup trims 1h advice back to T+3h, no retroactive track is created at T+3h."""
+        from engine import IndicatorOrchestrator, SignalOutcomeTracker, TrackStatus, TradeAdvice, CONFIG
+
+        t0 = 1700006400
+        t3 = t0 + 3 * 3600
+        t4 = t0 + 4 * 3600
+        t5 = t0 + 5 * 3600
+
+        bars_1h = [Candle(ts=t0 - (59 - i) * 3600, open=100 + i * 0.5, high=101 + i * 0.5, low=99 + i * 0.5, close=100.5 + i * 0.5) for i in range(59)] + [
+            Candle(ts=t0, open=130, high=131, low=129, close=130.5),
+            Candle(ts=t0 + 3600, open=130.5, high=132, low=130, close=131.5),
+            Candle(ts=t0 + 2 * 3600, open=131.5, high=133, low=131, close=132.5),
+            Candle(ts=t3, open=132.5, high=134, low=132, close=133.5),
+            Candle(ts=t4, open=133.5, high=135, low=133, close=134.5),
+        ]
+        bars_4h_late = [Candle(ts=t0 - (59 - i) * 14400, open=100 + i * 0.5, high=101 + i * 0.5, low=99 + i * 0.5, close=100.5 + i * 0.5) for i in range(59)] + [
+            Candle(ts=t0, open=130, high=131, low=129, close=130.5),
+        ]
+
+        async def _run():
+            with tempfile.TemporaryDirectory() as tmp_dir:
+                db_path = os.path.join(tmp_dir, "r14_m2.db")
+                # Pre-existing CLOSED track starting at T+4h and closed at T+5h
+                tr_pre = SignalOutcomeTracker(db_path=db_path)
+                adv_t4 = TradeAdvice(action="BUY", confidence="Cao", confidence_score=4, entry_type="now", entry_price=134.5, stop_loss=125.0, take_profit_1=140.0)
+                tr_pre.maybe_create_track("BTC", "1h", adv_t4, candle_ts=t4)
+                tr_pre.process_closed_candle("BTC", "1h", Candle(ts=t5, open=134.5, high=145.0, low=134.0, close=142.0))
+                del tr_pre
+
+                orig_assets = CONFIG["assets"]
+                orig_sleep = asyncio.sleep
+                try:
+                    CONFIG["assets"] = {"BTC": {**orig_assets["BTC"], "timeframes": ["1h", "4h"]}}
+                    async def _no_sleep(_): return None
+                    asyncio.sleep = _no_sleep
+
+                    orch = IndicatorOrchestrator()
+                    orch.outcome_tracker = SignalOutcomeTracker(db_path=db_path)
+                    async def _mock_fetch(asset, cfg, tf, limit=300, observed_at_utc=None, start_ts_utc=None):
+                        return (bars_1h if tf == "1h" else bars_4h_late)[-limit:]
+                    orch._fetch = _mock_fetch
+                    orch._effective_observed_ts = lambda cfg, now_ts=None: t4 + 60
+
+                    await orch._init_buffers()
+
+                    with orch.outcome_tracker._get_connection() as c:
+                        rows = c.execute(
+                            "SELECT signal_candle_ts, status FROM signal_tracks WHERE asset='BTC' AND timeframe='1h' ORDER BY created_at_ts ASC"
+                        ).fetchall()
+                    # MUST contain ONLY the original T+4h track, NEVER a retroactive track at T+3h!
+                    self.assertEqual(len(rows), 1)
+                    self.assertEqual(rows[0]["signal_candle_ts"], t4)
+                    self.assertEqual(rows[0]["status"], TrackStatus.CLOSED_TP3.value)
+                finally:
+                    CONFIG["assets"] = orig_assets
+                    asyncio.sleep = orig_sleep
+
+        asyncio.run(_run())
+
+    def test_major3_partial_tp_on_expiry_bar_consistent_for_open_and_intrabar_on_1h_and_4h(self):
+        """Major 3: Partial TP1 hit on the expiry bar (72nd for 1h, 18th for 4h) keeps PARTIAL_TP1 identically whether hit at candle.open or intrabar."""
+        from engine import SignalOutcomeTracker, TrackStatus, TradeAdvice
+
+        for tf, expiry_bars, step_sec in (("1h", 72, 3600), ("4h", 18, 14400)):
+            with tempfile.TemporaryDirectory() as tmp_dir:
+                tracker = SignalOutcomeTracker(db_path=os.path.join(tmp_dir, f"r14_m3_{tf}.db"))
+                t0 = 1700006400
+                adv = TradeAdvice(
+                    action="BUY", confidence="Cao", confidence_score=4, entry_type="now",
+                    entry_price=100.0, stop_loss=95.0, take_profit_1=110.0, take_profit_2=120.0,
+                    tp_levels=[
+                        {"label": "TP1", "price": 110.0, "close_pct": 0.40, "margin_profit_pct": 5.0},
+                        {"label": "TP2", "price": 120.0, "close_pct": 0.60, "margin_profit_pct": 10.0},
+                    ],
+                )
+                # Track A: TP1 hit at candle.open=110 on expiry bar; Track B: TP1 hit intrabar (open=108, high=111) on expiry bar
+                for asset_tag, exp_open in (("OPEN_TP", 110.0), ("INTRA_TP", 108.0)):
+                    tracker.maybe_create_track(asset_tag, tf, adv, candle_ts=t0)
+                    # Fill bar (bar 0)
+                    tracker.process_closed_candle(asset_tag, tf, Candle(ts=t0 + step_sec, open=100, high=102, low=98, close=101))
+                    # Flat bars 1 .. expiry_bars-1
+                    for b in range(1, expiry_bars):
+                        tracker.process_closed_candle(
+                            asset_tag, tf,
+                            Candle(ts=t0 + (b + 1) * step_sec, open=101, high=105, low=98, close=102),
+                        )
+                    # Expiry bar (bar == expiry_bars): hits TP1=110 (not TP2=120, not SL=95), closes at 107
+                    res = tracker.process_closed_candle(
+                        asset_tag, tf,
+                        Candle(ts=t0 + (expiry_bars + 1) * step_sec, open=exp_open, high=111.0, low=106.0, close=107.0),
+                    )
+                    self.assertEqual(res.status, TrackStatus.PARTIAL_TP1.value, f"{tf} {asset_tag} should stay partial_tp1")
+                    self.assertAlmostEqual(res.realized_r, 0.80, places=2)
+
+    def test_minor1_replay_after_sqlite_failure_never_re_dispatches_already_delivered_signal(self):
+        """Minor 1: After a live bar dispatches BB_BREAKOUT_UP and SQLite write fails, retrying the same bar does NOT re-send the delivered alert."""
+        from engine import IndicatorOrchestrator, SignalOutcomeTracker
+
+        t0 = 1700006400
+        t1 = t0 + 3600
+        hist = [Candle(ts=t0 - (59 - i) * 3600, open=100, high=101, low=99, close=100) for i in range(60)]
+        breakout = Candle(ts=t1, open=100, high=140, low=99, close=138)
+
+        class _SpyNotifier:
+            def __init__(self):
+                self.sent = []
+            async def dispatch_signal(self, sig):
+                self.sent.append((sig.signal_type, sig.ts))
+                return True
+
+        async def _run():
+            with tempfile.TemporaryDirectory() as tmp_dir:
+                orch = IndicatorOrchestrator()
+                tracker = SignalOutcomeTracker(db_path=os.path.join(tmp_dir, "r14_min1.db"))
+                orch.outcome_tracker = tracker
+                spy = _SpyNotifier()
+                orch._notifier = spy
+                buf = CircularBuffer(300, "BTC", "1h")
+                for c in hist: buf.push(c)
+                orch._bufs["BTC"] = {"1h": buf}
+                orch._last_processed_close_ts[("BTC", "1h")] = t0
+                orch._seed_rules_from_buffer("BTC", "1h", buf)
+
+                async def _mock_fetch(asset, cfg, tf, limit=5, observed_at_utc=None, start_ts_utc=None):
+                    return [breakout]
+                orch._fetch = _mock_fetch
+
+                # Poll 1: Discord succeeds, but SQLite write fails -> checkpoint stays at t0
+                orig_save = tracker._save_track
+                tracker._save_track = lambda *a, **kw: False
+                await orch._process_asset_close("BTC", ["1h"], target_close_ts=t1)
+                await asyncio.sleep(0)
+                first_bb_count = sum(1 for st, ts in spy.sent if st == "BB_BREAKOUT_UP" and ts == t1)
+                self.assertEqual(first_bb_count, 1)
+
+                # Poll 2: SQLite recovers and replays t1 -> BB_BREAKOUT_UP MUST NOT be dispatched a second time!
+                tracker._save_track = orig_save
+                await orch._process_asset_close("BTC", ["1h"], target_close_ts=t1)
+                await asyncio.sleep(0)
+                second_bb_count = sum(1 for st, ts in spy.sent if st == "BB_BREAKOUT_UP" and ts == t1)
+                self.assertEqual(second_bb_count, 1)
+
+        asyncio.run(_run())
+
+
 if __name__ == "__main__":
     unittest.main()
 

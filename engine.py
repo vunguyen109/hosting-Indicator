@@ -2749,24 +2749,29 @@ class SignalOutcomeTracker:
         if not is_candidate:
             return None
 
-        # D1/D2: Reject retroactive track creation if an existing track on this stream was active at candle_ts
-        # (e.g. startup backfilled an active track through T+4h SL while advice was trimmed back to T+3h).
+        # D1/D2: Reject retroactive or overlapping track creation:
+        # 1) Never create a track older than or equal to any already-recorded track on the same stream
+        #    (e.g. startup trimmed advice to T+3h when DB already holds a track at T+4h..T+5h).
+        # 2) Never create a track inside an active/overlapping lifetime of an earlier track.
         try:
             with self._get_connection() as conn:
                 overlap_row = conn.execute(
                     """
                     SELECT track_id, created_at_ts, closed_at_ts FROM signal_tracks
                     WHERE asset = ? AND timeframe = ?
-                      AND COALESCE(signal_candle_ts, created_at_ts) <= ?
-                      AND (closed_at_ts IS NULL OR closed_at_ts > ?)
+                      AND (
+                          COALESCE(signal_candle_ts, created_at_ts) >= ?
+                          OR closed_at_ts IS NULL
+                          OR closed_at_ts > ?
+                      )
                     LIMIT 1
                     """,
                     (asset, timeframe, int(candle_ts), int(candle_ts)),
                 ).fetchone()
             if overlap_row is not None:
                 logger.info(
-                    f"[Tracker] Skipping retroactive track at {candle_ts} for [{asset} {timeframe}]: "
-                    f"overlaps existing track {overlap_row['track_id'][:8]}."
+                    f"[Tracker] Skipping retroactive/overlapping track at {candle_ts} for [{asset} {timeframe}]: "
+                    f"conflicts with recorded track {overlap_row['track_id'][:8]}."
                 )
                 return None
         except Exception as exc:
@@ -3125,6 +3130,7 @@ class SignalOutcomeTracker:
                 rem_frac = max(0.0, 1.0 - pct1 - pct2)
 
             # D3/D4: Evaluate events at candle.open BEFORE intrabar high/low ONLY when position existed at open!
+            tp_hit_this_bar = False
             if position_existed_at_open:
                 # 1) If candle.open gaps past SL on an already-open position -> deterministic CLOSED_SL at open (NOT ambiguous).
                 open_breached_sl = (
@@ -3148,6 +3154,7 @@ class SignalOutcomeTracker:
                 open_tp2 = (tp2_p is not None) and ((open_p >= tp2_p) if track.direction == "BUY" else (open_p <= tp2_p))
                 open_tp3 = (tp3_p is not None) and ((open_p >= tp3_p) if track.direction == "BUY" else (open_p <= tp3_p))
                 if track.status == TrackStatus.OPEN.value and open_tp1:
+                    tp_hit_this_bar = True
                     tp_exec = open_p
                     track.tp1_hit_at_ts = int(candle.ts)
                     track.realized_r += r_at_exit(tp_exec) * pct1
@@ -3179,6 +3186,7 @@ class SignalOutcomeTracker:
                             track.result_note = f"Đạt toàn bộ TP1-TP3 ngay tại giá mở cửa {tp_exec:.4f}."
                             return _commit_or_rollback(finish=True)
                 elif track.status == TrackStatus.PARTIAL_TP1.value and open_tp2:
+                    tp_hit_this_bar = True
                     tp_exec = open_p
                     track.tp2_hit_at_ts = int(candle.ts)
                     track.realized_r += r_at_exit(tp_exec) * pct2
@@ -3199,6 +3207,7 @@ class SignalOutcomeTracker:
                         track.result_note = f"Đạt toàn bộ TP3 ngay tại giá mở cửa {tp_exec:.4f}."
                         return _commit_or_rollback(finish=True)
                 elif track.status == TrackStatus.PARTIAL_TP2.value and open_tp3:
+                    tp_hit_this_bar = True
                     tp_exec = open_p
                     track.tp3_hit_at_ts = int(candle.ts)
                     track.realized_r += r_at_exit(tp_exec) * pct3
@@ -3381,8 +3390,8 @@ class SignalOutcomeTracker:
                     track.result_note = f"Chạm Stop Loss tại {sl_exit_price:.4f} phần {int(remaining_fraction*100)}% vị thế còn lại sau khi đã chốt TP1 & TP2."
                     return _commit_or_rollback(finish=True)
 
-            # D3: Check expiry ONLY if neither SL nor TP was hit on this bar
-            if not is_fill_bar:
+            # D3: Check expiry ONLY if neither SL nor TP (open or intrabar) was hit on this bar
+            if not is_fill_bar and not tp_hit_this_bar:
                 default_open = 72 if timeframe == "1h" else 18
                 open_limit = self.config.get("TRACK_OPEN_EXPIRY_CANDLES", {}).get(timeframe, default_open)
                 if track.open_bars_elapsed >= open_limit:
@@ -7716,6 +7725,7 @@ class IndicatorOrchestrator:
         self._recent_signals_by_stream: dict[tuple[str, str], deque[dict]] = {}
         self._last_processed_close_ts: dict[tuple[str, str], int]   = {}
         self._startup_history_cutoff_ts: dict[tuple[str, str], int] = {}
+        self._delivered_signal_keys: dict[tuple[str, str, str, int], bool] = {}
         self._pending_simultaneous_batches: dict[str, tuple[int, list[str], int, float]] = {}
         self._pending_batch_retry_seconds: float = 5.0
         self._pending_batch_max_attempts: int = 6
@@ -7960,6 +7970,37 @@ class IndicatorOrchestrator:
         if buf.latest is not None and int(candle.ts) < int(buf.latest.ts):
             return
         buf.push(candle)
+
+    @staticmethod
+    def _merge_historical_into_buffer(buf: CircularBuffer, historical_bars: list[Candle]) -> bool:
+        """
+        WP-3: When a partially populated buffer (len < 60, e.g. 5 bars on startup) later receives a full
+        historical window, merge confirmed older bars chronologically by timestamp into `buf` without
+        losing existing newer bars or emitting out-of-order warnings. Returns True if buffer grew.
+        """
+        if not historical_bars:
+            return False
+        prev_len = len(buf)
+        if prev_len == 0:
+            for c in sorted(historical_bars, key=lambda x: int(x.ts)):
+                buf.push(c)
+            return len(buf) > prev_len
+        oldest_in_buf = int(buf._buf[0].ts)
+        has_earlier = any(int(c.ts) < oldest_in_buf for c in historical_bars)
+        if not has_earlier:
+            for c in sorted(historical_bars, key=lambda x: int(x.ts)):
+                IndicatorOrchestrator._push_if_not_older(buf, c)
+            return len(buf) > prev_len
+        merged_by_ts: dict[int, Candle] = {int(c.ts): c for c in historical_bars}
+        for c in buf._buf:
+            merged_by_ts[int(c.ts)] = c
+        ordered = [merged_by_ts[k] for k in sorted(merged_by_ts.keys())]
+        maxlen = buf._buf.maxlen
+        if maxlen is not None and len(ordered) > maxlen:
+            ordered = ordered[-maxlen:]
+        buf._buf.clear()
+        buf._buf.extend(ordered)
+        return len(buf) > prev_len
 
     def _seed_rules_from_buffer(self, asset: str, tf: str, buf: CircularBuffer, lookback_bars: int = 4) -> None:
         """
@@ -8348,6 +8389,23 @@ class IndicatorOrchestrator:
                 co_closing.append(tf)
         return co_closing
 
+    async def _dispatch_signal_once(self, sig: Signal, deliv_key: tuple[str, str, str, int]) -> None:
+        """Dispatch a signal to active notifier and record delivery key ONLY if delivery did not fail."""
+        try:
+            if self._notifier is not None:
+                res = await self._notifier.dispatch_signal(sig)
+            elif self._tg is not None:
+                res = await self._tg.dispatch_signal(sig)
+            else:
+                return
+            if res is not False:
+                self._delivered_signal_keys[deliv_key] = True
+                if len(self._delivered_signal_keys) > 2000:
+                    oldest_k = next(iter(self._delivered_signal_keys))
+                    self._delivered_signal_keys.pop(oldest_k, None)
+        except Exception as exc:
+            logger.warning(f"[Notifier] Signal delivery failed for {deliv_key}: {redact(exc)}")
+
     def _evaluate_rules_for_candle(
         self,
         asset: str,
@@ -8356,7 +8414,7 @@ class IndicatorOrchestrator:
         candle_ts: int,
         dispatch_alerts: bool = True,
     ) -> list[Signal]:
-        """Run RuleEngine.evaluate() in candle order, update per-stream signal history (deduped by type+ts), and optionally dispatch alerts."""
+        """Run RuleEngine.evaluate() in candle order, update per-stream signal history (deduped by type+ts), and dispatch at most once per delivered (asset, tf, type, ts)."""
         stream_q = self._recent_signals_by_stream.setdefault((asset, tf), deque(maxlen=50))
         existing_keys = {(s.get("signal_type"), s.get("ts")) for s in stream_q}
         sigs = self._rules.evaluate(ind)
@@ -8368,11 +8426,10 @@ class IndicatorOrchestrator:
                 self._recent_signals.appendleft(sig_dict)
                 stream_q.appendleft(sig_dict)
                 existing_keys.add((sig.signal_type, sig.ts))
-            if dispatch_alerts:
-                if self._notifier is not None:
-                    asyncio.create_task(self._notifier.dispatch_signal(sig))
-                elif self._tg is not None:
-                    asyncio.create_task(self._tg.dispatch_signal(sig))
+            if dispatch_alerts and (self._notifier is not None or self._tg is not None):
+                deliv_key = (asset, tf, sig.signal_type, sig.ts)
+                if deliv_key not in self._delivered_signal_keys:
+                    asyncio.create_task(self._dispatch_signal_once(sig, deliv_key))
         return sigs
 
     async def _process_asset_close(
@@ -8548,8 +8605,14 @@ class IndicatorOrchestrator:
                 older_bars = [c for c in to_push if int(c.ts) < boot_cutoff]
             else:
                 older_bars = [c for c in to_push if int(c.ts) <= last_proc] if new_closed else list(to_push)
-                for c in older_bars:
-                    self._push_if_not_older(buf, c)
+                if len(buf) < 60 and older_bars:
+                    if self._merge_historical_into_buffer(buf, older_bars) and len(buf) > 0:
+                        ind_merged = _compute_indicators_with_zone(buf)
+                        self._latest_indicators.setdefault(asset, {})[tf] = ind_merged
+                        self._seed_rules_from_buffer(asset, tf, buf)
+                else:
+                    for c in older_bars:
+                        self._push_if_not_older(buf, c)
 
             # Retry any previously failed advice insert BEFORE evaluating newer bars
             if self.outcome_tracker and tf in enabled_tfs:
