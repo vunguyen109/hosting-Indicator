@@ -1,0 +1,28 @@
+VERDICT: CHANGES_REQUESTED
+# AUDIT (Auditor)
+
+## Tóm tắt
+
+Đã đối chiếu `handoff/TASK.md` và `handoff/REPORT.md` vòng 7 với `git diff 09f0ab8..HEAD` tại `5be1ae3`. Còn **2 Blocker và 3 Major**. Thứ tự replay có thể đổi điểm MTF của cùng một nến, còn checkpoint XAU 4h từ dữ liệu cũ có thể khóa cả luồng sau restart. Các vấn đề còn lại ảnh hưởng tới lịch OIL, hạn giữ lệnh đã khớp và thời điểm retry Discord.
+
+## Blocker (bắt buộc sửa)
+
+- [engine.py:7508–7513, 8016–8032, 8051–8088, 8125–8152, test_engine.py:4157–4199] **WP-3 — Batch dài làm kết quả 4h tại cùng mốc đóng phụ thuộc thứ tự chạy.** Pha 1 nạp cả hai khung đến mốc `T`, nhưng pha 2 replay hết các nến sau `T` của khung đứng trước rồi mới gọi `decide()` cho khung còn lại tại `T`. Với bộ đệm 300 nến, BTC 1h có 300 nến đã đóng sau `T` và BTC 4h chỉ có nến tại `T`, chạy 1h trước làm snapshot 1h tại `T` biến mất và quyết định 4h có `mtf_agreement=None`, điểm `1`. Chạy 4h trước cho snapshot đúng `T`, `mtf_agreement=True` và điểm `3`. Test vòng 7 chỉ quan sát quyết định 1h tại `T`. → Hoàn tất quyết định ở cùng mốc cho tất cả khung trước khi replay nến mới hơn, hoặc giữ snapshot as-of bất biến cho cả batch. Thêm hồi quy chạy hai thứ tự và so sánh cả hai quyết định.
+- [engine.py:2227–2246, 2404–2427, 7595–7608, 7634–7662, 7681–7685, test_engine.py:2724–2764] **WP-2/D1/D2 — Checkpoint XAU 4h lệch múi giờ khóa backfill và polling sau restart.** Baseline lưu timestamp từ `datetime` không gắn timezone. Fixture schema cũ có mốc mở 12:00 UTC bị lưu thành 05:00 UTC trên máy UTC+7. Migration gắn `suspect_tz` nhưng loader vẫn dùng 05:00 làm neo. Bộ lọc chỉ chấp nhận mốc cách neo đúng bội số 4h, nên feed UTC trên lưới 00/04/08/12/16/20 bị loại. Chạy `_init_buffers()` rồi `_process()` với nến đóng 20:00 chạm SL cho buffer rỗng và track vẫn `open` ở checkpoint 05:00. Fixture hiện tại tiếp tục dùng cùng một lưới lệch cho cả DB cũ và feed giả. → Chuẩn hóa checkpoint từ lịch sử nguồn khi xác minh được mốc cũ, hoặc cách ly track nghi ngờ không thể khôi phục và khởi tạo stream từ dữ liệu UTC chuẩn. Thêm test migration dùng hai lưới khác nhau và xác minh replay hoặc phục hồi stream theo chính sách đã chọn.
+
+## Major
+
+- [engine.py:4451–4457, 4601–4619, 7609–7611, 7646–7661] **WP-2/D1/D2 — Lịch OIL lệch một giờ khi runtime thiếu dữ liệu IANA.** `requirements.txt` chỉ cài `aiohttp`. Trên máy thiếu cả dữ liệu IANA hệ thống lẫn `tzdata`, fallback UTC−5 cố định chạy cả mùa hè. Khi mock `ZoneInfoNotFoundError` cho ngày 01/06/2026, scheduler chọn 15:30 UTC cho nến 1h đầu phiên có mốc đúng 14:30 UTC. Bộ lọc nhận ba nến hợp lệ từ 14:30 UTC nhưng trả 0 nến mới vì còn chờ một mốc sai từ phiên trước. → Bảo đảm runtime có dữ liệu DST cho `America/New_York`, báo lỗi rõ nếu không nạp được và thêm hồi quy bằng mốc UTC cố định cho cả EDT lẫn EST. [Tài liệu Python về zoneinfo](https://docs.python.org/3.11/library/zoneinfo.html)
+- [engine.py:2201–2213, 2410–2423, 2455–2458, 2794–2801, 2988–2990, 3289–3296] **D1/D3 — Migration làm mất số nến đã giữ với track cũ đã chốt TP một phần.** Loader phục hồi checkpoint từ mốc TP nhưng bộ đếm `open_bars_elapsed` bắt đầu từ 0. Với DB schema cũ có lệnh BTC 1h khớp tại `T` và TP1 ở nến thứ 30, replay các nến 31–72 cho `open_bars_elapsed=42`. Track vẫn `partial_tp1` thay vì `expired` ở nến 72. → Khôi phục số nến giao dịch đã đóng từ mốc fill đến checkpoint, rồi replay phần còn lại. Dùng nến thực hoặc lịch phiên phù hợp khi khôi phục bộ đếm và thêm test nâng cấp DB cho track đã chốt TP một phần.
+- [engine.py:3875–3893, test_engine.py:2562–2630] **WP-DISCORD — Retry 429 có thể gửi lại trước thời điểm Discord cho phép.** HTTP mock theo ví dụ Discord trả `retry_after=64.57` và `Retry-After: 65`, nhưng notifier chỉ chờ 60 giây. Với JSON hợp lệ thiếu trường `retry_after` và header `Retry-After: 5`, notifier chỉ chờ một giây vì chỉ đọc header trong nhánh exception. → Dùng giá trị hữu hạn, hợp lệ từ JSON hoặc dự phòng bằng header. Nếu thời gian chờ vượt ngân sách gửi, kết thúc lần gửi hoặc lên lịch sau thời điểm được phép. Thêm test 429 trên 60 giây và ca chỉ có header. [Tài liệu rate limit của Discord](https://docs.discord.com/developers/topics/rate-limits)
+
+## Minor
+
+Không có mục riêng.
+
+## Đã xác minh (lệnh đã chạy, kết quả)
+
+- Đã đọc AGENTS, TASK, REPORT và mẫu audit. Đã chạy `git diff 09f0ab8..HEAD`, `git diff --stat 09f0ab8..HEAD`, `git diff --check 09f0ab8..HEAD` và `git --no-optional-locks status --porcelain -uno`. Diff check trả mã 0. `PROJECT_ARCHITECTURE.md`, `handoff/TASK.md` và `scripts/run_loop.sh` đã có thay đổi cục bộ trước khi audit. Các tệp audit và lịch sử handoff trong diff thuộc các commit audit hoặc handoff của những vòng trước.
+- `python -B` biên dịch bốn tệp Python cấp gốc trong bộ nhớ. Chạy pytest với `-q --capture=sys -p no:cacheprovider -p no:logging -p no:faulthandler`, SQLite chia sẻ trong bộ nhớ và chặn ghi tệp. Kết quả **114 passed, 16 deselected in 19.90s**, gồm cả năm test vòng 7. Đã bỏ 16 ca liên quan đến fixture tệp, cấu hình hoặc kiểm tra log trên đĩa. Môi trường dùng `aiohttp 3.13.3`, còn `requirements.txt` ghim `3.9.5`. Kết quả đầy đủ `130 passed` trong REPORT chưa được kiểm chứng nguyên trạng.
+- Đã tái hiện năm phát hiện bằng fixture nến UTC, SQLite trong bộ nhớ và HTTP mock. Đã đối chiếu nhánh cấu hình Discord, kiểm tra URL, chặn redirect và redaction. Bộ test đã chạy bao gồm mock HTTP 204, 429, timeout và kiểm tra che token trong lỗi HTTP. Giữ dữ liệu xác minh trong bộ nhớ với cấu hình giả và endpoint loopback.
+- Chạy lại fixture Q1 tại `test_engine.py:3318–3335`. Ba hình học đều có `closed_count=2`, `ambiguous_count=1` và kết quả raw, conservative, optimistic khớp bảng REPORT. Nghiệm thu Q1 vẫn phụ thuộc vào việc hoàn tất Gói 1–3.
