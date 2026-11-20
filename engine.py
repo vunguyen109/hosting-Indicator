@@ -4058,7 +4058,8 @@ class DiscordNotifier:
         ts_now = time.time() if now_ts is None else float(now_ts)
         reason = self._is_suppressed(sig, ts_now)
         if reason is not None:
-            self._record_outcome(sig, "suppressed")
+            outcome_label = "inflight" if reason in ("inflight_dedup", "inflight_cooldown") else "suppressed"
+            self._record_outcome(sig, outcome_label)
             logger.debug(
                 f"[DiscordNotifier] Suppressed {sig.asset} {sig.timeframe} {sig.signal_type} ({reason})"
             )
@@ -7745,6 +7746,7 @@ class IndicatorOrchestrator:
         self._last_processed_close_ts: dict[tuple[str, str], int]   = {}
         self._startup_history_cutoff_ts: dict[tuple[str, str], int] = {}
         self._delivered_signal_keys: dict[tuple[str, str, str, int], bool] = {}
+        self._inflight_signal_keys: set[tuple[str, str, str, int]] = set()
         self._pending_retry_by_candle: dict[tuple[str, str, int], dict[str, Signal]] = {}
         self._pending_simultaneous_batches: dict[str, tuple[int, list[str], int, float]] = {}
         self._pending_batch_retry_seconds: float = 5.0
@@ -7994,27 +7996,34 @@ class IndicatorOrchestrator:
     @staticmethod
     def _merge_historical_into_buffer(buf: CircularBuffer, historical_bars: list[Candle]) -> bool:
         """
-        WP-3: Merge all confirmed historical bars chronologically by timestamp into `buf`
-        (works for ANY buffer length including >=60 or full maxlen=300, filling internal holes
-        or prepending older bars while preserving existing newer entries on timestamp collision).
-        Returns True if the retained buffer window's timestamps changed.
+        WP-2/WP-3: Merge all confirmed historical bars chronologically by timestamp into `buf`
+        (works for ANY buffer length including >=60 or full maxlen=300).
+        Latest source data takes precedence on timestamp collision so OHLCV corrections on already-closed
+        bars are applied cleanly. Returns True if any retained candle's (ts, O, H, L, C, V) changed.
         """
         if not historical_bars:
             return False
-        prev_ts_tuple = tuple(int(c.ts) for c in buf._buf)
-        if not prev_ts_tuple:
+        prev_sig = tuple(
+            (int(c.ts), float(c.open), float(c.high), float(c.low), float(c.close), float(c.volume))
+            for c in buf._buf
+        )
+        if not prev_sig:
             for c in sorted(historical_bars, key=lambda x: int(x.ts)):
                 buf.push(c)
             return len(buf) > 0
-        merged_by_ts: dict[int, Candle] = {int(c.ts): c for c in historical_bars}
-        for c in buf._buf:
+        # Existing buffer first, then newer source bars overwrite on matching timestamp
+        merged_by_ts: dict[int, Candle] = {int(c.ts): c for c in buf._buf}
+        for c in historical_bars:
             merged_by_ts[int(c.ts)] = c
         ordered = [merged_by_ts[k] for k in sorted(merged_by_ts.keys())]
         maxlen = buf._buf.maxlen
         if maxlen is not None and len(ordered) > maxlen:
             ordered = ordered[-maxlen:]
-        new_ts_tuple = tuple(int(c.ts) for c in ordered)
-        if new_ts_tuple == prev_ts_tuple:
+        new_sig = tuple(
+            (int(c.ts), float(c.open), float(c.high), float(c.low), float(c.close), float(c.volume))
+            for c in ordered
+        )
+        if new_sig == prev_sig:
             return False
         buf._buf.clear()
         buf._buf.extend(ordered)
@@ -8022,13 +8031,44 @@ class IndicatorOrchestrator:
 
     def _seed_rules_from_buffer(self, asset: str, tf: str, buf: CircularBuffer, lookback_bars: int = 4) -> None:
         """
-        D1/D2 & WP-DISCORD: Warm up RuleEngine._prev and per-stream conflict signal history
-        from the trailing closed candles in `buf` with Discord dispatch strictly disabled,
-        so the very first live bar after startup/recovery detects state transitions (EMA cross, RSI, ATR).
+        D1/D2 & WP-3 & WP-DISCORD: Rebuild RuleEngine._prev and per-stream conflict signal history
+        cleanly from the trailing closed candles in `buf` with Discord dispatch strictly disabled:
+        - Removes stale signals in the recomputed window so obsolete conflicts vanish after gap fill/OHLCV fix.
+        - Resets RuleEngine._prev to the bar strictly preceding the recomputed window before replaying in order.
         """
         if buf is None or len(buf) == 0:
             return
-        tail_bars = list(buf._buf)[-max(1, int(lookback_bars)):]
+        all_bars = list(buf._buf)
+        n = min(len(all_bars), max(1, int(lookback_bars)))
+        tail_bars = all_bars[-n:]
+        start_ts = int(tail_bars[0].ts)
+
+        # 1) Clear stale signals in [start_ts, +inf) for this stream so obsolete conflicts cannot linger
+        stream_q = self._recent_signals_by_stream.get((asset, tf))
+        if stream_q is not None:
+            kept_stream = [s for s in stream_q if int(s.get("ts", 0)) < start_ts]
+            stream_q.clear()
+            stream_q.extend(kept_stream)
+        if self._recent_signals:
+            kept_global = [
+                s for s in self._recent_signals
+                if not (s.get("asset") == asset and s.get("timeframe") == tf and int(s.get("ts", 0)) >= start_ts)
+            ]
+            self._recent_signals.clear()
+            self._recent_signals.extend(kept_global)
+
+        # 2) Reset RuleEngine._prev to the bar strictly before tail_bars[0]
+        if len(all_bars) > n:
+            prev_bar = all_bars[-n - 1]
+            prev_ind = _compute_indicators_as_of(buf, int(prev_bar.ts))
+            if prev_ind is not None:
+                self._rules._prev.setdefault(asset, {})[tf] = prev_ind
+            else:
+                self._rules._prev.get(asset, {}).pop(tf, None)
+        else:
+            self._rules._prev.get(asset, {}).pop(tf, None)
+
+        # 3) Replay tail_bars chronologically with Discord dispatch strictly off
         for c in tail_bars:
             ind_c = _compute_indicators_as_of(buf, int(c.ts))
             if ind_c is not None:
@@ -8418,12 +8458,17 @@ class IndicatorOrchestrator:
     async def _dispatch_signal_once(self, sig: Signal, deliv_key: tuple[str, str, str, int]) -> None:
         """
         Dispatch a signal to active notifier:
-        - Delivered or intentionally policy-suppressed (cooldown/dedup/inflight) -> mark settled, do NOT retry.
+        - Prevents duplicate concurrent HTTP calls while the first attempt for `deliv_key` is still in-flight.
+        - Delivered or final policy-suppressed (cooldown/dedup_window) -> mark settled, do NOT retry.
+        - In-flight collision -> leave decision to the active attempt without marking delivered!
         - True transient delivery failure -> retain in bounded per-candle retry bucket for replay retry.
         """
+        if deliv_key in self._inflight_signal_keys or deliv_key in self._delivered_signal_keys:
+            return
         candle_key = (deliv_key[0], deliv_key[1], deliv_key[3])
         sig_type = deliv_key[2]
         outcome: Optional[str] = None
+        self._inflight_signal_keys.add(deliv_key)
         try:
             if self._notifier is not None:
                 res = await self._notifier.dispatch_signal(sig)
@@ -8432,6 +8477,9 @@ class IndicatorOrchestrator:
             elif self._tg is not None:
                 res = await self._tg.dispatch_signal(sig)
             else:
+                return
+            if outcome == "inflight":
+                # Another in-flight delivery owns the final outcome; never lock out retry
                 return
             if res is not False or outcome == "suppressed":
                 self._delivered_signal_keys[deliv_key] = True
@@ -8457,6 +8505,8 @@ class IndicatorOrchestrator:
                 oldest_c = next(iter(self._pending_retry_by_candle))
                 self._pending_retry_by_candle.pop(oldest_c, None)
             logger.warning(f"[Notifier] Signal delivery failed for {deliv_key}: {redact(exc)}")
+        finally:
+            self._inflight_signal_keys.discard(deliv_key)
 
     def _evaluate_rules_for_candle(
         self,
@@ -8482,7 +8532,7 @@ class IndicatorOrchestrator:
                 existing_keys.add((sig.signal_type, sig.ts))
             if dispatch_alerts and (self._notifier is not None or self._tg is not None):
                 deliv_key = (asset, tf, sig.signal_type, ts_int)
-                if deliv_key not in self._delivered_signal_keys:
+                if deliv_key not in self._delivered_signal_keys and deliv_key not in self._inflight_signal_keys:
                     dispatched_types.add(sig.signal_type)
                     asyncio.create_task(self._dispatch_signal_once(sig, deliv_key))
         # O(1) lookup: retry any previously failed delivery for this exact (asset, tf, candle_ts)
@@ -8493,7 +8543,7 @@ class IndicatorOrchestrator:
                     if p_type in dispatched_types:
                         continue
                     p_key = (asset, tf, p_type, ts_int)
-                    if p_key not in self._delivered_signal_keys:
+                    if p_key not in self._delivered_signal_keys and p_key not in self._inflight_signal_keys:
                         asyncio.create_task(self._dispatch_signal_once(p_sig, p_key))
         return sigs
 

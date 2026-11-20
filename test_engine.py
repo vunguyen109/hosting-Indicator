@@ -6290,6 +6290,200 @@ class TestRound16AuditFixes(unittest.TestCase):
         asyncio.run(_run())
 
 
+class TestRound17AuditFixes(unittest.TestCase):
+    """Regression suite for Round 16 Audit findings (3 Majors)."""
+
+    def test_major1_ohlcv_correction_on_same_timestamp_updates_buffer_and_snapshot_on_poll_and_reload(self):
+        """Major 1: When source revises OHLCV (close 100 -> 150) on an existing timestamp, BOTH poll and hot-reload update buffer & indicator snapshot."""
+        from engine import IndicatorOrchestrator, SignalOutcomeTracker, CONFIG
+
+        t0 = 1700006400
+        hist = [Candle(ts=t0 - (59 - i) * 3600, open=100.0, high=101.0, low=99.0, close=100.0) for i in range(60)]
+        revised = list(hist[:-1]) + [Candle(ts=t0, open=100.0, high=155.0, low=99.0, close=150.0)]
+
+        async def _run():
+            with tempfile.TemporaryDirectory() as tmp_dir:
+                orig_assets = CONFIG["assets"]
+                orig_sleep = asyncio.sleep
+                try:
+                    CONFIG["assets"] = {"BTC": {**orig_assets["BTC"], "timeframes": ["1h"]}}
+                    async def _no_sleep(_): return None
+                    asyncio.sleep = _no_sleep
+
+                    # Path A: Live poll with revised close on same timestamp t0
+                    orch1 = IndicatorOrchestrator()
+                    orch1.outcome_tracker = SignalOutcomeTracker(db_path=os.path.join(tmp_dir, "r17_m1a.db"))
+                    state1 = {"rev": False}
+                    async def _fetch1(asset, cfg, tf, limit=300, observed_at_utc=None, start_ts_utc=None):
+                        return (revised if state1["rev"] else hist)[-limit:]
+                    orch1._fetch = _fetch1
+                    orch1._effective_observed_ts = lambda cfg, now_ts=None: t0 + 60
+                    await orch1._init_buffers()
+                    self.assertAlmostEqual(orch1._latest_indicators["BTC"]["1h"]["close"], 100.0, places=2)
+
+                    state1["rev"] = True
+                    await orch1._process_asset_close("BTC", ["1h"], target_close_ts=t0)
+                    self.assertAlmostEqual(orch1._bufs["BTC"]["1h"].latest.close, 150.0, places=2)
+                    self.assertAlmostEqual(orch1._latest_indicators["BTC"]["1h"]["close"], 150.0, places=2)
+
+                    # Path B: Hot-reload with revised close on same timestamp t0
+                    orch2 = IndicatorOrchestrator()
+                    orch2.outcome_tracker = SignalOutcomeTracker(db_path=os.path.join(tmp_dir, "r17_m1b.db"))
+                    state2 = {"rev": False}
+                    async def _fetch2(asset, cfg, tf, limit=300, observed_at_utc=None, start_ts_utc=None):
+                        return (revised if state2["rev"] else hist)[-limit:]
+                    orch2._fetch = _fetch2
+                    orch2._effective_observed_ts = lambda cfg, now_ts=None: t0 + 60
+                    await orch2._init_buffers()
+                    self.assertAlmostEqual(orch2._latest_indicators["BTC"]["1h"]["close"], 100.0, places=2)
+
+                    state2["rev"] = True
+                    await orch2.reload_asset_buffers(["BTC"])
+                    self.assertAlmostEqual(orch2._bufs["BTC"]["1h"].latest.close, 150.0, places=2)
+                    self.assertAlmostEqual(orch2._latest_indicators["BTC"]["1h"]["close"], 150.0, places=2)
+                finally:
+                    CONFIG["assets"] = orig_assets
+                    asyncio.sleep = orig_sleep
+
+        asyncio.run(_run())
+
+    def test_major2_gap_fill_clears_obsolete_conflict_signal_and_matches_full_history_decision(self):
+        """Major 2: After merging a late-arriving bar that invalidates an obsolete BB_BREAKOUT_DOWN at T-1h, signal history & advice at T match full history (no stale WAIT)."""
+        from engine import IndicatorOrchestrator, SignalOutcomeTracker, CONFIG
+
+        t0 = 1700006400
+        # Build full 62-bar series where T-3h (non-4h bar) had close=130 (widening BB std so T-1h close=96.5 is NOT a BB_BREAKOUT_DOWN),
+        # whereas without T-3h BB is super tight around 100 so T-1h falsely triggers BB_BREAKOUT_DOWN!
+        full_1h = []
+        for i in range(62):
+            ts_i = t0 - (61 - i) * 3600
+            if ts_i == t0 - 3 * 3600:
+                full_1h.append(Candle(ts=ts_i, open=100.0, high=132.0, low=99.0, close=130.0))  # Widens BB close std
+            elif ts_i == t0 - 3600:
+                full_1h.append(Candle(ts=ts_i, open=100.0, high=100.5, low=96.0, close=96.5))  # Only breaks tight BB!
+            elif ts_i == t0:
+                full_1h.append(Candle(ts=ts_i, open=96.5, high=106.0, low=96.0, close=105.0))
+            else:
+                full_1h.append(Candle(ts=ts_i, open=100.0, high=100.2, low=99.8, close=100.0))
+
+        full_4h = [Candle(ts=t0 - (60 - i) * 14400, open=100.0, high=101.0, low=99.0, close=100.0) for i in range(61)]
+        startup_1h_missing_t3 = [c for c in full_1h[:-1] if c.ts != t0 - 3 * 3600]
+
+        async def _run():
+            with tempfile.TemporaryDirectory() as tmp_dir:
+                orig_assets = CONFIG["assets"]
+                orig_sleep = asyncio.sleep
+                try:
+                    CONFIG["assets"] = {"BTC": {**orig_assets["BTC"], "timeframes": ["1h", "4h"]}}
+                    async def _no_sleep(_): return None
+                    asyncio.sleep = _no_sleep
+
+                    # Reference: full history from startup
+                    o_ref = IndicatorOrchestrator()
+                    o_ref.outcome_tracker = SignalOutcomeTracker(db_path=os.path.join(tmp_dir, "r17_m2_ref.db"))
+                    p_ref = {"poll": False}
+                    async def _f_ref(asset, cfg, tf, limit=5, observed_at_utc=None, start_ts_utc=None):
+                        if tf == "1h": return (full_1h if p_ref["poll"] else full_1h[:-1])[-limit:]
+                        return (full_4h if p_ref["poll"] else full_4h[:-1])[-limit:]
+                    o_ref._fetch = _f_ref
+                    o_ref._effective_observed_ts = lambda cfg, now_ts=None: (t0 + 60) if p_ref["poll"] else (t0 - 3500)
+                    await o_ref._init_buffers()
+                    p_ref["poll"] = True
+                    res_ref = await o_ref._process_asset_close("BTC", ["1h", "4h"], target_close_ts=t0)
+
+                    # Gap-fill path: starts missing T-4h (so T-1h records spurious BB_BREAKOUT_DOWN), then T-4h arrives in poll window!
+                    o_gap = IndicatorOrchestrator()
+                    o_gap.outcome_tracker = SignalOutcomeTracker(db_path=os.path.join(tmp_dir, "r17_m2_gap.db"))
+                    p_gap = {"poll": False}
+                    async def _f_gap(asset, cfg, tf, limit=5, observed_at_utc=None, start_ts_utc=None):
+                        if tf == "1h": return (full_1h[-limit:] if p_gap["poll"] else startup_1h_missing_t3[-limit:])
+                        return (full_4h if p_gap["poll"] else full_4h[:-1])[-limit:]
+                    o_gap._fetch = _f_gap
+                    o_gap._effective_observed_ts = lambda cfg, now_ts=None: (t0 + 60) if p_gap["poll"] else (t0 - 3500)
+                    await o_gap._init_buffers()
+                    # Confirm spurious BB_BREAKOUT_DOWN existed before gap fill
+                    pre_sigs = [(s["signal_type"], s["ts"]) for s in o_gap._recent_signals_by_stream.get(("BTC", "1h"), [])]
+                    self.assertTrue(any(st == "BB_BREAKOUT_DOWN" and ts == t0 - 3600 for st, ts in pre_sigs))
+
+                    p_gap["poll"] = True
+                    res_gap = await o_gap._process_asset_close("BTC", ["1h", "4h"], target_close_ts=t0)
+
+                    # After gap fill, obsolete BB_BREAKOUT_DOWN MUST be cleared and advice MUST match reference!
+                    post_sigs_ref = [(s["signal_type"], s["ts"]) for s in o_ref._recent_signals_by_stream.get(("BTC", "1h"), [])]
+                    post_sigs_gap = [(s["signal_type"], s["ts"]) for s in o_gap._recent_signals_by_stream.get(("BTC", "1h"), [])]
+                    self.assertEqual(post_sigs_gap, post_sigs_ref)
+                    self.assertEqual(res_gap["1h"].action, res_ref["1h"].action)
+                    self.assertEqual(res_gap["1h"].confidence_score, res_ref["1h"].confidence_score)
+                finally:
+                    CONFIG["assets"] = orig_assets
+                    asyncio.sleep = orig_sleep
+
+        asyncio.run(_run())
+
+    def test_major3_inflight_duplicate_never_blocks_retry_on_failure_and_prevents_double_send_on_success(self):
+        """Major 3: Duplicate call while first HTTP send is in-flight does not double-send on success AND does not lock out retry if first send fails."""
+        from engine import IndicatorOrchestrator, DiscordNotifier, Signal
+
+        async def _run():
+            # Case A: First send is in-flight, duplicate arrives, first send FAILS -> replay MUST retry send (count == 2)!
+            orch_fail = IndicatorOrchestrator()
+            notifier_fail = DiscordNotifier("https://discord.com/api/webhooks/123456789/valid_token_abc")
+            orch_fail._notifier = notifier_fail
+            gate_fail = asyncio.Event()
+            send_calls_fail = {"n": 0}
+
+            async def _slow_fail_then_ok(msg):
+                send_calls_fail["n"] += 1
+                if send_calls_fail["n"] == 1:
+                    await gate_fail.wait()
+                    return False
+                return True
+
+            notifier_fail.send = _slow_fail_then_ok
+            sig = Signal(asset="BTC", timeframe="1h", signal_type="BB_BREAKOUT_UP", message="test", price=100.0, ts=1700006400)
+            key = ("BTC", "1h", "BB_BREAKOUT_UP", 1700006400)
+
+            t1 = asyncio.create_task(orch_fail._dispatch_signal_once(sig, key))
+            await asyncio.sleep(0)  # t1 is now awaiting gate_fail (in-flight)
+            t2 = asyncio.create_task(orch_fail._dispatch_signal_once(sig, key))
+            await t2  # Duplicate while t1 is in-flight MUST NOT lock key as delivered
+            gate_fail.set()
+            await t1
+            self.assertEqual(send_calls_fail["n"], 1)
+            self.assertNotIn(key, orch_fail._delivered_signal_keys)
+            self.assertIn(("BTC", "1h", 1700006400), orch_fail._pending_retry_by_candle)
+
+            # Replay after first failure -> retries send() and succeeds (count == 2)!
+            await orch_fail._dispatch_signal_once(sig, key)
+            self.assertEqual(send_calls_fail["n"], 2)
+            self.assertIn(key, orch_fail._delivered_signal_keys)
+
+            # Case B: First send is in-flight, duplicate arrives, first send SUCCEEDS -> replay does NOT double-send (count == 1)!
+            orch_ok = IndicatorOrchestrator()
+            notifier_ok = DiscordNotifier("https://discord.com/api/webhooks/123456789/valid_token_abc")
+            orch_ok._notifier = notifier_ok
+            gate_ok = asyncio.Event()
+            send_calls_ok = {"n": 0}
+
+            async def _slow_ok(msg):
+                send_calls_ok["n"] += 1
+                await gate_ok.wait()
+                return True
+
+            notifier_ok.send = _slow_ok
+            t3 = asyncio.create_task(orch_ok._dispatch_signal_once(sig, key))
+            await asyncio.sleep(0)
+            t4 = asyncio.create_task(orch_ok._dispatch_signal_once(sig, key))
+            await t4
+            gate_ok.set()
+            await t3
+            await orch_ok._dispatch_signal_once(sig, key)
+            self.assertEqual(send_calls_ok["n"], 1)
+            self.assertIn(key, orch_ok._delivered_signal_keys)
+
+        asyncio.run(_run())
+
+
 if __name__ == "__main__":
     unittest.main()
 

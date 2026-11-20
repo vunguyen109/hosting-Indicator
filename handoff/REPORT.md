@@ -1,21 +1,23 @@
-# REPORT (Executor — Round 16)
+# REPORT (Executor — Round 17)
 
 ## Đã làm
-Khắc phục triệt để toàn bộ **2 Major và 1 Minor** trong `handoff/AUDIT.md` (Round 15 — 0 Blocker):
+Khắc phục triệt để toàn bộ **3 Major** trong `handoff/AUDIT.md` (Round 16 — 0 Blocker, 0 Minor):
 
 ### Khắc phục Major
-1. **WP-3 — Hợp nhất nến bù trong cửa sổ buffer cho mọi kích thước buffer (kể cả `>= 60` và đầy `maxlen=300`) ở cả poll và hot-reload (`engine.py`: `IndicatorOrchestrator._merge_historical_into_buffer`, `reload_asset_buffers`, `_process_asset_close`)**:
-   - `_merge_historical_into_buffer()` so sánh trực tiếp tuple timestamp trước và sau khi hợp nhất (`prev_ts_tuple != new_ts_tuple`), không giới hạn bởi `len(buf) < 60` và vẫn phát hiện thay đổi nội dung kể cả khi buffer đã đầy `maxlen=300`.
-   - Cả `_process_asset_close()` và `reload_asset_buffers()` đều gọi `_merge_historical_into_buffer()`; khi cửa sổ buffer thay đổi, tính lại snapshot chỉ báo và seed lại trạng thái `RuleEngine` theo thứ tự nến trước khi quyết định ở mốc đồng đóng.
-   - Đã thêm regression test khởi tạo buffer `1h` có đúng 60 nến thiếu `T-2h`, sau đó poll chung `1h`/`4h` trả nến bù `T-2h` trong cửa sổ 5 nến: xác nhận `ema_slow` và `atr` tại `T` khớp chính xác với buffer có lịch sử đầy đủ.
-2. **WP-DISCORD — Phân biệt tín hiệu bị chặn theo chính sách (cooldown/dedup) khỏi lỗi gửi thật, dọn hàng chờ khi checkpoint tiến và tra cứu O(1) theo nến (`engine.py`: `DiscordNotifier._record_outcome`, `get_last_outcome`, `dispatch_signal`, `IndicatorOrchestrator._pending_retry_by_candle`, `_prune_retry_queue_for_stream`, `_dispatch_signal_once`, `_evaluate_rules_for_candle`, `_process_asset_close`)**:
-   - `DiscordNotifier.dispatch_signal()` ghi nhận kết quả rõ ràng (`"delivered"`, `"suppressed"`, `"failed"`) theo khóa tín hiệu (giới hạn 2000 khóa) thông qua `get_last_outcome()`.
-   - `_dispatch_signal_once()` coi cả `"delivered"` và `"suppressed"` (chặn có chủ đích bởi cooldown/dedup/inflight) là đã xử lý xong (không đưa vào hàng chờ retry); chỉ lưu các lỗi gửi thật vào `_pending_retry_by_candle` (khóa `(asset, tf, candle_ts)` → `{signal_type: Signal}`, giới hạn tối đa 200 bucket nến).
-   - `_evaluate_rules_for_candle()` tra cứu O(1) trực tiếp theo `(asset, tf, candle_ts)` thay vì quét toàn bộ hàng chờ; `_prune_retry_queue_for_stream()` tự động dọn các bucket cũ hơn checkpoint mỗi khi checkpoint tiến.
-   - Đã thêm regression test chạy 1.000 nến liên tiếp dùng `DiscordNotifier` thật ở chế độ console với cooldown mặc định (2 tín hiệu cùng luồng mỗi nến): `_pending_retry_by_candle` luôn giữ ở `0` (không rò bộ nhớ).
-
-### Khắc phục Minor
-- Cập nhật `README.md` (dòng 4, 6, 36, 57–58, 138–139) mô tả rõ luồng vận hành thực tế là **Discord Webhook** hoặc **Console Mode**, ghi rõ các biến `TG_BOT_TOKEN` / `TG_CHAT_ID` chỉ giữ để tương thích cấu hình cũ và loại bỏ trailing spaces để `git diff --check` sạch 100%.
+1. **WP-2/WP-3 — Ưu tiên dữ liệu nguồn mới và phát hiện thay đổi OHLCV trên cùng timestamp trong `_merge_historical_into_buffer()` (`engine.py`: `IndicatorOrchestrator._merge_historical_into_buffer`)**:
+   - Đổi thứ tự ưu tiên hợp nhất để nến mới từ nguồn ghi đè nến cũ trên cùng timestamp (`merged_by_ts` nạp `buf._buf` trước, sau đó ghi đè bằng `historical_bars`).
+   - So sánh thay đổi theo toàn bộ nội dung `(ts, open, high, low, close, volume)` của cửa sổ buffer giữ lại thay vì chỉ so sánh tuple timestamp, đảm bảo cả poll và hot-reload đều cập nhật buffer, tính lại `_latest_indicators` và seed lại `RuleEngine` khi nguồn sửa giá OHLCV của nến đã đóng.
+   - Đã thêm regression test sửa `close` từ `100.0` thành `150.0` trên cùng timestamp qua cả poll lẫn hot-reload, xác nhận cả buffer lẫn snapshot chỉ báo đều cập nhật thành `150.0`.
+2. **WP-3 — Xóa tín hiệu xung đột cũ và đặt lại `RuleEngine._prev` trước vùng tính lại trong `_seed_rules_from_buffer()` (`engine.py`: `IndicatorOrchestrator._seed_rules_from_buffer`)**:
+   - Trước khi chạy lại `RuleEngine` trên các nến cuối vùng tính lại `[start_ts, +inf)`:
+     1. Xóa sạch các tín hiệu cũ có `ts >= start_ts` của luồng `(asset, tf)` khỏi `_recent_signals_by_stream` và `_recent_signals`.
+     2. Đặt lại `RuleEngine._prev[asset][tf]` về nến ngay trước `tail_bars[0]` (hoặc xóa nếu không có nến trước).
+     3. Replay `tail_bars` theo thứ tự thời gian với `dispatch_alerts=False` (giữ im lặng hoàn toàn với Discord).
+   - Đã thêm regression test nạp nến bù `T-3h` làm hết hiệu lực tín hiệu `BB_BREAKOUT_DOWN` giả tại `T-1h`, xác nhận cả `_recent_signals_by_stream` lẫn quyết định `advice` tại `T` khớp tuyệt đối với đường chạy đủ lịch sử từ đầu.
+3. **WP-DISCORD — Phân biệt `inflight` khỏi `suppressed` để lượt gửi trùng không khóa retry khi lượt đầu thất bại (`engine.py`: `DiscordNotifier.dispatch_signal`, `IndicatorOrchestrator._inflight_signal_keys`, `_dispatch_signal_once`, `_evaluate_rules_for_candle`)**:
+   - `DiscordNotifier.dispatch_signal()` ghi nhận `"inflight"` riêng cho `"inflight_dedup"` / `"inflight_cooldown"`, tách biệt với `"suppressed"` (`"cooldown"` / `"dedup_window"`).
+   - `IndicatorOrchestrator` duy trì `_inflight_signal_keys` để chặn tạo thêm lượt HTTP trùng khi lượt đầu còn đang chạy, đồng thời không bao giờ đánh dấu `_delivered_signal_keys` khi gặp `"inflight"`, để chính lượt đang chạy quyết định trạng thái giao và quyền retry.
+   - Đã thêm regression test cho cả 2 trường hợp khi có lượt trùng trong lúc `send()` đang chờ: lượt đầu **thất bại** (replay thử lại `send()` lần 2 thành công) và lượt đầu **thành công** (replay không gửi trùng, `send()` chỉ gọi 1 lần).
 
 ### Bảng số liệu Q1 (Fixture UTC 6 nến `1h`, 2 lệnh BUY market, `entry=100.0`, `ATR=2.0`)
 - Chính sách đóng cuối fixture đồng nhất: mark-to-market theo `close` của nến cuối với `status='expired'`.
@@ -34,33 +36,30 @@ Khắc phục triệt để toàn bộ **2 Major và 1 Minor** trong `handoff/AU
 ## File đã thay đổi
 - `engine.py`
 - `test_engine.py`
-- `README.md`
 - `handoff/REPORT.md`
 
 *(Các file `PROJECT_ARCHITECTURE.md`, `handoff/TASK.md`, `scripts/run_loop.sh` có thay đổi cục bộ sẵn trong working tree trước Round 1; Executor không chạm và không stage các file này).*
 
 ## Cách kiểm tra / lệnh đã chạy và kết quả
 1. **`python -m pytest -q`**:
-   - **`162 passed in 48.29s`** (0 failed, 0 skipped — bao gồm toàn bộ regression tests gốc + `TestWP2AndTrackerAndMTFAndDiscordAndQ1`, `TestRound2AuditFixes` .. `TestRound16AuditFixes`).
-2. **`git diff --check -- engine.py test_engine.py README.md`**:
+   - **`165 passed in 47.64s`** (0 failed, 0 skipped — bao gồm toàn bộ regression tests gốc + `TestWP2AndTrackerAndMTFAndDiscordAndQ1`, `TestRound2AuditFixes` .. `TestRound17AuditFixes`).
+2. **`git diff --check -- engine.py test_engine.py`**:
    - Thoát mã `0` (không lỗi whitespace).
-3. **`git status --porcelain`** (trước khi commit Round 16):
+3. **`git status --porcelain`** (trước khi commit Round 17):
    ```text
     M PROJECT_ARCHITECTURE.md
-    M README.md
     M engine.py
     M handoff/TASK.md
     M scripts/run_loop.sh
     M test_engine.py
    ```
-4. **`git diff --stat`** (trước khi commit Round 16):
+4. **`git diff --stat`** (trước khi commit Round 17):
    ```text
     PROJECT_ARCHITECTURE.md | 610 +++++++++++++++++++++---------------------------
-    README.md               |  16 +-
-    engine.py               | 124 +++++++---
+    engine.py               |  86 +++++--
     handoff/TASK.md         | 110 ++++++++-
     scripts/run_loop.sh     |  19 +-
-    test_engine.py          | 104 +++++++++
+    test_engine.py          | 194 +++++++++++++++
    ```
 
 ## Chưa làm / hạn chế / chưa test
