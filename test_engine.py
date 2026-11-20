@@ -5190,6 +5190,208 @@ class TestRound10AuditFixes(unittest.TestCase):
         asyncio.run(_run())
 
 
+class TestRound11AuditFixes(unittest.TestCase):
+    """Regression suite for Round 10 Audit findings (1 Blocker, 2 Majors)."""
+
+    def test_blocker1_batch_targeted_at_end_t4_matches_ontime_poll_in_both_tf_orders(self):
+        """Blocker 1: Batch targeted at final shared close T+4h runs RuleEngine & advice on T..T+3h too, matching on-time poll in both tf orders."""
+        from engine import IndicatorOrchestrator, SignalOutcomeTracker
+
+        t0 = 1700006400
+        t4 = t0 + 4 * 3600
+
+        b1 = [Candle(ts=t0 - (59 - i) * 3600, open=100.0, high=101.0, low=99.0, close=100.0) for i in range(59)]
+        b4 = [Candle(ts=t0 - (59 - i) * 14400, open=100.0, high=101.0, low=99.0, close=100.0) for i in range(59)]
+        new_1h = [
+            Candle(ts=t0, open=100.0, high=101.0, low=99.0, close=100.0),
+            Candle(ts=t0 + 3600, open=100.0, high=100.5, low=99.0, close=99.5),
+            Candle(ts=t0 + 2 * 3600, open=99.5, high=100.0, low=98.0, close=98.5),
+            Candle(ts=t0 + 3 * 3600, open=98.5, high=99.0, low=80.0, close=82.0),  # BB_BREAKOUT_DOWN at T+3h
+            Candle(ts=t4, open=82.0, high=110.0, low=81.0, close=109.0),
+        ]
+        new_4h = [
+            Candle(ts=t0, open=100.0, high=101.0, low=99.0, close=100.0),
+            Candle(ts=t4, open=100.0, high=110.0, low=80.0, close=109.0),
+        ]
+
+        def _make_orch(db_path: str):
+            o = IndicatorOrchestrator()
+            o.outcome_tracker = SignalOutcomeTracker(db_path=db_path)
+            o._bufs["BTC"] = {"1h": CircularBuffer(300, "BTC", "1h"), "4h": CircularBuffer(300, "BTC", "4h")}
+            for c in b1: o._bufs["BTC"]["1h"].push(c)
+            for c in b4: o._bufs["BTC"]["4h"].push(c)
+            o._last_processed_close_ts[("BTC", "1h")] = t0 - 3600
+            o._last_processed_close_ts[("BTC", "4h")] = t0 - 14400
+            return o
+
+        async def _run():
+            with tempfile.TemporaryDirectory() as tmp_dir:
+                # Reference: On-time step-by-step polling
+                oa = _make_orch(os.path.join(tmp_dir, "r11_ontime.db"))
+                step_limit = {"ts": t0}
+                async def _fetch_a(asset, cfg, tf, limit=5, observed_at_utc=None, start_ts_utc=None):
+                    src = new_1h if tf == "1h" else new_4h
+                    return [c for c in src if c.ts <= step_limit["ts"]]
+                oa._fetch = _fetch_a
+                await oa._process_asset_close("BTC", ["1h", "4h"], target_close_ts=t0)
+                for h in (1, 2, 3):
+                    step_limit["ts"] = t0 + h * 3600
+                    await oa._process_asset_close("BTC", ["1h"], target_close_ts=step_limit["ts"])
+                step_limit["ts"] = t4
+                await oa._process_asset_close("BTC", ["1h", "4h"], target_close_ts=t4)
+
+                # Batch with target_close_ts = T+4h (end of batch!) in BOTH orders ["1h","4h"] and ["4h","1h"]
+                for order_idx, due_order in enumerate((["1h", "4h"], ["4h", "1h"])):
+                    ob = _make_orch(os.path.join(tmp_dir, f"r11_batch_{order_idx}.db"))
+                    async def _fetch_b(asset, cfg, tf, limit=5, observed_at_utc=None, start_ts_utc=None):
+                        return new_1h if tf == "1h" else new_4h
+                    ob._fetch = _fetch_b
+                    await ob._process_asset_close("BTC", due_order, target_close_ts=t4)
+
+                    sigs_a = [(s["signal_type"], s["ts"]) for s in oa._recent_signals_by_stream.get(("BTC", "1h"), [])]
+                    sigs_b = [(s["signal_type"], s["ts"]) for s in ob._recent_signals_by_stream.get(("BTC", "1h"), [])]
+                    self.assertEqual(sigs_a, sigs_b)
+                    self.assertTrue(any(st == "BB_BREAKOUT_DOWN" and ts == t0 + 3 * 3600 for st, ts in sigs_b))
+
+                    for tf_chk in ("1h", "4h"):
+                        adv_a = oa._latest_advice["BTC"][tf_chk]
+                        adv_b = ob._latest_advice["BTC"][tf_chk]
+                        self.assertEqual(adv_a.action, adv_b.action)
+                        self.assertEqual(adv_a.confidence_score, adv_b.confidence_score)
+                        self.assertEqual(adv_a.mtf_agreement, adv_b.mtf_agreement)
+
+        asyncio.run(_run())
+
+    def test_major1_startup_and_reload_trim_unpaired_shared_close_and_stay_silent(self):
+        """Major 1: Startup and hot-reload halt 1h before T+4h when 4h is still at T, queue retry, and emit zero historical Discord alerts."""
+        from engine import IndicatorOrchestrator, SignalOutcomeTracker, CONFIG
+
+        t0 = 1700006400
+        t4 = t0 + 4 * 3600
+        bars_1h = [Candle(ts=t0 - (59 - i) * 3600, open=100 + i * 0.2, high=101 + i * 0.2, low=99 + i * 0.2, close=100 + i * 0.2) for i in range(59)] + [
+            Candle(ts=t0, open=112, high=113, low=111, close=112.5),
+            Candle(ts=t0 + 3600, open=112.5, high=113.5, low=112, close=113),
+            Candle(ts=t0 + 2 * 3600, open=113, high=114, low=112.5, close=113.5),
+            Candle(ts=t0 + 3 * 3600, open=113.5, high=114.5, low=113, close=114),
+            Candle(ts=t4, open=114, high=115, low=113.5, close=114.5),  # unpaired because 4h stops at T!
+        ]
+        bars_4h = [Candle(ts=t0 - (59 - i) * 14400, open=100 + i * 0.2, high=101 + i * 0.2, low=99 + i * 0.2, close=100 + i * 0.2) for i in range(59)] + [
+            Candle(ts=t0, open=112, high=113, low=111, close=112.5),
+        ]
+
+        class _SpyNotifier:
+            def __init__(self):
+                self.sent = []
+            async def dispatch_signal(self, sig):
+                self.sent.append(sig)
+
+        async def _run():
+            with tempfile.TemporaryDirectory() as tmp_dir:
+                orig_assets = CONFIG["assets"]
+                orig_sleep = asyncio.sleep
+                try:
+                    CONFIG["assets"] = {"BTC": {**orig_assets["BTC"], "timeframes": ["1h", "4h"]}}
+                    async def _no_sleep(_): return None
+                    asyncio.sleep = _no_sleep
+
+                    # Test A: Startup (_init_buffers)
+                    orch = IndicatorOrchestrator()
+                    orch.outcome_tracker = SignalOutcomeTracker(db_path=os.path.join(tmp_dir, "r11_start.db"))
+                    spy = _SpyNotifier()
+                    orch._notifier = spy
+                    async def _mock_fetch(asset, cfg, tf, limit=300, observed_at_utc=None, start_ts_utc=None):
+                        return bars_1h if tf == "1h" else bars_4h
+                    orch._fetch = _mock_fetch
+                    orch._effective_observed_ts = lambda cfg, now_ts=None: t4 + 60
+
+                    await orch._init_buffers()
+                    self.assertEqual(orch._last_processed_close_ts[("BTC", "1h")], t0 + 3 * 3600)
+                    self.assertEqual(orch._last_processed_close_ts[("BTC", "4h")], t0)
+                    self.assertEqual(orch._bufs["BTC"]["1h"].latest.ts, t0 + 3 * 3600)
+                    self.assertIn("BTC", orch._pending_simultaneous_batches)
+                    self.assertEqual(orch._pending_simultaneous_batches["BTC"][0], t4)
+                    self.assertEqual(spy.sent, [])  # Zero historical alerts during startup!
+
+                    # Test B: Hot-reload (reload_asset_buffers)
+                    orch2 = IndicatorOrchestrator()
+                    orch2.outcome_tracker = SignalOutcomeTracker(db_path=os.path.join(tmp_dir, "r11_reload.db"))
+                    spy2 = _SpyNotifier()
+                    orch2._notifier = spy2
+                    orch2._fetch = _mock_fetch
+                    orch2._effective_observed_ts = lambda cfg, now_ts=None: t4 + 60
+
+                    await orch2.reload_asset_buffers(["BTC"])
+                    self.assertEqual(orch2._last_processed_close_ts[("BTC", "1h")], t0 + 3 * 3600)
+                    self.assertEqual(orch2._last_processed_close_ts[("BTC", "4h")], t0)
+                    self.assertIn("BTC", orch2._pending_simultaneous_batches)
+                    self.assertEqual(orch2._pending_simultaneous_batches["BTC"][0], t4)
+                    self.assertEqual(spy2.sent, [])
+                finally:
+                    CONFIG["assets"] = orig_assets
+                    asyncio.sleep = orig_sleep
+
+        asyncio.run(_run())
+
+    def test_major2_update_dotenv_read_failure_returns_500_and_preserves_existing_file(self):
+        """Major 2: If reading existing .env raises PermissionError, POST /api/config returns HTTP 500 and preserves existing keys on disk and in RAM."""
+        import builtins
+        from aiohttp.test_utils import TestServer, TestClient
+        from unittest.mock import patch
+        from engine import IndicatorOrchestrator, DashboardServer, DiscordNotifier, CONFIG
+
+        old_url = "https://discord.com/api/webhooks/111111111111/old_secret_token_xyz"
+        new_url = "https://discord.com/api/webhooks/222222222222/new_secret_token_999"
+        admin_tok = "test_admin_secret_token_0123456789abcdef"
+
+        async def _run():
+            with tempfile.TemporaryDirectory() as tmp_dir:
+                env_path = os.path.join(tmp_dir, ".env")
+                orig_content = f"HOST=0.0.0.0\nADMIN_TOKEN={admin_tok}\nDISCORD_WEBHOOK_URL={old_url}\n"
+                with open(env_path, "w", encoding="utf-8") as f:
+                    f.write(orig_content)
+
+                orch = IndicatorOrchestrator()
+                orch._notifier = DiscordNotifier(old_url)
+                orig_cfg_url = CONFIG.get("discord_webhook_url")
+                orig_dotenv_path = CONFIG.get("DOTENV_PATH")
+                CONFIG["discord_webhook_url"] = old_url
+                CONFIG["DOTENV_PATH"] = env_path
+                real_open = builtins.open
+
+                def _fail_read_env(file, mode="r", *args, **kwargs):
+                    if os.path.abspath(str(file)) == os.path.abspath(env_path) and "r" in mode:
+                        raise PermissionError("Read denied on .env")
+                    return real_open(file, mode, *args, **kwargs)
+
+                try:
+                    with patch.dict(os.environ, {"ADMIN_TOKEN": admin_tok}):
+                        srv = DashboardServer(orch, host="127.0.0.1", port=0)
+                        async with TestServer(srv._app) as ts:
+                            async with TestClient(ts) as client:
+                                with patch("builtins.open", side_effect=_fail_read_env):
+                                    resp = await client.post(
+                                        "/api/config",
+                                        json={"discord_webhook_url": new_url},
+                                        headers={"Authorization": f"Bearer {admin_tok}"},
+                                    )
+                                    body = await resp.json()
+                                    self.assertEqual(resp.status, 500)
+                                    self.assertEqual(body.get("status"), "error")
+                                    self.assertEqual(CONFIG["discord_webhook_url"], old_url)
+                                    self.assertEqual(orch._notifier._webhook_url, old_url)
+                    # Existing .env file MUST remain completely intact with HOST, ADMIN_TOKEN, and old webhook!
+                    with real_open(env_path, "r", encoding="utf-8") as f:
+                        self.assertEqual(f.read(), orig_content)
+                finally:
+                    CONFIG["discord_webhook_url"] = orig_cfg_url
+                    if orig_dotenv_path is None:
+                        CONFIG.pop("DOTENV_PATH", None)
+                    else:
+                        CONFIG["DOTENV_PATH"] = orig_dotenv_path
+
+        asyncio.run(_run())
+
+
 if __name__ == "__main__":
     unittest.main()
 

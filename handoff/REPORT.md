@@ -1,32 +1,28 @@
-# REPORT (Executor — Round 10)
+# REPORT (Executor — Round 11)
 
 ## Đã làm
-Khắc phục triệt để toàn bộ **1 Blocker, 3 Major và 1 Minor** trong `handoff/AUDIT.md` (Round 9):
+Khắc phục triệt để toàn bộ **1 Blocker và 2 Major** trong `handoff/AUDIT.md` (Round 10):
 
 ### Khắc phục Blocker
-1. **WP-3 — Đối chiếu lịch khung cùng đóng ở mọi mốc replay và poll đơn khung bị trễ (`engine.py`: `IndicatorOrchestrator._expected_co_closing_tfs`, `_process_asset_close`)**:
-   - Thêm `_expected_co_closing_tfs(asset, close_ts_utc, active_tfs)` xác định chính xác tập khung đang hoạt động cùng đóng tại mỗi mốc `close_ts_utc` (theo chu kỳ 24/7 cho BTC/ETH, phiên Metals cho XAU, và phiên NYSE cho OIL).
-   - Ở cả nhánh poll đơn khung bị trễ (Phase 1) lẫn nhánh replay bắt kịp nhiều nến (Phase 2B): trước khi xử lý bất kỳ mốc đóng chung nào (ví dụ `T+4h`), bắt buộc xác minh toàn bộ khung cùng đóng đều đã có nến tại mốc đó (trong batch hiện tại hoặc đã nằm trong buffer). Nếu thiếu khung nào (ví dụ `4h` về muộn), tự động dừng trước mốc đó, không đẩy buffer / không tính advice / không tiến checkpoint, và đưa mốc đó vào `_pending_simultaneous_batches` để đồng bộ ở lượt poll tiếp theo.
-   - Đã thêm regression test cho cả 2 kịch bản: nến `4h` về muộn tại `T+4h` trong batch đồng thời và poll đơn khung `1h` chạy trễ qua `T+4h`.
+1. **WP-3 — Hợp nhất toàn bộ nến mới chưa xử lý theo mốc thời gian tăng dần trong `_process_asset_close()` (`engine.py`: `IndicatorOrchestrator._process_asset_close`)**:
+   - Loại bỏ hoàn toàn sự tách biệt Phase 2A / Phase 2B nhảy thẳng tới `target_close_ts`. Toàn bộ `new_closed` của các khung trong `due_tfs` được gom vào `bars_by_ts` và duyệt tuần tự từ mốc đóng sớm nhất đến muộn nhất.
+   - Tại mỗi mốc `ts_step`: kiểm tra đủ các khung cùng đóng qua `_expected_co_closing_tfs()` → đẩy nến vào buffer & tính `_compute_indicators_as_of()` & chạy `_evaluate_rules_for_candle()` cho mọi khung cùng đóng → tính `_compute_advice_for_asset()`, cập nhật `SignalOutcomeTracker` và tiến `_last_processed_close_ts`.
+   - Đã thêm regression test đặt `target_close_ts = T+4h` (mốc đóng chung cuối batch) ở cả 2 thứ tự `["1h", "4h"]` và `["4h", "1h"]`, xác nhận tín hiệu `BB_BREAKOUT_DOWN` tại `T+3h` và `advice` của cả `1h`/`4h` tại `T+4h` khớp tuyệt đối với poll từng mốc đúng lịch.
 
 ### Khắc phục Major
-1. **WP-3 / WP-DISCORD — Chạy `RuleEngine.evaluate()` và cập nhật lịch sử tín hiệu theo đúng thứ tự nến trong luồng replay (`engine.py`: `IndicatorOrchestrator._evaluate_rules_for_candle`, `_process_asset_close`)**:
-   - Với poll đơn khung bắt kịp nhiều nến mới, đặt `eval_ts = int(new_closed[0].ts)` để toàn bộ nến từ `new_closed[0]` đến `new_closed[-1]` đều đi qua đầy đủ `_evaluate_rules_for_candle()` → `_compute_advice_for_asset()` → `SignalOutcomeTracker` theo đúng trình tự thời gian.
-   - Trong Phase 2B, gọi `_evaluate_rules_for_candle()` ở Bước 1 trước khi tính `advice` ở Bước 2. Khởi động `_init_buffers()` không gọi `_process_asset_close()`, đảm bảo không phát lại cảnh báo Discord lịch sử.
-   - Đã thêm regression test so sánh poll đúng lịch từng nến (`T..T+4h`) với poll bắt kịp trong một batch trên cùng chuỗi nến có `BB_BREAKOUT_DOWN` tại `T+3h`: lịch sử tín hiệu và `advice` tại `T+4h` khớp tuyệt đối.
-2. **WP-2 — Luôn dùng mốc quan sát thực tế `_effective_observed_ts()` cho cả Binance và TwelveData (`engine.py`: `IndicatorOrchestrator._process_asset_close`)**:
-   - Loại bỏ `max(eff_obs, int(target_close_ts))`; `_process_asset_close()` luôn truyền `obs_ts = self._effective_observed_ts(cfg, now_ts=now_utc)` cho cả fetcher lẫn bộ lọc liên tục.
-   - Đã thêm regression test poll Binance chạy sớm tại `T-1s` qua `BinanceFetcher` thực: nến đóng tại `T` bị lọc bỏ, checkpoint giữ nguyên ở `T-1h`, và chỉ được nhận khi đồng hồ đạt `T`.
-3. **WP-DISCORD — Ghi `.env` nguyên tử, không nuốt lỗi I/O và chỉ áp dụng cấu hình RAM sau khi lưu đĩa thành công (`engine.py`: `_update_dotenv`, `DashboardServer.handle_save_config`)**:
-   - `_update_dotenv()` ghi nguyên tử qua `tempfile.mkstemp` + `os.replace`, dọn file tạm nếu lỗi, log đã `redact()` và ném lại ngoại lệ.
-   - `POST /api/config` gọi `_update_dotenv()` **trước** khi cập nhật `CONFIG` và `DiscordNotifier` / `TwelveDataFetcher` / `TelegramDispatcher`. Nếu ghi đĩa lỗi, trả HTTP `500` với thông báo lỗi đã loại bỏ secret và giữ nguyên toàn bộ cấu hình cũ đang chạy.
-   - Đã thêm regression test giả lập `PermissionError` chứa token webhook khi gọi `POST /api/config`: trả HTTP `500`, không lộ token trong response, và `CONFIG` + `DiscordNotifier` vẫn giữ webhook cũ.
+1. **WP-3 — Kiểm tra đủ nến cùng đóng trước khi công bố advice, tạo track hoặc tiến checkpoint trong khởi động và hot-reload (`engine.py`: `IndicatorOrchestrator._trim_unpaired_shared_tail`, `_init_buffers`, `reload_asset_buffers`)**:
+   - Thêm `_trim_unpaired_shared_tail()` chạy trước khi đẩy buffer / tính indicator / tính advice / tạo track / chốt checkpoint trong cả `_init_buffers()` và `reload_asset_buffers()`.
+   - Khi một khung (VD `1h`) đã có nến tại mốc giao nhau (`T+4h`) nhưng khung cùng đóng (`4h`) mới dừng ở `T`, cắt phần đuôi `>= T+4h` khỏi buffer/advice/checkpoint (dừng `1h` ở `T+3h`), đưa `(T+4h, ["1h", "4h"])` vào `_pending_simultaneous_batches`, vẫn giữ danh sách đầy đủ `staged_to_push` để backfill các track đang hoạt động, và giữ chế độ im lặng tuyệt đối cho cảnh báo Discord lịch sử.
+   - Đã thêm regression test cho cả `_init_buffers()` và `reload_asset_buffers()` với nến `4h` về muộn và spy xác nhận 0 cảnh báo Discord lịch sử.
+2. **WP-DISCORD — Không nuốt lỗi đọc tệp cấu hình cũ trong `_update_dotenv()` (`engine.py`: `_update_dotenv`)**:
+   - Mở tệp `.env` trực tiếp bằng `open(filepath, "r", encoding="utf-8")` và chỉ bắt `FileNotFoundError` cho trường hợp tạo mới. Mọi lỗi đọc khác (`PermissionError`, `OSError`, `UnicodeDecodeError`) nổi thẳng về `POST /api/config` trả HTTP `500` trước khi tạo file tạm hay sửa `CONFIG`/notifier.
+   - Đã thêm regression test giả lập `PermissionError` chỉ ở bước đọc trên tệp `.env` thật đã tồn tại (`HOST`, `ADMIN_TOKEN`, webhook cũ), xác nhận trả HTTP `500`, tệp `.env` trên đĩa giữ nguyên toàn bộ khóa cũ, và `CONFIG` + `DiscordNotifier` giữ nguyên webhook cũ.
 
-### Khắc phục Minor — Bảng số liệu Q1 (phân tách rõ nguồn hình học)
-- Fixture UTC 6 nến (`1h`), 2 lệnh BUY market (`entry=100.0`, `ATR=2.0`, có đủ nến ambiguous và gap xuyên SL), chính sách đóng cuối fixture đồng nhất: mark-to-market theo `close` của nến cuối với `status='expired'`.
+### Bảng số liệu Q1 (Fixture UTC 6 nến `1h`, 2 lệnh BUY market, `entry=100.0`, `ATR=2.0`)
+- Chính sách đóng cuối fixture đồng nhất: mark-to-market theo `close` của nến cuối với `status='expired'`.
 - **Nguồn cấu hình**:
   - `baseline_1.5_2.0_3.0`: hình học baseline quy định trong `TASK.md` (2 TP chia 50/50).
-  - `tight_1.5_1.5_2.5` và `wide_2.0_2.5_4.0`: hai phương án thay thế do Executor thiết kế trong `compare_tp_sl_geometries()` để đối chiếu với baseline.
+  - `tight_1.5_1.5_2.5` và `wide_2.0_2.5_4.0`: hai phương án thay thế do Executor chọn trong `compare_tp_sl_geometries()` để đối chiếu với baseline.
   - `live_default_40_35_25`: hàng đối chứng tái hiện cấu hình live mặc định của `decide()` cho BTC `1h` ở `entry=100.0, ATR=2.0` (3 TP tại `101.0 / 101.5 / 102.0`, tỷ lệ `40/35/25`, `SL=97.0`).
 
   | Hình học | `closed_count` (`bounds`) | `raw_sample_count` (`paired_clean`) | `ambiguous_count` (`rate%`) | `raw_expectancy_r` | `paired_clean_expectancy_r` | `conservative_expectancy_r` | `optimistic_expectancy_r` | `conservative_win_rate` | `optimistic_win_rate` |
@@ -45,8 +41,8 @@ Khắc phục triệt để toàn bộ **1 Blocker, 3 Major và 1 Minor** trong 
 
 ## Cách kiểm tra / lệnh đã chạy và kết quả
 1. **`python -m pytest -q`**:
-   - **`143 passed in 41.11s`** (0 failed, 0 skipped — bao gồm toàn bộ regression tests gốc + `TestWP2AndTrackerAndMTFAndDiscordAndQ1`, `TestRound2AuditFixes` .. `TestRound10AuditFixes`).
-2. **`git status --porcelain`** (trước khi commit Round 10):
+   - **`146 passed in 42.76s`** (0 failed, 0 skipped — bao gồm toàn bộ regression tests gốc + `TestWP2AndTrackerAndMTFAndDiscordAndQ1`, `TestRound2AuditFixes` .. `TestRound11AuditFixes`).
+2. **`git status --porcelain`** (trước khi commit Round 11):
    ```text
     M PROJECT_ARCHITECTURE.md
     M engine.py
@@ -54,13 +50,13 @@ Khắc phục triệt để toàn bộ **1 Blocker, 3 Major và 1 Minor** trong 
     M scripts/run_loop.sh
     M test_engine.py
    ```
-3. **`git diff --stat`** (trước khi commit Round 10):
+3. **`git diff --stat`** (trước khi commit Round 11):
    ```text
     PROJECT_ARCHITECTURE.md | 610 +++++++++++++++++++++---------------------------
-    engine.py               | 202 ++++++++++++----
+    engine.py               | 233 +++++++++---------
     handoff/TASK.md         | 110 ++++++++-
     scripts/run_loop.sh     |  19 +-
-    test_engine.py          | 243 +++++++++++++++++++
+    test_engine.py          | 202 ++++++++++++++++
    ```
 
 ## Chưa làm / hạn chế / chưa test
