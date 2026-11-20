@@ -195,11 +195,20 @@ def _update_dotenv(updates: dict[str, str], filepath: Optional[str] = None) -> N
         if k not in keys_updated and v:
             new_lines.append(f"{k}={v}\n")
 
+    dir_path = os.path.dirname(os.path.abspath(filepath)) or "."
+    fd, tmp_path = tempfile.mkstemp(dir=dir_path, prefix=".env.", suffix=".tmp")
     try:
-        with open(filepath, "w", encoding="utf-8") as f:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
             f.writelines(new_lines)
+        os.replace(tmp_path, filepath)
     except Exception as exc:
+        try:
+            if os.path.exists(tmp_path):
+                os.unlink(tmp_path)
+        except OSError:
+            pass
         print(f"[WARN] Failed to write to {filepath}: {redact(exc)}", flush=True)
+        raise
 
 
 def _parse_port(default: int = 8080) -> int:
@@ -7574,10 +7583,29 @@ class DashboardServer:
             )
 
         updates_to_save: dict[str, str] = {}
+        if twelve_key:
+            updates_to_save["TWELVE_API_KEY"] = twelve_key
+        if tg_token:
+            updates_to_save["TG_BOT_TOKEN"] = tg_token
+        if tg_chat:
+            updates_to_save["TG_CHAT_ID"] = tg_chat
+        if discord_url:
+            updates_to_save["DISCORD_WEBHOOK_URL"] = discord_url
+
+        # Persist atomically FIRST; if disk write fails, return redacted error and keep existing in-memory config!
+        if updates_to_save:
+            try:
+                _update_dotenv(updates_to_save)
+            except Exception as exc:
+                safe_err = redact(exc)
+                logger.error(f"POST /api/config persistence failed: {safe_err}")
+                return web.json_response(
+                    {"status": "error", "message": f"Failed to persist configuration ({type(exc).__name__})."},
+                    status=500,
+                )
 
         if twelve_key:
             CONFIG["twelvedata_api_key"] = twelve_key
-            updates_to_save["TWELVE_API_KEY"] = twelve_key
             if self._orchestrator._twelve:
                 self._orchestrator._twelve.update_key(twelve_key)
                 asyncio.create_task(self._orchestrator.reload_asset_buffers(["XAU", "OIL"]))
@@ -7585,22 +7613,16 @@ class DashboardServer:
         if tg_token or tg_chat:
             if tg_token:
                 CONFIG["telegram_bot_token"] = tg_token
-                updates_to_save["TG_BOT_TOKEN"] = tg_token
             if tg_chat:
                 CONFIG["telegram_chat_id"] = tg_chat
-                updates_to_save["TG_CHAT_ID"] = tg_chat
             if self._orchestrator._tg:
                 self._orchestrator._tg.update_config(CONFIG["telegram_bot_token"], CONFIG["telegram_chat_id"])
 
         if discord_url:
             CONFIG["discord_webhook_url"] = discord_url
-            updates_to_save["DISCORD_WEBHOOK_URL"] = discord_url
             notifier = getattr(self._orchestrator, "_notifier", None)
             if notifier:
                 notifier.update_config(discord_url)
-
-        if updates_to_save:
-            _update_dotenv(updates_to_save)
 
         notifier = getattr(self._orchestrator, "_notifier", None)
         return web.json_response({
@@ -8151,6 +8173,58 @@ class IndicatorOrchestrator:
                 cursor_start = max_ts_page
         return [collected_by_ts[k] for k in sorted(collected_by_ts.keys())]
 
+    def _expected_co_closing_tfs(self, asset: str, close_ts_utc: int, active_tfs: Optional[set[str]] = None) -> list[str]:
+        """
+        WP-3: Return all active timeframes for `asset` that are scheduled to close at `close_ts_utc`.
+        Used to enforce simultaneous MTF synchronization at every shared close boundary during catch-up replay.
+        """
+        cfg = CONFIG["assets"].get(asset, {})
+        supported = set(CONFIG.get("SUPPORTED_TIMEFRAMES", ["1h", "4h"]))
+        tfs = [tf for tf in cfg.get("timeframes", []) if tf in supported]
+        if active_tfs is not None:
+            tfs = [tf for tf in tfs if tf in active_tfs]
+        ts_int = int(close_ts_utc)
+        co_closing: list[str] = []
+        if asset == "OIL":
+            ny_tz = _get_nyse_tz()
+            dt_ny = datetime.datetime.fromtimestamp(ts_int, tz=ny_tz)
+            for tf in tfs:
+                valid_times = _nyse_session_close_times_et(dt_ny.date(), tf)
+                if dt_ny.second == 0 and (dt_ny.hour, dt_ny.minute) in valid_times:
+                    co_closing.append(tf)
+            return co_closing
+        if asset == "XAU" and _is_xau_weekend_closed_close_ts(ts_int):
+            return []
+        for tf in tfs:
+            tf_sec = TF_SECONDS.get(tf, 3600)
+            if tf_sec > 0 and (ts_int % tf_sec) == 0:
+                co_closing.append(tf)
+        return co_closing
+
+    def _evaluate_rules_for_candle(
+        self,
+        asset: str,
+        tf: str,
+        ind: dict,
+        candle_ts: int,
+        dispatch_alerts: bool = True,
+    ) -> list[Signal]:
+        """Run RuleEngine.evaluate() in candle order, update per-stream signal history, and optionally dispatch alerts."""
+        stream_q = self._recent_signals_by_stream.setdefault((asset, tf), deque(maxlen=50))
+        sigs = self._rules.evaluate(ind)
+        for sig in sigs:
+            sig.ts = int(candle_ts)
+            logger.info(f"  >> {sig.signal_type}")
+            sig_dict = sig.to_dict()
+            self._recent_signals.appendleft(sig_dict)
+            stream_q.appendleft(sig_dict)
+            if dispatch_alerts:
+                if self._notifier is not None:
+                    asyncio.create_task(self._notifier.dispatch_signal(sig))
+                elif self._tg is not None:
+                    asyncio.create_task(self._tg.dispatch_signal(sig))
+        return sigs
+
     async def _process_asset_close(
         self,
         asset: str,
@@ -8161,35 +8235,32 @@ class IndicatorOrchestrator:
     ) -> dict[str, Optional[TradeAdvice]]:
         """
         WP-3 Synchronized Scheduler Path:
-        Phase 1: Fetch all due timeframes, run contiguous-grid filtering FIRST, verify that
-                 every due timeframe in a simultaneous batch has target_close_ts contiguously ready,
-                 and push ONLY candles <= eval_ts so simultaneous MTF snapshots never overflow or look ahead.
-        Phase 2: Retry any pending advice insert before newer bars, replay full contiguous history into
-                 SignalOutcomeTracker (never dropping bars > buffer_size), evaluate eval_candle (T),
-                 and only then push and evaluate any subsequent bars (> T) one by one.
+        Phase 1: Fetch all due timeframes using actual effective observed_at_utc (never trusting a future target_close_ts),
+                 run contiguous-grid filtering FIRST, verify that every due timeframe in a simultaneous batch has
+                 target_close_ts contiguously ready, and push ONLY candles <= eval_ts so MTF snapshots never look ahead.
+        Phase 2A: Evaluate RuleEngine, MTF advice, and tracker at eval_candle for all due timeframes.
+        Phase 2B: Replay any newer contiguous bars strictly by ascending close timestamp across all timeframes,
+                  verifying co-closing timeframes are present at every shared close boundary and running RuleEngine
+                  before decide() at every bar.
         """
         cfg = CONFIG["assets"].get(asset, {})
         if not cfg or not cfg.get("enabled", True):
             return {}
 
         now_utc = int(time.time())
-        eff_obs = self._effective_observed_ts(cfg, now_ts=now_utc)
-        if cfg.get("source") == "twelvedata":
-            # WP-2: Always enforce the 20s TwelveData settle delay even on scheduled/delayed polls
-            obs_ts = eff_obs
-        else:
-            obs_ts = eff_obs if target_close_ts is None else max(eff_obs, int(target_close_ts))
+        obs_ts = self._effective_observed_ts(cfg, now_ts=now_utc)
         updated_tfs: dict[str, list[Candle]] = {}
         eval_ts_map: dict[str, int] = {}
         prev_last_proc_map: dict[str, int] = {}
 
         # Phase 1: Fetch all due timeframes concurrently (with retry if target_close_ts is delayed)
         is_simul_batch = (target_close_ts is not None and len(due_tfs) > 1)
+        active_asset_tfs = set(self._bufs.get(asset, {}).keys()) | set(due_tfs)
 
         async def _fetch_one(tf: str) -> tuple[str, list[Candle]]:
             self._process_timeframe(asset, tf)
             candles = await self._fetch_from_checkpoint(asset, cfg, tf, obs_ts=obs_ts)
-            if target_close_ts is not None:
+            if target_close_ts is not None and int(target_close_ts) <= obs_ts:
                 for _ in range(max(0, int(max_retries))):
                     ready = (
                         any(int(c.ts) == int(target_close_ts) for c in candles)
@@ -8225,6 +8296,39 @@ class IndicatorOrchestrator:
 
             to_push, new_closed = self._filter_contiguous_candles(asset, tf, candles, last_proc=last_proc, obs_ts=obs_ts)
             staged[tf] = (buf, last_proc, to_push, new_closed)
+
+        # WP-3: For single-TF delayed polls that cross a shared close boundary (e.g. 1h poll delayed past T+4h)
+        # where a co-closing timeframe (e.g. 4h) is active in buffers but does NOT yet have that shared bar,
+        # halt BEFORE that shared boundary and schedule a simultaneous batch instead of deciding with stale 4h!
+        if not is_simul_batch:
+            for tf in due_tfs:
+                buf, last_proc, to_push, new_closed = staged[tf]
+                if not new_closed:
+                    continue
+                blocked_ts: Optional[int] = None
+                blocked_req_tfs: list[str] = []
+                for c in new_closed:
+                    c_ts = int(c.ts)
+                    req_tfs = self._expected_co_closing_tfs(asset, c_ts, active_tfs=active_asset_tfs)
+                    if len(req_tfs) > 1:
+                        missing_other = [
+                            rtf for rtf in req_tfs
+                            if rtf != tf and not any(int(bc.ts) == c_ts for bc in self._bufs.get(asset, {}).get(rtf, CircularBuffer(1, asset, rtf))._buf)
+                        ]
+                        if missing_other:
+                            blocked_ts = c_ts
+                            blocked_req_tfs = req_tfs
+                            break
+                if blocked_ts is not None:
+                    logger.warning(
+                        f"[{asset} {tf}] Halting single-TF catch-up before shared close ts={blocked_ts} "
+                        f"until co-closing timeframes {blocked_req_tfs} are synchronized."
+                    )
+                    if asset not in self._pending_simultaneous_batches:
+                        self._pending_simultaneous_batches[asset] = (blocked_ts, list(blocked_req_tfs), 1, time.time())
+                    to_push = [c for c in to_push if int(c.ts) < blocked_ts]
+                    new_closed = [c for c in new_closed if int(c.ts) < blocked_ts]
+                    staged[tf] = (buf, last_proc, to_push, new_closed)
 
         # WP-3: Verify ALL due timeframes have EXACT target_close_ts contiguously ready AFTER gap filtering!
         if is_simul_batch:
@@ -8262,14 +8366,15 @@ class IndicatorOrchestrator:
             self._pending_simultaneous_batches.pop(asset, None)
 
         # Push ONLY candles <= eval_ts & compute exact as-of indicators for ALL due timeframes before calling decide()
+        # For non-simultaneous catch-up with multiple new bars, start at new_closed[0] so every single bar runs
+        # RuleEngine + MTF advice + tracker in strict chronological order (matching live on-time polling).
         for tf in due_tfs:
             buf, last_proc, to_push, new_closed = staged[tf]
             if new_closed:
-                eval_ts = (
-                    int(target_close_ts)
-                    if (is_simul_batch and any(int(c.ts) == int(target_close_ts) for c in new_closed))
-                    else int(new_closed[-1].ts)
-                )
+                if is_simul_batch and any(int(c.ts) == int(target_close_ts) for c in new_closed):
+                    eval_ts = int(target_close_ts)
+                else:
+                    eval_ts = int(new_closed[0].ts)
                 eval_ts_map[tf] = eval_ts
                 for c in to_push:
                     if int(c.ts) <= eval_ts:
@@ -8323,17 +8428,7 @@ class IndicatorOrchestrator:
             rsi = f"{ind['rsi']:.1f}" if ind.get("rsi") is not None else "N/A"
             atr = f"{ind['atr']:.4f}" if ind.get("atr") is not None else "N/A"
             logger.info(f"[{asset} {tf}] close={eval_candle.close:.4f} RSI={rsi} ATR={atr}")
-            stream_q = self._recent_signals_by_stream.setdefault((asset, tf), deque(maxlen=50))
-            for sig in self._rules.evaluate(ind):
-                sig.ts = int(eval_candle.ts)
-                logger.info(f"  >> {sig.signal_type}")
-                sig_dict = sig.to_dict()
-                self._recent_signals.appendleft(sig_dict)
-                stream_q.appendleft(sig_dict)
-                if self._notifier is not None:
-                    asyncio.create_task(self._notifier.dispatch_signal(sig))
-                elif self._tg is not None:
-                    asyncio.create_task(self._tg.dispatch_signal(sig))
+            self._evaluate_rules_for_candle(asset, tf, ind, int(eval_candle.ts), dispatch_alerts=True)
 
             advice = self._compute_advice_for_asset(asset, tf, ind, decision_ts_utc=int(eval_candle.ts))
             results[tf] = advice
@@ -8379,8 +8474,9 @@ class IndicatorOrchestrator:
                 pending_after_bars[tf] = after_bars
 
         # Phase 2B: Replay any newer contiguous bars (> T) in strictly chronological timestamp order
-        # across ALL due timeframes: at each close timestamp, push ALL co-closing timeframes to their
-        # buffers & update indicators BEFORE calling _compute_advice_for_asset() or tracker!
+        # across ALL due timeframes:
+        # - Verify every co-closing timeframe scheduled at ts_step is present BEFORE advancing or deciding!
+        # - Push all co-closing bars & run RuleEngine BEFORE calling _compute_advice_for_asset() or tracker!
         bars_by_ts: dict[int, list[tuple[str, Candle]]] = {}
         for tf in due_tfs:
             for next_c in pending_after_bars.get(tf, []):
@@ -8391,7 +8487,28 @@ class IndicatorOrchestrator:
             step_items = [(tf, c) for tf, c in bars_by_ts[ts_step] if tf not in halted_tfs]
             if not step_items:
                 continue
-            # Step 1: Push all co-closing bars at ts_step & compute exact as-of indicators first
+
+            # WP-3: At any shared close boundary during catch-up, ensure ALL co-closing active timeframes have ts_step!
+            req_tfs = self._expected_co_closing_tfs(asset, ts_step, active_tfs=active_asset_tfs)
+            if len(req_tfs) > 1:
+                step_tf_set = {tf for tf, _ in step_items}
+                missing_co = [
+                    rtf for rtf in req_tfs
+                    if rtf not in step_tf_set
+                    and not any(int(bc.ts) == ts_step for bc in self._bufs.get(asset, {}).get(rtf, CircularBuffer(1, asset, rtf))._buf)
+                ]
+                if missing_co:
+                    logger.warning(
+                        f"[{asset}] Halting catch-up replay before shared close ts={ts_step}; "
+                        f"waiting for missing co-closing timeframes {missing_co}."
+                    )
+                    if asset not in self._pending_simultaneous_batches:
+                        self._pending_simultaneous_batches[asset] = (ts_step, list(req_tfs), 1, time.time())
+                    for rtf in req_tfs:
+                        halted_tfs.add(rtf)
+                    continue
+
+            # Step 1: Push all co-closing bars at ts_step, compute exact as-of indicators, and update RuleEngine
             step_inds: dict[str, Optional[dict]] = {}
             for tf, next_c in step_items:
                 buf = self._bufs[asset][tf]
@@ -8400,6 +8517,7 @@ class IndicatorOrchestrator:
                 step_inds[tf] = ind_next
                 if ind_next is not None:
                     self._latest_indicators.setdefault(asset, {})[tf] = ind_next
+                    self._evaluate_rules_for_candle(asset, tf, ind_next, ts_step, dispatch_alerts=True)
 
             # Step 2: Evaluate MTF advice & tracker for every co-closing timeframe at ts_step
             for tf, next_c in step_items:
@@ -8407,8 +8525,10 @@ class IndicatorOrchestrator:
                 if ind_next is None:
                     halted_tfs.add(tf)
                     continue
+                adv_next = self._compute_advice_for_asset(asset, tf, ind_next, decision_ts_utc=ts_step)
+                if not is_simul_batch:
+                    results[tf] = adv_next
                 if self.outcome_tracker and tf in enabled_tfs:
-                    adv_next = self._compute_advice_for_asset(asset, tf, ind_next, decision_ts_utc=ts_step)
                     self.outcome_tracker.process_closed_candle(
                         asset=asset,
                         timeframe=tf,

@@ -4947,6 +4947,249 @@ class TestRound9AuditFixes(unittest.TestCase):
         self.assertEqual(w["paired_clean_sample_count"], 1)
 
 
+class TestRound10AuditFixes(unittest.TestCase):
+    """Regression suite for Round 9 Audit findings (1 Blocker, 3 Majors)."""
+
+    def test_blocker1_late_4h_and_delayed_1h_halt_before_shared_close_boundary(self):
+        """Blocker 1: Late 4h bar at T+4h halts 1h catch-up before T+4h; delayed single-TF 1h poll also halts before T+4h until 4h arrives."""
+        from engine import IndicatorOrchestrator, SignalOutcomeTracker
+
+        t0 = 1700006400
+        t4 = t0 + 4 * 3600
+
+        async def _run():
+            with tempfile.TemporaryDirectory() as tmp_dir:
+                # Case A: Simultaneous batch at T where 1h also has T+1h..T+4h, but 4h at T+4h arrives late
+                orch = IndicatorOrchestrator()
+                orch.outcome_tracker = SignalOutcomeTracker(db_path=os.path.join(tmp_dir, "r10_b1a.db"))
+                buf_1h = CircularBuffer(300, "BTC", "1h")
+                buf_4h = CircularBuffer(300, "BTC", "4h")
+                for i in range(59):
+                    p = 100.0 + i * 0.5
+                    buf_1h.push(Candle(ts=t0 - (59 - i) * 3600, open=p - 0.2, high=p + 0.5, low=p - 0.5, close=p))
+                    buf_4h.push(Candle(ts=t0 - (59 - i) * 14400, open=p - 0.2, high=p + 0.5, low=p - 0.5, close=p))
+                orch._bufs["BTC"] = {"1h": buf_1h, "4h": buf_4h}
+                orch._last_processed_close_ts[("BTC", "1h")] = t0 - 3600
+                orch._last_processed_close_ts[("BTC", "4h")] = t0 - 14400
+
+                bars_1h = [
+                    Candle(ts=t0, open=129.5, high=131.0, low=129.0, close=130.5),
+                    Candle(ts=t0 + 3600, open=130.5, high=131.0, low=125.0, close=126.0),
+                    Candle(ts=t0 + 2 * 3600, open=126.0, high=127.0, low=120.0, close=121.0),
+                    Candle(ts=t0 + 3 * 3600, open=121.0, high=122.0, low=115.0, close=116.0),
+                    Candle(ts=t4, open=116.0, high=132.0, low=115.0, close=131.5),
+                ]
+                bars_4h_late = [Candle(ts=t0, open=129.5, high=131.0, low=129.0, close=130.5)]
+                bars_4h_full = bars_4h_late + [Candle(ts=t4, open=130.5, high=131.0, low=95.0, close=96.0)]
+                state = {"has_4h_t4": False}
+
+                async def _mock_fetch(asset, cfg, tf, limit=5, observed_at_utc=None, start_ts_utc=None):
+                    if tf == "1h":
+                        return bars_1h
+                    return bars_4h_full if state["has_4h_t4"] else bars_4h_late
+
+                orch._fetch = _mock_fetch
+                await orch._process_asset_close("BTC", ["1h", "4h"], target_close_ts=t0)
+
+                # 1h MUST halt at T+3h (NOT advance to T+4h without 4h at T+4h!), and T+4h batch is queued
+                self.assertEqual(orch._last_processed_close_ts[("BTC", "1h")], t0 + 3 * 3600)
+                self.assertEqual(orch._last_processed_close_ts[("BTC", "4h")], t0)
+                self.assertIn("BTC", orch._pending_simultaneous_batches)
+                self.assertEqual(orch._pending_simultaneous_batches["BTC"][0], t4)
+
+                # Once 4h at T+4h arrives, simultaneous batch at T+4h succeeds and advances BOTH to T+4h!
+                state["has_4h_t4"] = True
+                res_t4 = await orch._process_asset_close("BTC", ["1h", "4h"], target_close_ts=t4)
+                self.assertEqual(orch._last_processed_close_ts[("BTC", "1h")], t4)
+                self.assertEqual(orch._last_processed_close_ts[("BTC", "4h")], t4)
+                self.assertIsNotNone(res_t4.get("1h"))
+                self.assertIsNotNone(res_t4.get("4h"))
+
+                # Case B: Single-TF 1h poll delayed from T+1h past T+4h MUST halt at T+3h when 4h buffer is still at T
+                orch2 = IndicatorOrchestrator()
+                orch2.outcome_tracker = SignalOutcomeTracker(db_path=os.path.join(tmp_dir, "r10_b1b.db"))
+                buf2_1h = CircularBuffer(300, "BTC", "1h")
+                buf2_4h = CircularBuffer(300, "BTC", "4h")
+                for i in range(59):
+                    p = 100.0 + i * 0.5
+                    buf2_1h.push(Candle(ts=t0 - (59 - i) * 3600, open=p - 0.2, high=p + 0.5, low=p - 0.5, close=p))
+                    buf2_4h.push(Candle(ts=t0 - (59 - i) * 14400, open=p - 0.2, high=p + 0.5, low=p - 0.5, close=p))
+                buf2_1h.push(bars_1h[0])
+                buf2_4h.push(bars_4h_late[0])
+                orch2._bufs["BTC"] = {"1h": buf2_1h, "4h": buf2_4h}
+                orch2._last_processed_close_ts[("BTC", "1h")] = t0
+                orch2._last_processed_close_ts[("BTC", "4h")] = t0
+
+                async def _mock_fetch_1h_only(asset, cfg, tf, limit=5, observed_at_utc=None, start_ts_utc=None):
+                    return bars_1h[1:]
+
+                orch2._fetch = _mock_fetch_1h_only
+                await orch2._process_asset_close("BTC", ["1h"], target_close_ts=t0 + 3600)
+                self.assertEqual(orch2._last_processed_close_ts[("BTC", "1h")], t0 + 3 * 3600)
+                self.assertIn("BTC", orch2._pending_simultaneous_batches)
+                self.assertEqual(orch2._pending_simultaneous_batches["BTC"][0], t4)
+
+        asyncio.run(_run())
+
+    def test_major1_catchup_replay_matches_ontime_poll_signals_and_advice(self):
+        """Major 1: Delayed catch-up replay runs RuleEngine in candle order, matching on-time polling signal history & advice at T+4h."""
+        from engine import IndicatorOrchestrator, SignalOutcomeTracker
+
+        t0 = 1700006400
+        t4 = t0 + 4 * 3600
+
+        def _make_base_bars():
+            b1 = [Candle(ts=t0 - (59 - i) * 3600, open=100.0, high=101.0, low=99.0, close=100.0) for i in range(59)]
+            b4 = [Candle(ts=t0 - (59 - i) * 14400, open=100.0, high=101.0, low=99.0, close=100.0) for i in range(59)]
+            # Sharp drop at T+3h triggers BB_BREAKOUT_DOWN, then sharp rebound at T+4h
+            new_1h = [
+                Candle(ts=t0, open=100.0, high=101.0, low=99.0, close=100.0),
+                Candle(ts=t0 + 3600, open=100.0, high=100.5, low=99.0, close=99.5),
+                Candle(ts=t0 + 2 * 3600, open=99.5, high=100.0, low=98.0, close=98.5),
+                Candle(ts=t0 + 3 * 3600, open=98.5, high=99.0, low=80.0, close=82.0),  # BB breakout down!
+                Candle(ts=t4, open=82.0, high=110.0, low=81.0, close=109.0),
+            ]
+            new_4h = [
+                Candle(ts=t0, open=100.0, high=101.0, low=99.0, close=100.0),
+                Candle(ts=t4, open=100.0, high=110.0, low=80.0, close=109.0),
+            ]
+            return b1, b4, new_1h, new_4h
+
+        async def _run():
+            with tempfile.TemporaryDirectory() as tmp_dir:
+                b1, b4, new_1h, new_4h = _make_base_bars()
+
+                # Orchestrator A: On-time step-by-step polling at T, T+1h, T+2h, T+3h, T+4h
+                oa = IndicatorOrchestrator()
+                oa.outcome_tracker = SignalOutcomeTracker(db_path=os.path.join(tmp_dir, "ontime.db"))
+                oa._bufs["BTC"] = {"1h": CircularBuffer(300, "BTC", "1h"), "4h": CircularBuffer(300, "BTC", "4h")}
+                for c in b1: oa._bufs["BTC"]["1h"].push(c)
+                for c in b4: oa._bufs["BTC"]["4h"].push(c)
+                oa._last_processed_close_ts[("BTC", "1h")] = t0 - 3600
+                oa._last_processed_close_ts[("BTC", "4h")] = t0 - 14400
+
+                step_limit = {"ts": t0}
+                async def _fetch_a(asset, cfg, tf, limit=5, observed_at_utc=None, start_ts_utc=None):
+                    src = new_1h if tf == "1h" else new_4h
+                    return [c for c in src if c.ts <= step_limit["ts"]]
+                oa._fetch = _fetch_a
+
+                await oa._process_asset_close("BTC", ["1h", "4h"], target_close_ts=t0)
+                for h in (1, 2, 3):
+                    step_limit["ts"] = t0 + h * 3600
+                    await oa._process_asset_close("BTC", ["1h"], target_close_ts=step_limit["ts"])
+                step_limit["ts"] = t4
+                await oa._process_asset_close("BTC", ["1h", "4h"], target_close_ts=t4)
+
+                # Orchestrator B: Delayed catch-up in ONE batch covering T..T+4h
+                ob = IndicatorOrchestrator()
+                ob.outcome_tracker = SignalOutcomeTracker(db_path=os.path.join(tmp_dir, "catchup.db"))
+                ob._bufs["BTC"] = {"1h": CircularBuffer(300, "BTC", "1h"), "4h": CircularBuffer(300, "BTC", "4h")}
+                for c in b1: ob._bufs["BTC"]["1h"].push(c)
+                for c in b4: ob._bufs["BTC"]["4h"].push(c)
+                ob._last_processed_close_ts[("BTC", "1h")] = t0 - 3600
+                ob._last_processed_close_ts[("BTC", "4h")] = t0 - 14400
+
+                async def _fetch_b(asset, cfg, tf, limit=5, observed_at_utc=None, start_ts_utc=None):
+                    return new_1h if tf == "1h" else new_4h
+                ob._fetch = _fetch_b
+
+                await ob._process_asset_close("BTC", ["1h", "4h"], target_close_ts=t0)
+
+                sigs_a = [(s["signal_type"], s["ts"]) for s in oa._recent_signals_by_stream.get(("BTC", "1h"), [])]
+                sigs_b = [(s["signal_type"], s["ts"]) for s in ob._recent_signals_by_stream.get(("BTC", "1h"), [])]
+                self.assertEqual(sigs_a, sigs_b)
+                self.assertTrue(any(st == "BB_BREAKOUT_DOWN" and ts == t0 + 3 * 3600 for st, ts in sigs_b))
+
+                adv_a = oa._latest_advice["BTC"]["1h"]
+                adv_b = ob._latest_advice["BTC"]["1h"]
+                self.assertEqual(adv_a.action, adv_b.action)
+                self.assertEqual(adv_a.confidence_score, adv_b.confidence_score)
+
+        asyncio.run(_run())
+
+    def test_major2_binance_early_poll_at_t_minus_1s_never_ingests_unclosed_bar(self):
+        """Major 2: Scheduled Binance poll at T-1s MUST NOT ingest candle closing at T; only ingests once now >= T."""
+        from unittest.mock import patch
+        from engine import BinanceFetcher, IndicatorOrchestrator, SignalOutcomeTracker
+
+        t_close = 1700006400
+        t_open = t_close - 3600
+
+        class _FakeResp:
+            status = 200
+            async def json(self, content_type=None):
+                return [
+                    [(t_open - 3600) * 1000, "100", "101", "99", "100", "10"],
+                    [t_open * 1000, "100", "102", "99", "101", "12"],  # closes at t_close
+                ]
+            async def __aenter__(self): return self
+            async def __aexit__(self, *args): return False
+
+        class _FakeSess:
+            def get(self, *args, **kwargs): return _FakeResp()
+
+        async def _run():
+            with tempfile.TemporaryDirectory() as tmp_dir:
+                orch = IndicatorOrchestrator()
+                orch._binance = BinanceFetcher(_FakeSess())
+                orch.outcome_tracker = SignalOutcomeTracker(db_path=os.path.join(tmp_dir, "early_bn.db"))
+                buf = CircularBuffer(300, "BTC", "1h")
+                buf.push(Candle(ts=t_open, open=100, high=101, low=99, close=100))
+                orch._bufs["BTC"] = {"1h": buf}
+                orch._last_processed_close_ts[("BTC", "1h")] = t_open
+
+                # At T-1s: bar closing at T MUST NOT be accepted!
+                with patch("engine.time.time", return_value=float(t_close - 1)):
+                    await orch._process_asset_close("BTC", ["1h"], target_close_ts=t_close)
+                self.assertEqual(orch._last_processed_close_ts[("BTC", "1h")], t_open)
+
+                # At T: bar closing at T IS accepted!
+                with patch("engine.time.time", return_value=float(t_close)):
+                    await orch._process_asset_close("BTC", ["1h"], target_close_ts=t_close)
+                self.assertEqual(orch._last_processed_close_ts[("BTC", "1h")], t_close)
+
+        asyncio.run(_run())
+
+    def test_major3_api_config_disk_write_failure_returns_500_and_keeps_old_config(self):
+        """Major 3: POST /api/config returns HTTP 500 (redacted) and keeps old in-memory Discord webhook when .env write fails."""
+        from aiohttp.test_utils import TestServer, TestClient
+        from unittest.mock import patch
+        from engine import IndicatorOrchestrator, DashboardServer, DiscordNotifier, CONFIG
+
+        old_url = "https://discord.com/api/webhooks/111111111111/old_secret_token_xyz"
+        new_url = "https://discord.com/api/webhooks/222222222222/new_secret_token_999"
+
+        async def _run():
+            orch = IndicatorOrchestrator()
+            orch._notifier = DiscordNotifier(old_url)
+            orig_cfg_url = CONFIG.get("discord_webhook_url")
+            CONFIG["discord_webhook_url"] = old_url
+            admin_tok = "test_admin_secret_token_0123456789abcdef"
+            try:
+                with patch.dict(os.environ, {"ADMIN_TOKEN": admin_tok}):
+                    srv = DashboardServer(orch, host="127.0.0.1", port=0)
+                    async with TestServer(srv._app) as ts:
+                        async with TestClient(ts) as client:
+                            with patch("engine._update_dotenv", side_effect=PermissionError("Access denied for new_secret_token_999")):
+                                resp = await client.post(
+                                    "/api/config",
+                                    json={"discord_webhook_url": new_url},
+                                    headers={"Authorization": f"Bearer {admin_tok}"},
+                                )
+                                body = await resp.json()
+                                self.assertEqual(resp.status, 500)
+                                self.assertEqual(body.get("status"), "error")
+                                self.assertNotIn("new_secret_token_999", str(body))
+                                # Old config MUST remain active in both CONFIG and DiscordNotifier!
+                                self.assertEqual(CONFIG["discord_webhook_url"], old_url)
+                                self.assertEqual(orch._notifier._webhook_url, old_url)
+            finally:
+                CONFIG["discord_webhook_url"] = orig_cfg_url
+
+        asyncio.run(_run())
+
+
 if __name__ == "__main__":
     unittest.main()
 
