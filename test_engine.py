@@ -619,21 +619,20 @@ class TestEngine(unittest.TestCase):
             self.assertEqual(res2.actual_entry, 100.0)
 
     def test_entry_does_not_evaluate_tp_or_sl_on_same_candle(self):
-        """Candle fill Entry không được đồng thời dùng để chốt TP/SL."""
+        """Intrabar limit fill (wait_pullback filled after open) does NOT evaluate TP/SL on the same bar (unknown intrabar order)."""
         with tempfile.TemporaryDirectory() as tmp_dir:
             db_path = os.path.join(tmp_dir, "test.db")
             tracker = SignalOutcomeTracker(db_path=db_path)
 
             adv = TradeAdvice(
                 action="BUY", confidence="Cao", confidence_score=4,
-                entry_type="now", entry_price=100.0, stop_loss=90.0, take_profit_1=110.0
+                entry_type="wait_pullback", entry_zone=100.0, stop_loss=90.0, take_profit_1=110.0
             )
             track = tracker.maybe_create_track("BTC", "1h", adv, candle_ts=1000)
 
-            # Nến này fill Entry và có high=120 (vượt TP 110) và low=85 (vượt SL 90)
-            c1 = Candle(ts=2000, open=100.0, high=120.0, low=85.0, close=105.0, volume=10.0)
+            # Bar opens at 102 (> 100), dips to 85 (fills limit 100 intrabar) and rallies to 120 -> order unknown -> stay OPEN
+            c1 = Candle(ts=2000, open=102.0, high=120.0, low=85.0, close=105.0, volume=10.0)
             res = tracker.process_closed_candle("BTC", "1h", c1)
-            # Phải là OPEN, KHÔNG được chuyển thành CLOSED_TP, CLOSED_SL hay AMBIGUOUS ở cây nến fill này!
             self.assertEqual(res.status, TrackStatus.OPEN.value)
             self.assertEqual(res.entry_filled_at_ts, 2000)
 
@@ -2662,12 +2661,12 @@ class TestRound2AuditFixes(unittest.TestCase):
         """Blocker 1: _process_asset_close() produces identical MTF advice whether 1h or 4h fetch finishes first."""
         t_base = 1700006400  # divisible by 14400
         c_1h_hist = [
-            Candle(ts=t_base - (60 - i) * 3600, open=100 + i, high=102 + i, low=99 + i, close=101 + i)
+            Candle(ts=t_base - (59 - i) * 3600, open=100 + i, high=102 + i, low=99 + i, close=101 + i)
             for i in range(59)
         ]
         # Historical 4h bearish, then new 4h bar flips bullish at t_base
         c_4h_hist = [
-            Candle(ts=t_base - (60 - i) * 14400, open=200 - i * 0.5, high=202 - i * 0.5, low=198 - i * 0.5, close=199 - i * 0.5)
+            Candle(ts=t_base - (59 - i) * 14400, open=200 - i * 0.5, high=202 - i * 0.5, low=198 - i * 0.5, close=199 - i * 0.5)
             for i in range(59)
         ]
         c_1h_new = Candle(ts=t_base, open=159.0, high=162.0, low=158.0, close=160.0)
@@ -3145,8 +3144,8 @@ class TestRound3AuditFixes(unittest.TestCase):
     def test_major1_delayed_4h_defers_batch_then_evaluates_on_retry(self):
         """Major 1: Simultaneous batch defers when 4h missing after retries; evaluates identically once 4h arrives on retry."""
         t_base = 1700006400
-        c_1h_hist = [Candle(ts=t_base - (60 - i) * 3600, open=100 + i, high=102 + i, low=99 + i, close=101 + i) for i in range(59)]
-        c_4h_hist = [Candle(ts=t_base - (60 - i) * 14400, open=200 - i * 0.5, high=202 - i * 0.5, low=198 - i * 0.5, close=199 - i * 0.5) for i in range(59)]
+        c_1h_hist = [Candle(ts=t_base - (59 - i) * 3600, open=100 + i, high=102 + i, low=99 + i, close=101 + i) for i in range(59)]
+        c_4h_hist = [Candle(ts=t_base - (59 - i) * 14400, open=200 - i * 0.5, high=202 - i * 0.5, low=198 - i * 0.5, close=199 - i * 0.5) for i in range(59)]
         c_1h_new = Candle(ts=t_base, open=159.0, high=162.0, low=158.0, close=160.0)
         c_4h_new = Candle(ts=t_base, open=170.0, high=260.0, low=169.0, close=255.0)
 
@@ -3387,6 +3386,261 @@ class TestRound3AuditFixes(unittest.TestCase):
                 tracker.process_closed_candle("ETH", "1h", Candle(ts=4600 + i * 3600, open=100.0, high=102.0, low=98.0, close=100.0))
             r72_sl = tracker.process_closed_candle("ETH", "1h", Candle(ts=4600 + 72 * 3600, open=100.0, high=101.0, low=89.0, close=95.0))
             self.assertEqual(r72_sl.status, TrackStatus.CLOSED_SL.value)
+
+
+class TestRound4AuditFixes(unittest.TestCase):
+    """Targeted verification for every Blocker and Major item in Round 3 AUDIT.md."""
+
+    def test_blocker1_late_arriving_sl_candle_not_skipped_on_live_poll_path(self):
+        """Blocker 1: Poll 1 returns T+3h (missing T+2h SL bar) -> deferred; Poll 2 returns [T+2h, T+3h] -> SL caught at T+2h."""
+        t0 = 1700000000
+        t1 = t0 + 3600
+        t2 = t0 + 2 * 3600  # SL bar (arrives late)
+        t3 = t0 + 3 * 3600
+
+        async def _run():
+            with tempfile.TemporaryDirectory() as tmp_dir:
+                orch = IndicatorOrchestrator()
+                orch.outcome_tracker = SignalOutcomeTracker(db_path=os.path.join(tmp_dir, "late_bar.db"))
+                buf = CircularBuffer(300, "BTC", "1h")
+                buf.push(Candle(ts=t0, open=100, high=101, low=99, close=100))
+                buf.push(Candle(ts=t1, open=100, high=101, low=99, close=100))
+                orch._bufs["BTC"] = {"1h": buf}
+                orch._last_processed_close_ts[("BTC", "1h")] = t1
+
+                adv = TradeAdvice(action="BUY", confidence="Cao", confidence_score=4, entry_type="now", entry_price=100.0, stop_loss=95.0, take_profit_1=110.0)
+                orch.outcome_tracker.maybe_create_track("BTC", "1h", adv, candle_ts=t0)
+                orch.outcome_tracker.process_closed_candle("BTC", "1h", Candle(ts=t1, open=100, high=101, low=99, close=100))
+                self.assertEqual(orch.outcome_tracker._active_tracks["BTC_1h"].status, TrackStatus.OPEN.value)
+
+                # Poll 1: T+2h missing, only T+3h returned -> MUST NOT advance checkpoint or push T+3h
+                async def fetch_poll1(asset, cfg, tf, limit=5, observed_at_utc=None):
+                    return [Candle(ts=t3, open=100, high=102, low=99, close=101)]
+
+                orch._fetch = fetch_poll1
+                await orch._process_asset_close("BTC", ["1h"], target_close_ts=t3)
+                self.assertEqual(orch._last_processed_close_ts[("BTC", "1h")], t1)
+                self.assertEqual(orch.outcome_tracker._active_tracks["BTC_1h"].status, TrackStatus.OPEN.value)
+
+                # Poll 2: T+2h (hits SL=95) and T+3h both present -> replayed in order, closed CLOSED_SL at T+2h!
+                async def fetch_poll2(asset, cfg, tf, limit=5, observed_at_utc=None):
+                    return [
+                        Candle(ts=t2, open=99, high=100, low=94, close=94.5),
+                        Candle(ts=t3, open=100, high=102, low=99, close=101),
+                    ]
+
+                orch._fetch = fetch_poll2
+                await orch._process_asset_close("BTC", ["1h"], target_close_ts=t3)
+                self.assertNotIn("BTC_1h", orch.outcome_tracker._active_tracks)
+                with orch.outcome_tracker._get_connection() as c:
+                    row = c.execute("SELECT status, closed_at_ts FROM signal_tracks WHERE asset='BTC'").fetchone()
+                self.assertEqual(row["status"], TrackStatus.CLOSED_SL.value)
+                self.assertEqual(row["closed_at_ts"], t2)
+
+        asyncio.run(_run())
+
+    def test_blocker2_scheduler_loop_retries_deferred_simultaneous_batch_at_exact_t(self):
+        """Blocker 2: _asset_scheduler_loop() picks up _pending_simultaneous_batches and resolves T once 4h arrives."""
+        t_base = 1700006400
+        c_1h_hist = [Candle(ts=t_base - (59 - i) * 3600, open=100 + i, high=102 + i, low=99 + i, close=101 + i) for i in range(59)]
+        c_4h_hist = [Candle(ts=t_base - (59 - i) * 14400, open=200 - i * 0.5, high=202 - i * 0.5, low=198 - i * 0.5, close=199 - i * 0.5) for i in range(59)]
+        c_1h_t = Candle(ts=t_base, open=159.0, high=162.0, low=158.0, close=160.0)
+        c_4h_t = Candle(ts=t_base, open=170.0, high=260.0, low=169.0, close=255.0)
+
+        async def _run():
+            with tempfile.TemporaryDirectory() as tmp_dir:
+                orch = IndicatorOrchestrator()
+                orch.outcome_tracker = SignalOutcomeTracker(db_path=os.path.join(tmp_dir, "sched_retry.db"))
+                orch._pending_batch_retry_seconds = 0.01
+                orch._bufs["BTC"] = {"1h": CircularBuffer(300, "BTC", "1h"), "4h": CircularBuffer(300, "BTC", "4h")}
+                for c in c_1h_hist:
+                    orch._bufs["BTC"]["1h"].push(c)
+                for c in c_4h_hist:
+                    orch._bufs["BTC"]["4h"].push(c)
+
+                state = {"cycle": 0, "resolved_at_t": False}
+
+                def fake_next_schedule(asset, now_ts=None):
+                    return 0.01, t_base, ["1h", "4h"]
+
+                orch._next_asset_schedule = fake_next_schedule
+
+                async def fake_fetch(asset, cfg, tf, limit=5, observed_at_utc=None):
+                    if tf == "1h":
+                        return [c_1h_t]
+                    state["cycle"] += 1
+                    # First 3 calls (initial + 2 retries) missing 4h at T -> deferred; 4th call (scheduler retry) arrives!
+                    if state["cycle"] <= 3:
+                        return [c_4h_hist[-1]]
+                    return [c_4h_t]
+
+                orch._fetch = fake_fetch
+                orig_proc = orch._process_asset_close
+
+                async def spy_proc(asset, due_tfs, target_close_ts=None, retry_delay_seconds=0.0, max_retries=2):
+                    res = await orig_proc(asset, due_tfs, target_close_ts=target_close_ts, retry_delay_seconds=0.0, max_retries=max_retries)
+                    if res and target_close_ts == t_base:
+                        state["resolved_at_t"] = True
+                        raise asyncio.CancelledError()
+                    if state["cycle"] > 10:
+                        raise AssertionError("Scheduler retry loop exceeded safety limit without resolving batch")
+                    return res
+
+                orch._process_asset_close = spy_proc
+                with self.assertRaises(asyncio.CancelledError):
+                    await orch._asset_scheduler_loop("BTC")
+
+                self.assertTrue(state["resolved_at_t"])
+                self.assertNotIn("BTC", orch._pending_simultaneous_batches)
+                self.assertEqual(orch._last_processed_close_ts[("BTC", "1h")], t_base)
+                self.assertEqual(orch._last_processed_close_ts[("BTC", "4h")], t_base)
+
+        asyncio.run(_run())
+
+    def test_major1_sqlite_error_isolated_per_stream_and_create_error_retries(self):
+        """Major 1: 1h SQLite write error does not block 4h; DB error on maybe_create_track rolls back checkpoint for retry."""
+        t0 = 1700006400
+        c_1h_hist = [Candle(ts=t0 - (59 - i) * 3600, open=100 + i, high=102 + i, low=99 + i, close=101 + i) for i in range(59)]
+        c_4h_hist = [Candle(ts=t0 - (59 - i) * 14400, open=100 + i * 2, high=104 + i * 2, low=98 + i * 2, close=102 + i * 2) for i in range(59)]
+
+        async def _run():
+            with tempfile.TemporaryDirectory() as tmp_dir:
+                orch = IndicatorOrchestrator()
+                tracker = SignalOutcomeTracker(db_path=os.path.join(tmp_dir, "iso.db"))
+                orch.outcome_tracker = tracker
+                orch._bufs["BTC"] = {"1h": CircularBuffer(300, "BTC", "1h"), "4h": CircularBuffer(300, "BTC", "4h")}
+                for c in c_1h_hist:
+                    orch._bufs["BTC"]["1h"].push(c)
+                for c in c_4h_hist:
+                    orch._bufs["BTC"]["4h"].push(c)
+
+                # Active track on BTC 1h ONLY (4h has no track yet)
+                adv_1h = TradeAdvice(action="BUY", confidence="Cao", confidence_score=4, entry_type="now", entry_price=150.0, stop_loss=140.0, take_profit_1=170.0)
+                tracker.maybe_create_track("BTC", "1h", adv_1h, candle_ts=t0 - 3600)
+
+                # Fail SQLite write ONLY for 1h -> 4h must still succeed and advance its checkpoint!
+                orig_status = tracker._save_track_status
+
+                def fail_1h_only(tr, insert_or_ignore=False):
+                    if tr.timeframe == "1h":
+                        return "error"
+                    return orig_status(tr, insert_or_ignore=insert_or_ignore)
+
+                tracker._save_track_status = fail_1h_only
+
+                async def fetch_both(asset, cfg, tf, limit=5, observed_at_utc=None):
+                    if tf == "1h":
+                        return [Candle(ts=t0, open=160, high=162, low=158, close=161)]
+                    return [Candle(ts=t0, open=220, high=225, low=218, close=223)]
+
+                orch._fetch = fetch_both
+                await orch._process_asset_close("BTC", ["1h", "4h"], target_close_ts=t0)
+                self.assertEqual(orch._last_processed_close_ts[("BTC", "4h")], t0)
+                self.assertNotEqual(orch._last_processed_close_ts.get(("BTC", "1h")), t0)
+
+                # Test maybe_create_track DB error vs duplicate distinction
+                tracker._save_track_status = lambda *a, **kw: "error"
+                adv_new = TradeAdvice(action="BUY", confidence="Cao", confidence_score=4, entry_type="now", entry_price=100.0, stop_loss=95.0, take_profit_1=110.0)
+                res_err = tracker.maybe_create_track("ETH", "1h", adv_new, candle_ts=t0)
+                self.assertIsNone(res_err)
+                self.assertEqual(tracker._stream_create_status[("ETH", "1h")], "error")
+
+                # Restore DB -> same candle now inserts cleanly
+                tracker._save_track_status = orig_status
+                res_ok = tracker.maybe_create_track("ETH", "1h", adv_new, candle_ts=t0)
+                self.assertIsNotNone(res_ok)
+                self.assertEqual(tracker._stream_create_status[("ETH", "1h")], "ok")
+
+        asyncio.run(_run())
+
+    def test_major2_and_3_open_first_intrabar_ordering_and_final_tp_full_weight(self):
+        """Major 2 & 3: Market fill evaluates SL on fill bar; open-gap past SL then TP is CLOSED_SL (not AMBIGUOUS); 1-TP & 2-TP allocate 100%."""
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tracker = SignalOutcomeTracker(db_path=os.path.join(tmp_dir, "m23.db"))
+
+            # 1. Market BUY fills at open=100, low=90 <= SL=95 on fill bar -> CLOSED_SL right on fill bar!
+            adv_m = TradeAdvice(action="BUY", confidence="Cao", confidence_score=4, entry_type="now", entry_price=100.0, stop_loss=95.0, take_profit_1=110.0)
+            tracker.maybe_create_track("MKT", "1h", adv_m, candle_ts=1000)
+            r_m = tracker.process_closed_candle("MKT", "1h", Candle(ts=4600, open=100.0, high=102.0, low=90.0, close=96.0))
+            self.assertEqual(r_m.status, TrackStatus.CLOSED_SL.value)
+            self.assertAlmostEqual(r_m.realized_r, -1.0, places=2)
+
+            # 2. Already-open BUY (entry=100, SL=95, TP1=105): next bar opens at 90 (below SL) then rallies to 106 (above TP1)
+            #    MUST be deterministic CLOSED_SL at 90 (-2.0R), NOT AMBIGUOUS!
+            adv_gap_b = TradeAdvice(action="BUY", confidence="Cao", confidence_score=4, entry_type="now", entry_price=100.0, stop_loss=95.0, take_profit_1=105.0)
+            tracker.maybe_create_track("GAPB", "1h", adv_gap_b, candle_ts=1000)
+            tracker.process_closed_candle("GAPB", "1h", Candle(ts=4600, open=100.0, high=101.0, low=99.0, close=100.0))
+            r_gb = tracker.process_closed_candle("GAPB", "1h", Candle(ts=8200, open=90.0, high=106.0, low=89.0, close=105.0))
+            self.assertEqual(r_gb.status, TrackStatus.CLOSED_SL.value)
+            self.assertAlmostEqual(r_gb.realized_r, -2.0, places=2)
+
+            # Symmetric SELL: entry=100, SL=105, TP1=95, next bar opens at 110 then drops to 94 -> CLOSED_SL (-2.0R)
+            adv_gap_s = TradeAdvice(action="SELL", confidence="Cao", confidence_score=4, entry_type="now", entry_price=100.0, stop_loss=105.0, take_profit_1=95.0)
+            tracker.maybe_create_track("GAPS", "1h", adv_gap_s, candle_ts=1000)
+            tracker.process_closed_candle("GAPS", "1h", Candle(ts=4600, open=100.0, high=101.0, low=99.0, close=100.0))
+            r_gs = tracker.process_closed_candle("GAPS", "1h", Candle(ts=8200, open=110.0, high=111.0, low=94.0, close=95.0))
+            self.assertEqual(r_gs.status, TrackStatus.CLOSED_SL.value)
+            self.assertAlmostEqual(r_gs.realized_r, -2.0, places=2)
+
+            # 3. 1-TP advice with default 40% close_pct -> hitting TP1 closes 100% at +2.0R (not +0.8R)
+            adv_1tp = TradeAdvice(action="BUY", confidence="Cao", confidence_score=4, entry_type="now", entry_price=100.0, stop_loss=95.0, take_profit_1=110.0)
+            tracker.maybe_create_track("TP1ONLY", "1h", adv_1tp, candle_ts=1000)
+            tracker.process_closed_candle("TP1ONLY", "1h", Candle(ts=4600, open=100.0, high=101.0, low=99.0, close=100.0))
+            r_1tp = tracker.process_closed_candle("TP1ONLY", "1h", Candle(ts=8200, open=101.0, high=111.0, low=100.0, close=110.0))
+            self.assertEqual(r_1tp.status, TrackStatus.CLOSED_TP3.value)
+            self.assertAlmostEqual(r_1tp.realized_r, 2.0, places=2)
+
+            # 4. 2-TP advice (40% + 35% fallback) -> final TP2 receives remaining 60%: 0.4*1.0R + 0.6*2.0R = 1.6R
+            adv_2tp = TradeAdvice(action="BUY", confidence="Cao", confidence_score=4, entry_type="now", entry_price=100.0, stop_loss=95.0, take_profit_1=105.0, take_profit_2=110.0)
+            tracker.maybe_create_track("TP2ONLY", "1h", adv_2tp, candle_ts=1000)
+            tracker.process_closed_candle("TP2ONLY", "1h", Candle(ts=4600, open=100.0, high=101.0, low=99.0, close=100.0))
+            r_2tp = tracker.process_closed_candle("TP2ONLY", "1h", Candle(ts=8200, open=101.0, high=111.0, low=100.0, close=110.0))
+            self.assertEqual(r_2tp.status, TrackStatus.CLOSED_TP3.value)
+            self.assertAlmostEqual(r_2tp.realized_r, 1.6, places=2)
+
+    def test_major4_discord_http_400_plain_token_never_leaks_in_logs(self):
+        """Major 4: Even if HTTP 400 echoes bare Discord webhook token in plain text, it NEVER appears in logs."""
+        import io
+        import logging
+        from aiohttp import web
+        from aiohttp.test_utils import TestServer
+        from engine import DiscordNotifier, logger, RedactingLogFilter
+
+        BARE_TOKEN = "BareDiscordSecretToken_XYZ987654321"
+        log_buf = io.StringIO()
+        h = logging.StreamHandler(log_buf)
+        h.addFilter(RedactingLogFilter())
+        logger.addHandler(h)
+
+        async def _run():
+            async def h_400(request: web.Request) -> web.Response:
+                return web.Response(status=400, text=f"Invalid webhook token {BARE_TOKEN}")
+
+            app = web.Application()
+            app.router.add_post(f"/api/webhooks/123456/{BARE_TOKEN}", h_400)
+            srv = TestServer(app)
+            await srv.start_server()
+            try:
+                dn = DiscordNotifier(
+                    f"http://127.0.0.1:{srv.port}/api/webhooks/123456/{BARE_TOKEN}",
+                    allow_loopback_for_test=True,
+                )
+                ok = await dn.send("hello", retries=1)
+                self.assertFalse(ok)
+                await dn.close()
+                # Also verify rejected invalid URL does not log bare token
+                dn_bad = DiscordNotifier(f"https://evil.example.com/api/webhooks/123/{BARE_TOKEN}")
+                self.assertFalse(dn_bad.is_enabled)
+            finally:
+                await srv.close()
+
+        try:
+            asyncio.run(_run())
+            logged = log_buf.getvalue()
+            self.assertNotIn(BARE_TOKEN, logged)
+            self.assertIn("HTTP 400", logged)
+        finally:
+            logger.removeHandler(h)
 
 
 if __name__ == "__main__":

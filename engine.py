@@ -457,16 +457,26 @@ def redact(value: Any) -> str:
     text = _RE_BEARER.sub(r"\1****", text)
     text = _RE_CHAT_ID.sub(r"\1****", text)
 
+    raw_discord_urls = (
+        str(CONFIG.get("discord_webhook_url") or ""),
+        os.environ.get("DISCORD_WEBHOOK_URL", ""),
+    )
+    discord_tokens: list[str] = []
+    for raw_du in raw_discord_urls:
+        m_du = _RE_DISCORD_WEBHOOK.search(raw_du or "")
+        if m_du and m_du.group(2):
+            discord_tokens.append(m_du.group(2))
+
     dynamic_secrets = (
         _get_admin_token(),
         str(CONFIG.get("twelvedata_api_key") or ""),
         str(CONFIG.get("telegram_bot_token") or ""),
         str(CONFIG.get("telegram_chat_id") or ""),
-        str(CONFIG.get("discord_webhook_url") or ""),
+        *raw_discord_urls,
+        *discord_tokens,
         os.environ.get("TWELVE_API_KEY", ""),
         os.environ.get("TG_BOT_TOKEN", ""),
         os.environ.get("TG_CHAT_ID", ""),
-        os.environ.get("DISCORD_WEBHOOK_URL", ""),
     )
     for raw_sec in dynamic_secrets:
         sec = (raw_sec or "").strip()
@@ -2109,6 +2119,8 @@ class SignalOutcomeTracker:
         self._cached_metrics_ts: float = 0.0
         self._last_write_failed: bool = False
         self.last_backfill_ok: bool = True
+        self._stream_write_failed: dict[tuple[str, str], bool] = {}
+        self._stream_create_status: dict[tuple[str, str], str] = {}
         self._init_db()
         self._load_active_tracks()
 
@@ -2457,8 +2469,11 @@ class SignalOutcomeTracker:
         except Exception as exc:
             logger.error(f"[Tracker] Failed to load active tracks: {exc}")
 
-    def _save_track(self, track: SignalTrack, insert_or_ignore: bool = False) -> bool:
-        """Upsert (or INSERT OR IGNORE on creation) a track record into SQLite. Returns True if written."""
+    def _save_track_status(self, track: SignalTrack, insert_or_ignore: bool = False) -> str:
+        """
+        Upsert (or INSERT OR IGNORE on creation) a track record into SQLite.
+        Returns explicit status: 'ok', 'duplicate', or 'error'.
+        """
         try:
             tp1 = track.tp_levels[0]["price"] if len(track.tp_levels) > 0 else None
             tp2 = track.tp_levels[1]["price"] if len(track.tp_levels) > 1 else None
@@ -2493,7 +2508,7 @@ class SignalOutcomeTracker:
                     """, params)
                     inserted = cursor.rowcount > 0
                     conn.commit()
-                    return inserted
+                    return "ok" if inserted else "duplicate"
 
                 cursor.execute("""
                     INSERT INTO signal_tracks (
@@ -2526,13 +2541,17 @@ class SignalOutcomeTracker:
                         optimistic_r = excluded.optimistic_r;
                 """, params)
                 conn.commit()
-                return True
+                return "ok"
         except sqlite3.Error as e:
             logger.error(f"[Tracker] Database write error (SQLite): {e}", exc_info=True)
-            return False
+            return "error"
         except Exception as exc:
             logger.error(f"[Tracker] Database write error for track {track.track_id}: {exc}", exc_info=True)
-            return False
+            return "error"
+
+    def _save_track(self, track: SignalTrack, insert_or_ignore: bool = False) -> bool:
+        """Upsert (or INSERT OR IGNORE on creation) a track record into SQLite. Returns True if written."""
+        return self._save_track_status(track, insert_or_ignore=insert_or_ignore) == "ok"
 
     def _trim_database_if_needed(self) -> None:
         """Keep database bounded within TRACKER_MAX_HISTORY_RECORDS and TRACKER_MAX_DB_SIZE_MB."""
@@ -2714,13 +2733,24 @@ class SignalOutcomeTracker:
         )
 
         # D5: INSERT OR IGNORE with UNIQUE(asset, timeframe, signal_candle_ts) prevents duplicate tracks on same candle/restart
-        inserted = self._save_track(track, insert_or_ignore=True)
-        if not inserted:
+        # Distinguish 'ok', 'duplicate', and 'error' so DB write failures can be retried on next poll.
+        save_status = self._save_track_status(track, insert_or_ignore=True)
+        self._stream_create_status[(asset, timeframe)] = save_status
+        if save_status == "duplicate":
+            self._stream_write_failed[(asset, timeframe)] = False
             logger.info(
                 f"[Tracker] Duplicate track ignored for [{asset} {timeframe}] signal_candle_ts={int(candle_ts)}"
             )
             return None
+        if save_status == "error":
+            self._last_write_failed = True
+            self._stream_write_failed[(asset, timeframe)] = True
+            logger.error(
+                f"[Tracker] Failed to persist new track for [{asset} {timeframe}] signal_candle_ts={int(candle_ts)}"
+            )
+            return None
 
+        self._stream_write_failed[(asset, timeframe)] = False
         stream_key = f"{asset}_{timeframe}"
         self._active_tracks[stream_key] = track
         self._cached_metrics = None  # invalidate metrics cache
@@ -2786,8 +2816,11 @@ class SignalOutcomeTracker:
     ) -> Optional[SignalTrack]:
         """
         Evaluate existing track on candle close.
-        Executes strict anti-look-ahead bias policies.
+        Executes strict open-first intrabar ordering and anti-look-ahead bias for intrabar limit fills.
         """
+        self._last_write_failed = False
+        self._stream_write_failed[(asset, timeframe)] = False
+
         enabled_tfs = self.config.get("TRACKER_ENABLED_TIMEFRAMES", ["1h", "4h"])
         if timeframe not in enabled_tfs:
             return None
@@ -2806,7 +2839,6 @@ class SignalOutcomeTracker:
         if int(candle.ts) <= int(last_eval):
             return track
 
-        self._last_write_failed = False
         # Snapshot pre-bar state so SQLite write failure rolls back cleanly without advancing checkpoint
         prev_state = dict(track.__dict__)
 
@@ -2815,16 +2847,19 @@ class SignalOutcomeTracker:
                 if not self._finish_track(track):
                     track.__dict__.update(prev_state)
                     self._last_write_failed = True
+                    self._stream_write_failed[(asset, timeframe)] = True
                     return None
                 return track
             if not self._save_track(track):
                 track.__dict__.update(prev_state)
                 self._last_write_failed = True
+                self._stream_write_failed[(asset, timeframe)] = True
                 return None
             return track
 
         track.last_evaluated_candle_ts = int(candle.ts)
         leverage = self.config.get("TRACKER_DEFAULT_LEVERAGE", 5)
+        filled_at_open_this_bar = False
 
         # ---------------------------------------------------------------------
         # 1. Track is in PENDING_ENTRY
@@ -2850,17 +2885,20 @@ class SignalOutcomeTracker:
                 # Market order fills at next closed candle's open
                 actual_entry = float(candle.open)
                 filled = True
+                filled_at_open_this_bar = True
             elif track.entry_type == "wait_pullback":
                 # Limit order fill with favorable gap pricing
                 if track.direction == "BUY" and candle.low <= track.planned_entry:
                     filled = True
                     actual_entry = min(track.planned_entry, float(candle.open))
+                    filled_at_open_this_bar = float(candle.open) <= track.planned_entry
                 elif track.direction == "SELL" and candle.high >= track.planned_entry:
                     filled = True
                     actual_entry = max(track.planned_entry, float(candle.open))
+                    filled_at_open_this_bar = float(candle.open) >= track.planned_entry
 
             if filled:
-                # D3/D4: Handle gap through SL immediately at fill open (prevents inverted risk_unit & false positive R)
+                # D3/D4: Handle gap through SL immediately at fill open
                 gap_through_sl = (
                     (track.direction == "BUY" and float(candle.open) <= track.stop_loss)
                     or (track.direction == "SELL" and float(candle.open) >= track.stop_loss)
@@ -2869,8 +2907,6 @@ class SignalOutcomeTracker:
                     planned_risk = max(abs(track.planned_entry - track.stop_loss), 1e-6)
                     fill_price = float(actual_entry)
                     gap_exit = float(candle.open)
-                    # D3/D4: Compute realized R & margin PnL strictly from (actual_entry -> gap_exit)
-                    # using planned_risk as the R denominator when SL is on the wrong side after open gap.
                     gap_r = (
                         (gap_exit - fill_price) / planned_risk
                         if track.direction == "BUY"
@@ -2900,27 +2936,33 @@ class SignalOutcomeTracker:
                 open_candles = self.config.get("TRACK_OPEN_EXPIRY_CANDLES", {}).get(timeframe, default_open)
                 track.expiry_at_ts = int(candle.ts + open_candles * tf_sec)
                 track.result_note = f"Đã khớp Entry tại {track.actual_entry:.4f}. Bắt đầu theo dõi TP/SL."
-                res = _commit_or_rollback(finish=False)
-                if res is not None:
-                    logger.info(f"[Tracker] Track {track.track_id[:8]} filled Entry @ {track.actual_entry}")
-                # ANTI-LOOK-AHEAD BIAS: Do NOT evaluate intrabar TP/SL on the same candle that filled Entry!
-                return res
 
-            # D3: Expire pending track based on actual closed trading candles elapsed
-            pending_limit = self.config.get("TRACK_PENDING_EXPIRY_CANDLES", {}).get(timeframe, 5)
-            if track.pending_bars_elapsed >= pending_limit:
-                track.status = TrackStatus.EXPIRED.value
-                track.closed_at_ts = int(candle.ts)
-                track.result_note = "Lệnh chờ hết hạn theo dõi do không khớp Entry trong số nến quy định."
-                return _commit_or_rollback(finish=True)
+                if not filled_at_open_this_bar:
+                    # Pure intrabar limit fill: intrabar sequence after fill is unknown -> defer TP/SL to next bar
+                    res = _commit_or_rollback(finish=False)
+                    if res is not None:
+                        logger.info(f"[Tracker] Track {track.track_id[:8]} filled Entry @ {track.actual_entry}")
+                    return res
+                # Market or gap-open limit fill happened deterministically at candle.open ->
+                # evaluate intrabar SL/TP on this fill bar immediately in Section 2 below!
 
-            return _commit_or_rollback(finish=False)
+            else:
+                # D3: Expire pending track based on actual closed trading candles elapsed
+                pending_limit = self.config.get("TRACK_PENDING_EXPIRY_CANDLES", {}).get(timeframe, 5)
+                if track.pending_bars_elapsed >= pending_limit:
+                    track.status = TrackStatus.EXPIRED.value
+                    track.closed_at_ts = int(candle.ts)
+                    track.result_note = "Lệnh chờ hết hạn theo dõi do không khớp Entry trong số nến quy định."
+                    return _commit_or_rollback(finish=True)
+
+                return _commit_or_rollback(finish=False)
 
         # ---------------------------------------------------------------------
         # 2. Track is OPEN, PARTIAL_TP1, or PARTIAL_TP2
         # ---------------------------------------------------------------------
         if track.status in (TrackStatus.OPEN.value, TrackStatus.PARTIAL_TP1.value, TrackStatus.PARTIAL_TP2.value):
-            track.open_bars_elapsed += 1
+            if not filled_at_open_this_bar:
+                track.open_bars_elapsed += 1
 
             # Evaluate TP / SL BEFORE expiry (D3/V3: on the 72nd/18th bar, SL/TP takes precedence over expiry)
             risk_unit = abs(track.actual_entry - track.stop_loss)
@@ -2937,6 +2979,44 @@ class SignalOutcomeTracker:
             tp1_p = track.tp_levels[0]["price"] if len(track.tp_levels) > 0 else None
             tp2_p = track.tp_levels[1]["price"] if len(track.tp_levels) > 1 else None
             tp3_p = track.tp_levels[2]["price"] if len(track.tp_levels) > 2 else None
+
+            # D3/T3: Effective TP weights — final configured TP tier always closes 100% of remaining position
+            raw_pct1 = _normalize_pct(track.tp_levels[0].get("close_pct", 0.40)) if len(track.tp_levels) > 0 else 1.0
+            raw_pct2 = _normalize_pct(track.tp_levels[1].get("close_pct", 0.35)) if len(track.tp_levels) > 1 else 0.0
+            if len(track.tp_levels) <= 1:
+                pct1, pct2, pct3 = 1.0, 0.0, 0.0
+            elif len(track.tp_levels) == 2:
+                pct1 = min(1.0, max(0.0, raw_pct1))
+                pct2 = max(0.0, 1.0 - pct1)
+                pct3 = 0.0
+            else:
+                pct1 = min(1.0, max(0.0, raw_pct1))
+                pct2 = min(max(0.0, 1.0 - pct1), max(0.0, raw_pct2))
+                pct3 = max(0.0, 1.0 - pct1 - pct2)
+
+            if track.status == TrackStatus.OPEN.value:
+                rem_frac = 1.0
+            elif track.status == TrackStatus.PARTIAL_TP1.value:
+                rem_frac = max(0.0, 1.0 - pct1)
+            else:
+                rem_frac = max(0.0, 1.0 - pct1 - pct2)
+
+            # D3/D4: Evaluate events at candle.open BEFORE intrabar high/low!
+            # If candle.open gaps past SL on an already-open position, stop-out happens deterministically at open (NOT ambiguous).
+            open_breached_sl = (
+                (track.direction == "BUY" and float(candle.open) <= track.stop_loss)
+                or (track.direction == "SELL" and float(candle.open) >= track.stop_loss)
+            )
+            if open_breached_sl:
+                sl_open_exit = float(candle.open)
+                sl_r = r_at_exit(sl_open_exit)
+                track.sl_hit_at_ts = int(candle.ts)
+                track.closed_at_ts = int(candle.ts)
+                track.status = TrackStatus.CLOSED_SL.value
+                track.realized_r += sl_r * rem_frac
+                track.realized_margin_pnl_pct += margin_pnl_at_exit(sl_open_exit) * rem_frac
+                track.result_note = f"Gap mở cửa xuyên Stop Loss tại {sl_open_exit:.4f} ({track.realized_r:.2f}R)."
+                return _commit_or_rollback(finish=True)
 
             if track.direction == "BUY":
                 sl_hit = candle.low <= track.stop_loss
@@ -2960,24 +3040,12 @@ class SignalOutcomeTracker:
             elif track.status == TrackStatus.PARTIAL_TP2.value:
                 next_tp_hit = tp3_hit
 
-            pct1 = _normalize_pct(track.tp_levels[0].get("close_pct", 0.40)) if len(track.tp_levels) > 0 else 0.40
-            pct2 = _normalize_pct(track.tp_levels[1].get("close_pct", 0.35)) if len(track.tp_levels) > 1 else 0.35
-            pct3 = _normalize_pct(track.tp_levels[2].get("close_pct", 0.25)) if len(track.tp_levels) > 2 else 0.25
-
-            # Ambiguous Candle check: Both SL and next Target TP breached in the same candle
+            # Ambiguous Candle check: Both SL and next Target TP breached intrabar (neither at open)
             if sl_hit and next_tp_hit:
                 track.same_bar_ambiguous = 1
-                if track.status == TrackStatus.OPEN.value:
-                    rem_frac = 1.0
-                elif track.status == TrackStatus.PARTIAL_TP1.value:
-                    rem_frac = max(0.0, 1.0 - pct1)
-                else:
-                    rem_frac = max(0.0, 1.0 - pct1 - pct2)
-
-                # Conservative (SL-first with gap)
                 cons_r = track.realized_r + r_at_exit(sl_exit_price) * rem_frac
 
-                # Optimistic (TP-first, then remaining hits SL if position not fully closed)
+                # Optimistic (TP-first using exact effective weights, then remaining hits SL if not fully closed)
                 opt_r = track.realized_r
                 opt_rem = rem_frac
                 if track.status == TrackStatus.OPEN.value and tp1_hit and tp1_p is not None:
@@ -2994,7 +3062,6 @@ class SignalOutcomeTracker:
 
                 track.conservative_r = round(cons_r, 4)
                 track.optimistic_r = round(opt_r, 4)
-                # Default conservative handling (SL-first)
                 track.realized_r = track.conservative_r
                 track.realized_margin_pnl_pct += margin_pnl_at_exit(sl_exit_price) * rem_frac
                 track.status = TrackStatus.AMBIGUOUS.value
@@ -3111,18 +3178,19 @@ class SignalOutcomeTracker:
                     return _commit_or_rollback(finish=True)
 
             # D3: Check expiry ONLY if neither SL nor TP was hit on this bar
-            default_open = 72 if timeframe == "1h" else 18
-            open_limit = self.config.get("TRACK_OPEN_EXPIRY_CANDLES", {}).get(timeframe, default_open)
-            if track.open_bars_elapsed >= open_limit:
-                self._close_remaining_at_price(
-                    track,
-                    candle.close,
-                    leverage,
-                    candle.ts,
-                    "Lệnh hết thời hạn theo dõi, đóng mô phỏng tại giá đóng cửa hiện tại.",
-                )
-                track.status = TrackStatus.EXPIRED.value
-                return _commit_or_rollback(finish=True)
+            if not filled_at_open_this_bar:
+                default_open = 72 if timeframe == "1h" else 18
+                open_limit = self.config.get("TRACK_OPEN_EXPIRY_CANDLES", {}).get(timeframe, default_open)
+                if track.open_bars_elapsed >= open_limit:
+                    self._close_remaining_at_price(
+                        track,
+                        candle.close,
+                        leverage,
+                        candle.ts,
+                        "Lệnh hết thời hạn theo dõi, đóng mô phỏng tại giá đóng cửa hiện tại.",
+                    )
+                    track.status = TrackStatus.EXPIRED.value
+                    return _commit_or_rollback(finish=True)
 
             return _commit_or_rollback(finish=False)
 
@@ -3663,7 +3731,7 @@ class DiscordNotifier:
     def update_config(self, webhook_url: str) -> None:
         clean = (webhook_url or "").strip()
         if clean and not _is_valid_discord_webhook_url(clean, allow_loopback_for_test=self._allow_loopback_for_test):
-            logger.warning(f"Rejected invalid Discord Webhook URL: {redact(clean)}")
+            logger.warning("Rejected invalid Discord Webhook URL (invalid scheme, host, port, or path format).")
             self._webhook_url = ""
             self._is_enabled = False
             return
@@ -3717,12 +3785,11 @@ class DiscordNotifier:
                             await asyncio.sleep(retry_after)
                             continue
                         return False
-                    body_preview = redact((await resp.text())[:200])
-                    logger.warning(f"Discord Webhook HTTP {resp.status}: {body_preview}")
+                    logger.warning(f"Discord Webhook HTTP {resp.status} delivery failed.")
             except asyncio.TimeoutError:
                 logger.warning(f"Discord Webhook attempt {attempt + 1} timed out after {self._timeout_seconds}s")
             except Exception as exc:
-                logger.warning(f"Discord Webhook attempt {attempt + 1} failed: {redact(exc)}")
+                logger.warning(f"Discord Webhook attempt {attempt + 1} failed ({type(exc).__name__}).")
             if attempt + 1 < retries:
                 await asyncio.sleep(min(2 ** attempt, 4))
         return False
@@ -7150,6 +7217,7 @@ class IndicatorOrchestrator:
         self._recent_signals_by_stream: dict[tuple[str, str], deque[dict]] = {}
         self._last_processed_close_ts: dict[tuple[str, str], int]   = {}
         self._pending_simultaneous_batches: dict[str, tuple[int, list[str]]] = {}
+        self._pending_batch_retry_seconds: float = 5.0
         self._latest_advice:           dict[str, dict[str, TradeAdvice]] = {}
         self.outcome_tracker:          Optional[SignalOutcomeTracker] = SignalOutcomeTracker(
             db_path=CONFIG.get("TRACKER_DB_PATH", os.path.join(BASE_DIR, "data", "signal_tracker.db")),
@@ -7303,11 +7371,10 @@ class IndicatorOrchestrator:
                 if len(buf) > 0:
                     ind = _compute_indicators_with_zone(buf)
                     self._latest_indicators.setdefault(asset, {})[tf] = ind
-                    self._last_processed_close_ts[(asset, tf)] = int(buf.latest.ts)
                 await asyncio.sleep(1)   # respect rate limits during init
 
         # D1/D2: Backfill any missed closed candles for active tracks BEFORE creating new tracks
-        # Never fire RuleEngine notifications on historical startup candles.
+        # Only set _last_processed_close_ts after backfill and track persistence succeed.
         enabled_tfs = CONFIG.get("TRACKER_ENABLED_TIMEFRAMES", ["1h", "4h"])
         for a, cfg_a in CONFIG["assets"].items():
             if not cfg_a.get("enabled", True):
@@ -7320,6 +7387,7 @@ class IndicatorOrchestrator:
                     backfill_ok = self.outcome_tracker.last_backfill_ok
 
                 ind_snap = self._latest_indicators.get(a, {}).get(t)
+                create_err = False
                 if ind_snap:
                     last_c = buf_init.latest if buf_init else None
                     dec_ts = int(last_c.ts) if last_c else None
@@ -7334,6 +7402,9 @@ class IndicatorOrchestrator:
                                 advice=init_adv,
                                 candle_ts=int(last_c.ts),
                             )
+                            create_err = self.outcome_tracker._stream_create_status.get((a, t)) == "error"
+                if buf_init and buf_init.latest and backfill_ok and not create_err:
+                    self._last_processed_close_ts[(a, t)] = int(buf_init.latest.ts)
 
     async def reload_asset_buffers(self, asset_names: list[str]) -> None:
         """Fetch historical candles and compute indicators for specific assets in background."""
@@ -7444,13 +7515,20 @@ class IndicatorOrchestrator:
         prev_last_proc_map: dict[str, int] = {}
 
         # Phase 1: Fetch all due timeframes concurrently (with retry if target_close_ts is delayed)
+        is_simul_batch = (target_close_ts is not None and len(due_tfs) > 1)
+
         async def _fetch_one(tf: str) -> tuple[str, list[Candle]]:
             self._process_timeframe(asset, tf)
             lim = self._compute_fetch_limit(asset, tf, obs_ts)
             candles = await self._fetch(asset, cfg, tf, limit=lim, observed_at_utc=obs_ts)
             if target_close_ts is not None:
                 for _ in range(max(0, int(max_retries))):
-                    if any(int(c.ts) >= int(target_close_ts) for c in candles):
+                    ready = (
+                        any(int(c.ts) == int(target_close_ts) for c in candles)
+                        if is_simul_batch
+                        else any(int(c.ts) >= int(target_close_ts) for c in candles)
+                    )
+                    if ready:
                         break
                     if retry_delay_seconds > 0:
                         await asyncio.sleep(retry_delay_seconds)
@@ -7459,11 +7537,11 @@ class IndicatorOrchestrator:
 
         fetched_pairs = await asyncio.gather(*[_fetch_one(tf) for tf in due_tfs])
 
-        # WP-3: Hold simultaneous multi-TF batch if any due timeframe still missed target_close_ts
-        if target_close_ts is not None and len(due_tfs) > 1:
+        # WP-3: Hold simultaneous multi-TF batch until EXACT target_close_ts bar is present in every due timeframe
+        if is_simul_batch:
             missing_tfs = [
                 tf for tf, candles in fetched_pairs
-                if not any(int(c.ts) >= int(target_close_ts) for c in candles)
+                if not any(int(c.ts) == int(target_close_ts) for c in candles)
             ]
             if missing_tfs:
                 self._pending_simultaneous_batches[asset] = (int(target_close_ts), list(due_tfs))
@@ -7491,14 +7569,39 @@ class IndicatorOrchestrator:
 
             ordered = sorted(candles, key=lambda x: int(x.ts))
             closed_valid = [c for c in ordered if int(c.ts) <= obs_ts]
-            for c in closed_valid:
-                buf.push(c)
 
-            new_closed = [c for c in closed_valid if int(c.ts) > last_proc]
+            # D1/D2: Gap detection on 24/7 continuous candle grids (Binance) before advancing buffer/checkpoint.
+            # If a newer bar (e.g. T+3h) arrives before an earlier missing bar (T+2h), defer until T+2h arrives.
+            if cfg.get("source") == "binance" and last_proc > 0:
+                tf_sec = TF_SECONDS.get(tf, 3600)
+                contiguous_new: list[Candle] = []
+                expected_ts = last_proc + tf_sec
+                for c in closed_valid:
+                    c_ts = int(c.ts)
+                    if c_ts <= last_proc:
+                        buf.push(c)
+                        continue
+                    if c_ts == expected_ts:
+                        contiguous_new.append(c)
+                        expected_ts += tf_sec
+                    elif c_ts > expected_ts:
+                        logger.warning(
+                            f"[{asset} {tf}] Missing intermediate candle ts={expected_ts} before ts={c_ts}; "
+                            f"deferring newer bars to prevent skipping SL/TP."
+                        )
+                        break
+                for c in contiguous_new:
+                    buf.push(c)
+                new_closed = contiguous_new
+            else:
+                for c in closed_valid:
+                    buf.push(c)
+                new_closed = [c for c in closed_valid if int(c.ts) > last_proc]
+
             if new_closed:
-                latest = new_closed[-1]
-                self._last_processed_close_ts[(asset, tf)] = int(latest.ts)
-                ind = _compute_indicators_with_zone(buf)
+                eval_ts = int(target_close_ts) if (is_simul_batch and any(int(c.ts) == int(target_close_ts) for c in new_closed)) else int(new_closed[-1].ts)
+                self._last_processed_close_ts[(asset, tf)] = int(new_closed[-1].ts)
+                ind = _compute_indicators_as_of(buf, eval_ts) or _compute_indicators_with_zone(buf)
                 self._latest_indicators.setdefault(asset, {})[tf] = ind
                 updated_tfs[tf] = new_closed
             else:
@@ -7513,16 +7616,21 @@ class IndicatorOrchestrator:
             if tf not in updated_tfs:
                 continue
             new_closed = updated_tfs[tf]
+            eval_candle = (
+                next((c for c in new_closed if int(c.ts) == int(target_close_ts)), new_closed[-1])
+                if is_simul_batch
+                else new_closed[-1]
+            )
             latest = new_closed[-1]
             buf = self._bufs[asset][tf]
             ind = self._latest_indicators[asset][tf]
 
             rsi = f"{ind['rsi']:.1f}" if ind.get("rsi") is not None else "N/A"
             atr = f"{ind['atr']:.4f}" if ind.get("atr") is not None else "N/A"
-            logger.info(f"[{asset} {tf}] close={latest.close:.4f} RSI={rsi} ATR={atr}")
+            logger.info(f"[{asset} {tf}] close={eval_candle.close:.4f} RSI={rsi} ATR={atr}")
             stream_q = self._recent_signals_by_stream.setdefault((asset, tf), deque(maxlen=50))
             for sig in self._rules.evaluate(ind):
-                sig.ts = int(latest.ts)
+                sig.ts = int(eval_candle.ts)
                 logger.info(f"  >> {sig.signal_type}")
                 sig_dict = sig.to_dict()
                 self._recent_signals.appendleft(sig_dict)
@@ -7532,7 +7640,7 @@ class IndicatorOrchestrator:
                 elif self._tg is not None:
                     asyncio.create_task(self._tg.dispatch_signal(sig))
 
-            advice = self._compute_advice_for_asset(asset, tf, ind, decision_ts_utc=int(latest.ts))
+            advice = self._compute_advice_for_asset(asset, tf, ind, decision_ts_utc=int(eval_candle.ts))
             results[tf] = advice
 
             if self.outcome_tracker and tf in enabled_tfs:
@@ -7541,7 +7649,6 @@ class IndicatorOrchestrator:
                 if prior_bars:
                     self.outcome_tracker.backfill_active_tracks(asset, tf, prior_bars)
                     if not self.outcome_tracker.last_backfill_ok:
-                        # Roll back stream checkpoint so next poll retries the failed backfill bar before latest
                         self._last_processed_close_ts[(asset, tf)] = prev_last_proc_map.get(tf, 0)
                         continue
                 self.outcome_tracker.process_closed_candle(
@@ -7550,7 +7657,7 @@ class IndicatorOrchestrator:
                     candle=latest,
                     latest_advice=advice,
                 )
-                if self.outcome_tracker._last_write_failed:
+                if self.outcome_tracker._stream_write_failed.get((asset, tf), False):
                     self._last_processed_close_ts[(asset, tf)] = prev_last_proc_map.get(tf, 0)
                     continue
                 if advice:
@@ -7558,8 +7665,11 @@ class IndicatorOrchestrator:
                         asset=asset,
                         timeframe=tf,
                         advice=advice,
-                        candle_ts=int(latest.ts),
+                        candle_ts=int(eval_candle.ts),
                     )
+                    if self.outcome_tracker._stream_create_status.get((asset, tf)) == "error":
+                        self._last_processed_close_ts[(asset, tf)] = prev_last_proc_map.get(tf, 0)
+                        continue
         return results
 
     # ------------------------------------------------------------- per-candle
@@ -7602,18 +7712,24 @@ class IndicatorOrchestrator:
         return wait_min, next_close_ts, due
 
     async def _asset_scheduler_loop(self, asset: str) -> None:
-        """Synchronized per-asset scheduler grouping simultaneous timeframe closes (1h + 4h)."""
+        """Synchronized per-asset scheduler grouping simultaneous timeframe closes (1h + 4h) and retrying deferred batches."""
         logger.info(f"Synchronized scheduler loop started for {asset}")
         while True:
-            wait, target_close_ts, due_tfs = self._next_asset_schedule(asset)
-            logger.debug(f"[{asset}] sleep {wait:.1f}s for due_tfs={due_tfs} close_ts={target_close_ts}")
+            pending = self._pending_simultaneous_batches.get(asset)
+            if pending is not None:
+                target_close_ts, due_tfs = pending
+                wait = float(getattr(self, "_pending_batch_retry_seconds", 5.0))
+                logger.debug(f"[{asset}] retrying deferred batch due_tfs={due_tfs} close_ts={target_close_ts} after {wait:.1f}s")
+            else:
+                wait, target_close_ts, due_tfs = self._next_asset_schedule(asset)
+                logger.debug(f"[{asset}] sleep {wait:.1f}s for due_tfs={due_tfs} close_ts={target_close_ts}")
             await asyncio.sleep(wait)
             try:
                 await self._process_asset_close(
                     asset,
                     due_tfs,
                     target_close_ts=target_close_ts,
-                    retry_delay_seconds=3.0,
+                    retry_delay_seconds=3.0 if wait >= 1.0 else 0.0,
                 )
             except Exception as exc:
                 logger.error(f"[{asset}] scheduler loop error: {exc}", exc_info=True)
