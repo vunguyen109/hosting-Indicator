@@ -2861,7 +2861,8 @@ class SignalOutcomeTracker:
 
         track.last_evaluated_candle_ts = int(candle.ts)
         leverage = self.config.get("TRACKER_DEFAULT_LEVERAGE", 5)
-        filled_at_open_this_bar = False
+        is_fill_bar = False
+        position_existed_at_open = True
 
         # ---------------------------------------------------------------------
         # 1. Track is in PENDING_ENTRY
@@ -2882,22 +2883,23 @@ class SignalOutcomeTracker:
             # D4: Fill model for pending -> open
             filled = False
             actual_entry = track.planned_entry
+            filled_at_open = False
 
             if track.entry_type == "now":
                 # Market order fills at next closed candle's open
                 actual_entry = float(candle.open)
                 filled = True
-                filled_at_open_this_bar = True
+                filled_at_open = True
             elif track.entry_type == "wait_pullback":
                 # Limit order fill with favorable gap pricing
                 if track.direction == "BUY" and candle.low <= track.planned_entry:
                     filled = True
                     actual_entry = min(track.planned_entry, float(candle.open))
-                    filled_at_open_this_bar = float(candle.open) <= track.planned_entry
+                    filled_at_open = float(candle.open) <= track.planned_entry
                 elif track.direction == "SELL" and candle.high >= track.planned_entry:
                     filled = True
                     actual_entry = max(track.planned_entry, float(candle.open))
-                    filled_at_open_this_bar = float(candle.open) >= track.planned_entry
+                    filled_at_open = float(candle.open) >= track.planned_entry
 
             if filled:
                 # D3/D4: Handle gap through SL immediately at fill open
@@ -2939,12 +2941,16 @@ class SignalOutcomeTracker:
                 track.expiry_at_ts = int(candle.ts + open_candles * tf_sec)
                 track.result_note = f"Đã khớp Entry tại {track.actual_entry:.4f}. Bắt đầu theo dõi TP/SL."
 
-                if not filled_at_open_this_bar:
+                is_fill_bar = True
+                position_existed_at_open = filled_at_open
+
+                if not filled_at_open:
                     # Pure intrabar limit fill:
-                    # - If SL on the same side of planned_entry is breached (e.g. BUY open=102 -> entry=100 -> low=94 <= SL=95):
-                    #   * without TP1 hit -> deterministic CLOSED_SL on this bar (fall through to Section 2)
-                    #   * with TP1 also hit -> genuine intrabar ambiguity -> AMBIGUOUS (fall through to Section 2)
-                    # - If SL is NOT breached (e.g. BUY open=102, low=99, high=120): high may have occurred before fill -> stay OPEN
+                    # - Position did NOT exist at candle.open, so open_tp / open_sl MUST NOT apply!
+                    # - If SL on same side is breached (e.g. BUY open=102 -> entry=100 -> low=94 <= SL=95):
+                    #   * without TP1 hit -> deterministic CLOSED_SL
+                    #   * with TP1 also breached -> AMBIGUOUS (conservative SL-first / optimistic TP-first)
+                    # - If SL is NOT breached -> defer TP to next bar (anti-look-ahead bias)
                     sl_breached_after_limit = (
                         (track.direction == "BUY" and candle.low <= track.stop_loss)
                         or (track.direction == "SELL" and candle.high >= track.stop_loss)
@@ -2954,9 +2960,6 @@ class SignalOutcomeTracker:
                         if res is not None:
                             logger.info(f"[Tracker] Track {track.track_id[:8]} filled Entry @ {track.actual_entry}")
                         return res
-                    filled_at_open_this_bar = True  # reuse flag so open_bars_elapsed stays 0 while Section 2 evaluates SL/AMBIGUOUS
-                # Market / gap-open limit fill (or same-side SL breach after intrabar limit fill) -> evaluate in Section 2!
-
             else:
                 # D3: Expire pending track based on actual closed trading candles elapsed
                 pending_limit = self.config.get("TRACK_PENDING_EXPIRY_CANDLES", {}).get(timeframe, 5)
@@ -2972,7 +2975,7 @@ class SignalOutcomeTracker:
         # 2. Track is OPEN, PARTIAL_TP1, or PARTIAL_TP2
         # ---------------------------------------------------------------------
         if track.status in (TrackStatus.OPEN.value, TrackStatus.PARTIAL_TP1.value, TrackStatus.PARTIAL_TP2.value):
-            if not filled_at_open_this_bar:
+            if not is_fill_bar:
                 track.open_bars_elapsed += 1
 
             # Evaluate TP / SL BEFORE expiry (D3/V3: on the 72nd/18th bar, SL/TP takes precedence over expiry)
@@ -3012,48 +3015,69 @@ class SignalOutcomeTracker:
             else:
                 rem_frac = max(0.0, 1.0 - pct1 - pct2)
 
-            # D3/D4: Evaluate events at candle.open BEFORE intrabar high/low!
-            # 1) If candle.open gaps past SL on an already-open position -> deterministic CLOSED_SL at open (NOT ambiguous).
-            open_breached_sl = (
-                (track.direction == "BUY" and float(candle.open) <= track.stop_loss)
-                or (track.direction == "SELL" and float(candle.open) >= track.stop_loss)
-            )
-            if open_breached_sl:
-                sl_open_exit = float(candle.open)
-                sl_r = r_at_exit(sl_open_exit)
-                track.sl_hit_at_ts = int(candle.ts)
-                track.closed_at_ts = int(candle.ts)
-                track.status = TrackStatus.CLOSED_SL.value
-                track.realized_r += sl_r * rem_frac
-                track.realized_margin_pnl_pct += margin_pnl_at_exit(sl_open_exit) * rem_frac
-                track.result_note = f"Gap mở cửa xuyên Stop Loss tại {sl_open_exit:.4f} ({track.realized_r:.2f}R)."
-                return _commit_or_rollback(finish=True)
-
-            # 2) If candle.open already reached/gapped past next TP target -> execute TP at open deterministically BEFORE high/low!
-            open_p = float(candle.open)
-            open_tp1 = (tp1_p is not None) and ((open_p >= tp1_p) if track.direction == "BUY" else (open_p <= tp1_p))
-            open_tp2 = (tp2_p is not None) and ((open_p >= tp2_p) if track.direction == "BUY" else (open_p <= tp2_p))
-            open_tp3 = (tp3_p is not None) and ((open_p >= tp3_p) if track.direction == "BUY" else (open_p <= tp3_p))
-            if track.status == TrackStatus.OPEN.value and open_tp1:
-                tp_exec = open_p
-                track.tp1_hit_at_ts = int(candle.ts)
-                track.realized_r += r_at_exit(tp_exec) * pct1
-                track.realized_margin_pnl_pct += margin_pnl_at_exit(tp_exec) * pct1
-                if max(0.0, 1.0 - pct1) <= 1e-9 or len(track.tp_levels) <= 1:
-                    track.status = TrackStatus.CLOSED_TP3.value
+            # D3/D4: Evaluate events at candle.open BEFORE intrabar high/low ONLY when position existed at open!
+            if position_existed_at_open:
+                # 1) If candle.open gaps past SL on an already-open position -> deterministic CLOSED_SL at open (NOT ambiguous).
+                open_breached_sl = (
+                    (track.direction == "BUY" and float(candle.open) <= track.stop_loss)
+                    or (track.direction == "SELL" and float(candle.open) >= track.stop_loss)
+                )
+                if open_breached_sl:
+                    sl_open_exit = float(candle.open)
+                    sl_r = r_at_exit(sl_open_exit)
+                    track.sl_hit_at_ts = int(candle.ts)
                     track.closed_at_ts = int(candle.ts)
-                    track.result_note = f"Đạt toàn bộ mục tiêu TP1 ngay tại giá mở cửa {tp_exec:.4f}."
+                    track.status = TrackStatus.CLOSED_SL.value
+                    track.realized_r += sl_r * rem_frac
+                    track.realized_margin_pnl_pct += margin_pnl_at_exit(sl_open_exit) * rem_frac
+                    track.result_note = f"Gap mở cửa xuyên Stop Loss tại {sl_open_exit:.4f} ({track.realized_r:.2f}R)."
                     return _commit_or_rollback(finish=True)
-                track.status = TrackStatus.PARTIAL_TP1.value
-                rem_frac = max(0.0, 1.0 - pct1)
-                if open_tp2:
+
+                # 2) If candle.open already reached/gapped past next TP target -> execute TP at open deterministically BEFORE high/low!
+                open_p = float(candle.open)
+                open_tp1 = (tp1_p is not None) and ((open_p >= tp1_p) if track.direction == "BUY" else (open_p <= tp1_p))
+                open_tp2 = (tp2_p is not None) and ((open_p >= tp2_p) if track.direction == "BUY" else (open_p <= tp2_p))
+                open_tp3 = (tp3_p is not None) and ((open_p >= tp3_p) if track.direction == "BUY" else (open_p <= tp3_p))
+                if track.status == TrackStatus.OPEN.value and open_tp1:
+                    tp_exec = open_p
+                    track.tp1_hit_at_ts = int(candle.ts)
+                    track.realized_r += r_at_exit(tp_exec) * pct1
+                    track.realized_margin_pnl_pct += margin_pnl_at_exit(tp_exec) * pct1
+                    if max(0.0, 1.0 - pct1) <= 1e-9 or len(track.tp_levels) <= 1:
+                        track.status = TrackStatus.CLOSED_TP3.value
+                        track.closed_at_ts = int(candle.ts)
+                        track.result_note = f"Đạt toàn bộ mục tiêu TP1 ngay tại giá mở cửa {tp_exec:.4f}."
+                        return _commit_or_rollback(finish=True)
+                    track.status = TrackStatus.PARTIAL_TP1.value
+                    rem_frac = max(0.0, 1.0 - pct1)
+                    if open_tp2:
+                        track.tp2_hit_at_ts = int(candle.ts)
+                        track.realized_r += r_at_exit(tp_exec) * pct2
+                        track.realized_margin_pnl_pct += margin_pnl_at_exit(tp_exec) * pct2
+                        if max(0.0, 1.0 - pct1 - pct2) <= 1e-9 or len(track.tp_levels) <= 2:
+                            track.status = TrackStatus.CLOSED_TP3.value
+                            track.closed_at_ts = int(candle.ts)
+                            track.result_note = f"Đạt toàn bộ TP1-TP2 ngay tại giá mở cửa {tp_exec:.4f}."
+                            return _commit_or_rollback(finish=True)
+                        track.status = TrackStatus.PARTIAL_TP2.value
+                        rem_frac = max(0.0, 1.0 - pct1 - pct2)
+                        if open_tp3:
+                            track.tp3_hit_at_ts = int(candle.ts)
+                            track.realized_r += r_at_exit(tp_exec) * pct3
+                            track.realized_margin_pnl_pct += margin_pnl_at_exit(tp_exec) * pct3
+                            track.status = TrackStatus.CLOSED_TP3.value
+                            track.closed_at_ts = int(candle.ts)
+                            track.result_note = f"Đạt toàn bộ TP1-TP3 ngay tại giá mở cửa {tp_exec:.4f}."
+                            return _commit_or_rollback(finish=True)
+                elif track.status == TrackStatus.PARTIAL_TP1.value and open_tp2:
+                    tp_exec = open_p
                     track.tp2_hit_at_ts = int(candle.ts)
                     track.realized_r += r_at_exit(tp_exec) * pct2
                     track.realized_margin_pnl_pct += margin_pnl_at_exit(tp_exec) * pct2
                     if max(0.0, 1.0 - pct1 - pct2) <= 1e-9 or len(track.tp_levels) <= 2:
                         track.status = TrackStatus.CLOSED_TP3.value
                         track.closed_at_ts = int(candle.ts)
-                        track.result_note = f"Đạt toàn bộ TP1-TP2 ngay tại giá mở cửa {tp_exec:.4f}."
+                        track.result_note = f"Đạt toàn bộ TP2 ngay tại giá mở cửa {tp_exec:.4f}."
                         return _commit_or_rollback(finish=True)
                     track.status = TrackStatus.PARTIAL_TP2.value
                     rem_frac = max(0.0, 1.0 - pct1 - pct2)
@@ -3063,21 +3087,10 @@ class SignalOutcomeTracker:
                         track.realized_margin_pnl_pct += margin_pnl_at_exit(tp_exec) * pct3
                         track.status = TrackStatus.CLOSED_TP3.value
                         track.closed_at_ts = int(candle.ts)
-                        track.result_note = f"Đạt toàn bộ TP1-TP3 ngay tại giá mở cửa {tp_exec:.4f}."
+                        track.result_note = f"Đạt toàn bộ TP3 ngay tại giá mở cửa {tp_exec:.4f}."
                         return _commit_or_rollback(finish=True)
-            elif track.status == TrackStatus.PARTIAL_TP1.value and open_tp2:
-                tp_exec = open_p
-                track.tp2_hit_at_ts = int(candle.ts)
-                track.realized_r += r_at_exit(tp_exec) * pct2
-                track.realized_margin_pnl_pct += margin_pnl_at_exit(tp_exec) * pct2
-                if max(0.0, 1.0 - pct1 - pct2) <= 1e-9 or len(track.tp_levels) <= 2:
-                    track.status = TrackStatus.CLOSED_TP3.value
-                    track.closed_at_ts = int(candle.ts)
-                    track.result_note = f"Đạt toàn bộ TP2 ngay tại giá mở cửa {tp_exec:.4f}."
-                    return _commit_or_rollback(finish=True)
-                track.status = TrackStatus.PARTIAL_TP2.value
-                rem_frac = max(0.0, 1.0 - pct1 - pct2)
-                if open_tp3:
+                elif track.status == TrackStatus.PARTIAL_TP2.value and open_tp3:
+                    tp_exec = open_p
                     track.tp3_hit_at_ts = int(candle.ts)
                     track.realized_r += r_at_exit(tp_exec) * pct3
                     track.realized_margin_pnl_pct += margin_pnl_at_exit(tp_exec) * pct3
@@ -3085,15 +3098,6 @@ class SignalOutcomeTracker:
                     track.closed_at_ts = int(candle.ts)
                     track.result_note = f"Đạt toàn bộ TP3 ngay tại giá mở cửa {tp_exec:.4f}."
                     return _commit_or_rollback(finish=True)
-            elif track.status == TrackStatus.PARTIAL_TP2.value and open_tp3:
-                tp_exec = open_p
-                track.tp3_hit_at_ts = int(candle.ts)
-                track.realized_r += r_at_exit(tp_exec) * pct3
-                track.realized_margin_pnl_pct += margin_pnl_at_exit(tp_exec) * pct3
-                track.status = TrackStatus.CLOSED_TP3.value
-                track.closed_at_ts = int(candle.ts)
-                track.result_note = f"Đạt toàn bộ TP3 ngay tại giá mở cửa {tp_exec:.4f}."
-                return _commit_or_rollback(finish=True)
 
             if track.direction == "BUY":
                 sl_hit = candle.low <= track.stop_loss
@@ -3255,7 +3259,7 @@ class SignalOutcomeTracker:
                     return _commit_or_rollback(finish=True)
 
             # D3: Check expiry ONLY if neither SL nor TP was hit on this bar
-            if not filled_at_open_this_bar:
+            if not is_fill_bar:
                 default_open = 72 if timeframe == "1h" else 18
                 open_limit = self.config.get("TRACK_OPEN_EXPIRY_CANDLES", {}).get(timeframe, default_open)
                 if track.open_bars_elapsed >= open_limit:
@@ -4085,9 +4089,12 @@ class BinanceFetcher:
         interval: str,
         limit: int = 300,
         observed_at_utc: Optional[int] = None,
+        start_ts_utc: Optional[int] = None,
     ) -> list[Candle]:
         url    = f"{self._BASE}/api/v3/klines"
-        params = {"symbol": symbol, "interval": interval, "limit": limit + 1}
+        params: dict[str, Any] = {"symbol": symbol, "interval": interval, "limit": limit + 1}
+        if start_ts_utc is not None:
+            params["startTime"] = int(start_ts_utc) * 1000
         try:
             async with self._session.get(
                 url, params=params,
@@ -4416,21 +4423,11 @@ def _get_nyse_tz() -> datetime.tzinfo:
 
 def _compute_candle_close_ts_utc(symbol: str, interval: str, open_ts_utc: int) -> int:
     """
-    WP-2: Unified close boundary computation shared by TwelveDataFetcher and Scheduler.
-    For USO (NYSE regular session 09:30..16:00 ET), end-of-session partial bars
-    (1h opening 15:30 ET, 4h opening 13:30 ET) close at 16:00 ET rather than 16:30/17:30 ET.
+    WP-2: Unified close boundary convention strictly matching TASK.md:
+    close_ts_utc = open_ts_utc + TF_SECONDS[interval] across all sources (Binance & TwelveData).
     """
     tf_sec = TF_SECONDS.get(interval, 3600)
-    default_close = int(open_ts_utc) + tf_sec
-    if (symbol or "").upper() == "USO":
-        ny_tz = _get_nyse_tz()
-        dt_open_ny = datetime.datetime.fromtimestamp(int(open_ts_utc), tz=ny_tz)
-        if dt_open_ny.weekday() < 5:
-            session_close_ny = dt_open_ny.replace(hour=16, minute=0, second=0, microsecond=0)
-            session_close_utc = int(session_close_ny.astimezone(datetime.timezone.utc).timestamp())
-            if int(open_ts_utc) < session_close_utc < default_close:
-                return session_close_utc
-    return default_close
+    return int(open_ts_utc) + tf_sec
 
 
 def next_oil_nyse_poll_schedule(
@@ -4439,19 +4436,19 @@ def next_oil_nyse_poll_schedule(
     now_ts: Optional[float] = None,
 ) -> tuple[float, int, list[str]]:
     """
-    WP-2: Compute next NYSE-anchored poll wait for OIL (USO: regular session 09:30..16:00 ET).
-    - 1h candle closes: 10:30, 11:30, 12:30, 13:30, 14:30, 15:30, 16:00 ET
-    - 4h candle closes: 13:30, 16:00 ET
+    WP-2: Compute next NYSE-anchored poll wait for OIL (USO: regular session 09:30..16:00 ET)
+    using the unified close_ts_utc = open_ts_utc + TF_SECONDS[tf] convention:
+    - 1h bars open 09:30..15:30 ET -> close_ts_utc at 10:30, 11:30, 12:30, 13:30, 14:30, 15:30, 16:30 ET
+    - 4h bars open 09:30, 13:30 ET -> close_ts_utc at 13:30, 17:30 ET
     Returns (wait_seconds, target_close_ts_utc, due_timeframes).
-    Never skips a poll if now_ts is inside the [close_ts, close_ts + offset) settle window.
     """
     now = time.time() if now_ts is None else float(now_ts)
     ny_tz = _get_nyse_tz()
     dt_now_ny = datetime.datetime.fromtimestamp(now, tz=ny_tz)
 
     schedule_et = {
-        "1h": [(10, 30), (11, 30), (12, 30), (13, 30), (14, 30), (15, 30), (16, 0)],
-        "4h": [(13, 30), (16, 0)],
+        "1h": [(10, 30), (11, 30), (12, 30), (13, 30), (14, 30), (15, 30), (16, 30)],
+        "4h": [(13, 30), (17, 30)],
     }
     supported = [tf for tf in timeframes if tf in schedule_et]
     if not supported:
@@ -7445,6 +7442,25 @@ class IndicatorOrchestrator:
             return now - settle
         return now
 
+    @staticmethod
+    def _expected_next_session_close_ts(asset: str, tf: str, prev_close_ts: int) -> int:
+        """
+        D1/D2: Compute the next expected candle close timestamp according to the asset's trading session.
+        - BTC/ETH (24/7 Binance): prev_close_ts + tf_sec
+        - XAU (Metals): skips Fri 22:00 UTC -> Sun 22:00 UTC weekend closure
+        - OIL (USO / NYSE): next regular session close via next_oil_nyse_poll_schedule
+        """
+        tf_sec = TF_SECONDS.get(tf, 3600)
+        if asset == "XAU":
+            cand = int(prev_close_ts) + tf_sec
+            while _is_xau_weekend_closed_close_ts(cand):
+                cand += tf_sec
+            return cand
+        if asset == "OIL":
+            _, next_close, _ = next_oil_nyse_poll_schedule([tf], offset=0, now_ts=float(prev_close_ts))
+            return int(next_close)
+        return int(prev_close_ts) + tf_sec
+
     def _filter_contiguous_candles(
         self,
         asset: str,
@@ -7454,49 +7470,46 @@ class IndicatorOrchestrator:
         obs_ts: int,
     ) -> tuple[list[Candle], list[Candle]]:
         """
-        D1/D2: Shared contiguous-grid filter used by _init_buffers(), reload_asset_buffers(),
-        and _process_asset_close().
+        D1/D2: Shared session-aware contiguous-grid filter used by _init_buffers(),
+        reload_asset_buffers(), and _process_asset_close() across BTC, ETH, XAU, and OIL.
         Returns (candles_to_push, new_closed_candles).
-        For 24/7 Binance assets, stops at the first missing intermediate bar relative to
-        last_proc (or active track checkpoint on cold startup) so newer bars never skip SL/TP.
+        Stops at the first missing intra-session bar relative to anchor (last_proc or active track
+        checkpoint on cold startup) so newer bars never skip a late-arriving SL/TP candle.
         """
-        cfg = CONFIG["assets"].get(asset, {})
         ordered = sorted(candles, key=lambda x: int(x.ts))
         closed_valid = [c for c in ordered if int(c.ts) <= int(obs_ts)]
         if not closed_valid:
             return [], []
 
-        if cfg.get("source") == "binance":
-            tf_sec = TF_SECONDS.get(tf, 3600)
-            anchor = int(last_proc)
-            if anchor == 0 and self.outcome_tracker:
-                active = self.outcome_tracker._active_tracks.get(f"{asset}_{tf}")
-                if active is not None:
-                    anchor = int(
-                        active.last_evaluated_candle_ts
-                        if active.last_evaluated_candle_ts is not None
-                        else active.created_at_ts
+        anchor = int(last_proc)
+        if anchor == 0 and self.outcome_tracker:
+            active = self.outcome_tracker._active_tracks.get(f"{asset}_{tf}")
+            if active is not None:
+                anchor = int(
+                    active.last_evaluated_candle_ts
+                    if active.last_evaluated_candle_ts is not None
+                    else active.created_at_ts
+                )
+        if anchor > 0:
+            to_push: list[Candle] = []
+            contiguous_new: list[Candle] = []
+            expected_ts = self._expected_next_session_close_ts(asset, tf, anchor)
+            for c in closed_valid:
+                c_ts = int(c.ts)
+                if c_ts <= anchor:
+                    to_push.append(c)
+                    continue
+                if c_ts == expected_ts:
+                    to_push.append(c)
+                    contiguous_new.append(c)
+                    expected_ts = self._expected_next_session_close_ts(asset, tf, c_ts)
+                elif c_ts > expected_ts:
+                    logger.warning(
+                        f"[{asset} {tf}] Missing intermediate session candle ts={expected_ts} before ts={c_ts}; "
+                        f"deferring newer bars to prevent skipping SL/TP."
                     )
-            if anchor > 0:
-                to_push: list[Candle] = []
-                contiguous_new: list[Candle] = []
-                expected_ts = anchor + tf_sec
-                for c in closed_valid:
-                    c_ts = int(c.ts)
-                    if c_ts <= anchor:
-                        to_push.append(c)
-                        continue
-                    if c_ts == expected_ts:
-                        to_push.append(c)
-                        contiguous_new.append(c)
-                        expected_ts += tf_sec
-                    elif c_ts > expected_ts:
-                        logger.warning(
-                            f"[{asset} {tf}] Missing intermediate candle ts={expected_ts} before ts={c_ts}; "
-                            f"deferring newer bars to prevent skipping SL/TP."
-                        )
-                        break
-                return to_push, contiguous_new
+                    break
+            return to_push, contiguous_new
 
         new_closed = [c for c in closed_valid if int(c.ts) > int(last_proc)]
         return closed_valid, new_closed
@@ -7624,31 +7637,102 @@ class IndicatorOrchestrator:
         tf: str,
         limit: int = 2,
         observed_at_utc: Optional[int] = None,
+        start_ts_utc: Optional[int] = None,
     ) -> list[Candle]:
         src = cfg["source"]
         sym = cfg["symbol"]
         if src == "binance":
-            return await self._binance.fetch_candles(sym, tf, limit, observed_at_utc=observed_at_utc)
+            return await self._binance.fetch_candles(
+                sym, tf, limit, observed_at_utc=observed_at_utc, start_ts_utc=start_ts_utc
+            )
         if src == "twelvedata":
             return await self._twelve.fetch_candles(sym, tf, limit, observed_at_utc=observed_at_utc)
         logger.warning(f"Unknown source '{src}' for {asset}")
         return []
 
-    def _compute_fetch_limit(self, asset: str, tf: str, now_utc: int) -> int:
-        """Determine how many closed bars to fetch so live backfill covers any track checkpoint gap."""
-        tf_sec = TF_SECONDS.get(tf, 3600)
-        limit = 5
+    def _oldest_checkpoint(self, asset: str, tf: str) -> int:
+        """Return oldest non-zero checkpoint across stream _last_processed_close_ts, buffer, and active track."""
+        candidates: list[int] = []
+        stream_ts = self._last_processed_close_ts.get((asset, tf), 0)
+        if stream_ts > 0:
+            candidates.append(int(stream_ts))
+        else:
+            buf = self._bufs.get(asset, {}).get(tf)
+            if buf and buf.latest:
+                candidates.append(int(buf.latest.ts))
         if self.outcome_tracker:
             active = self.outcome_tracker._active_tracks.get(f"{asset}_{tf}")
             if active is not None:
-                last_eval = (
+                tr_ts = (
                     active.last_evaluated_candle_ts
                     if active.last_evaluated_candle_ts is not None
                     else active.created_at_ts
                 )
-                missed_bars = max(0, (now_utc - int(last_eval)) // tf_sec) + 2
-                limit = max(limit, min(300, int(missed_bars)))
-        return limit
+                if tr_ts and int(tr_ts) > 0:
+                    candidates.append(int(tr_ts))
+        return min(candidates) if candidates else 0
+
+    def _compute_fetch_limit(self, asset: str, tf: str, now_utc: int) -> int:
+        """Determine how many closed bars to fetch from both stream checkpoint and active track checkpoint."""
+        tf_sec = TF_SECONDS.get(tf, 3600)
+        anchor = self._oldest_checkpoint(asset, tf)
+        if anchor > 0 and now_utc > anchor:
+            missed_bars = max(0, (now_utc - anchor) // tf_sec) + 2
+            return max(5, min(300, int(missed_bars)))
+        return 5
+
+    async def _fetch_from_checkpoint(
+        self,
+        asset: str,
+        cfg: dict,
+        tf: str,
+        obs_ts: int,
+    ) -> list[Candle]:
+        """
+        D1/D2: Fetch closed candles covering the full gap from oldest checkpoint to obs_ts.
+        Paginates in chunks of up to 300 bars starting from anchor when missed bars exceed 300.
+        """
+        import inspect
+
+        tf_sec = TF_SECONDS.get(tf, 3600)
+        anchor = self._oldest_checkpoint(asset, tf)
+        missed_bars = ((obs_ts - anchor) // tf_sec + 2) if (anchor > 0 and obs_ts > anchor) else 5
+
+        fetch_fn = self._fetch
+        accepts_start = False
+        try:
+            sig = inspect.signature(fetch_fn)
+            accepts_start = (
+                "start_ts_utc" in sig.parameters
+                or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+            )
+        except Exception:
+            accepts_start = False
+
+        if missed_bars <= 300 or not accepts_start or anchor <= 0:
+            lim = max(5, min(300, int(missed_bars)))
+            return await fetch_fn(asset, cfg, tf, limit=lim, observed_at_utc=obs_ts)
+
+        # Paginate forward from first missing candle open_ts (= anchor) in chunks of 300
+        collected_by_ts: dict[int, Candle] = {}
+        cursor_start = int(anchor)
+        max_pages = min(20, (missed_bars // 290) + 2)
+        for _ in range(max_pages):
+            if cursor_start >= obs_ts:
+                break
+            page = await fetch_fn(asset, cfg, tf, limit=300, observed_at_utc=obs_ts, start_ts_utc=cursor_start)
+            if not page:
+                break
+            max_ts_page = cursor_start
+            for c in page:
+                c_ts = int(c.ts)
+                collected_by_ts[c_ts] = c
+                if c_ts > max_ts_page:
+                    max_ts_page = c_ts
+            if max_ts_page <= cursor_start or max_ts_page >= obs_ts or len(page) < 300:
+                break
+            cursor_start = max_ts_page
+        return [collected_by_ts[k] for k in sorted(collected_by_ts.keys())]
 
     async def _process_asset_close(
         self,
@@ -7680,8 +7764,7 @@ class IndicatorOrchestrator:
 
         async def _fetch_one(tf: str) -> tuple[str, list[Candle]]:
             self._process_timeframe(asset, tf)
-            lim = self._compute_fetch_limit(asset, tf, obs_ts)
-            candles = await self._fetch(asset, cfg, tf, limit=lim, observed_at_utc=obs_ts)
+            candles = await self._fetch_from_checkpoint(asset, cfg, tf, obs_ts=obs_ts)
             if target_close_ts is not None:
                 for _ in range(max(0, int(max_retries))):
                     ready = (
@@ -7693,7 +7776,7 @@ class IndicatorOrchestrator:
                         break
                     if retry_delay_seconds > 0:
                         await asyncio.sleep(retry_delay_seconds)
-                    candles = await self._fetch(asset, cfg, tf, limit=lim, observed_at_utc=obs_ts)
+                    candles = await self._fetch_from_checkpoint(asset, cfg, tf, obs_ts=obs_ts)
             return tf, candles
 
         fetched_pairs = await asyncio.gather(*[_fetch_one(tf) for tf in due_tfs])
@@ -7828,8 +7911,9 @@ class IndicatorOrchestrator:
             results[tf] = advice
 
             if self.outcome_tracker and tf in enabled_tfs:
-                # D1/D2: Backfill sequentially from track's own last_evaluated_candle_ts using all buffer bars before latest
-                prior_bars = [c for c in list(buf._buf) if int(c.ts) < int(latest.ts)]
+                # WP-3/D1/D4: Strictly evaluate tracker up to eval_candle (T) and record advice at T
+                # BEFORE processing any subsequent bars (T+1h) so future closures never permit overlapping tracks at T!
+                prior_bars = [c for c in list(buf._buf) if int(c.ts) < int(eval_candle.ts)]
                 if prior_bars:
                     self.outcome_tracker.backfill_active_tracks(asset, tf, prior_bars)
                     if not self.outcome_tracker.last_backfill_ok:
@@ -7838,7 +7922,7 @@ class IndicatorOrchestrator:
                 self.outcome_tracker.process_closed_candle(
                     asset=asset,
                     timeframe=tf,
-                    candle=latest,
+                    candle=eval_candle,
                     latest_advice=advice,
                 )
                 if self.outcome_tracker._stream_write_failed.get((asset, tf), False):
@@ -7855,6 +7939,33 @@ class IndicatorOrchestrator:
                         self._pending_advice_inserts[(asset, tf)] = (int(eval_candle.ts), advice)
                         self._last_processed_close_ts[(asset, tf)] = prev_last_proc_map.get(tf, 0)
                         continue
+
+                # Now process any newer contiguous bars strictly after eval_candle (e.g. T+1h) in chronological order
+                after_bars = [c for c in new_closed if int(c.ts) > int(eval_candle.ts)]
+                for next_c in after_bars:
+                    ind_next = _compute_indicators_as_of(buf, int(next_c.ts)) or _compute_indicators_with_zone(buf)
+                    self._latest_indicators.setdefault(asset, {})[tf] = ind_next
+                    adv_next = self._compute_advice_for_asset(asset, tf, ind_next, decision_ts_utc=int(next_c.ts))
+                    self.outcome_tracker.process_closed_candle(
+                        asset=asset,
+                        timeframe=tf,
+                        candle=next_c,
+                        latest_advice=adv_next,
+                    )
+                    if self.outcome_tracker._stream_write_failed.get((asset, tf), False):
+                        self._last_processed_close_ts[(asset, tf)] = int(eval_candle.ts)
+                        break
+                    if adv_next:
+                        self.outcome_tracker.maybe_create_track(
+                            asset=asset,
+                            timeframe=tf,
+                            advice=adv_next,
+                            candle_ts=int(next_c.ts),
+                        )
+                        if self.outcome_tracker._stream_create_status.get((asset, tf)) == "error":
+                            self._pending_advice_inserts[(asset, tf)] = (int(next_c.ts), adv_next)
+                            self._last_processed_close_ts[(asset, tf)] = int(eval_candle.ts)
+                            break
         return results
 
     # ------------------------------------------------------------- per-candle
