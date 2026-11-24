@@ -3,7 +3,7 @@ VERDICT: CHANGES_REQUESTED
 
 ## Tóm tắt
 
-Đã đối chiếu `handoff/TASK.md`, `handoff/REPORT.md` vòng 18 và `git diff 09f0ab8..HEAD` tại `c566a75`. Ca hồi quy sửa OHLCV cùng timestamp xác nhận advice được tính lại và khớp với hot reload trên các trường được kiểm tra. Còn 2 Major trong cơ chế retry Discord.
+Đã đối chiếu `handoff/TASK.md`, `handoff/REPORT.md` vòng 19 và `git diff 09f0ab8..HEAD` tại `e6e6f52`. Ba ca hồi quy vòng 19 đều đạt. Trường `_advice_refresh_streams` đã được xóa. Còn 3 Major trong luồng retry Discord, đã tái hiện bằng HTTP giả lập.
 
 ## Blocker (bắt buộc sửa)
 
@@ -11,17 +11,19 @@ VERDICT: CHANGES_REQUESTED
 
 ## Major
 
-- [engine.py:3985–4019, 8495–8508, 8532–8547, 8574–8588] **WP-DISCORD — Hai đường gửi lại có thể vi phạm `retry_after`.** Probe qua `_process_asset_close()` với HTTP giả lập trả `429` và `retry_after=65` cho thấy sau một lần ghi tracker thất bại, checkpoint giữ nguyên và cùng cảnh báo được gửi lại ở giây 30. Đường replay theo nến bỏ qua hạn đã lưu trong `_deferred_retries`. Ở ca khác, ba phản hồi `429` với `retry_after=20` đến ở giây 0, 20 và 40. Lần gửi kế tiếp diễn ra ở giây 45 vì `send()` bỏ mất hạn của phản hồi cuối khi hết lượt thử nội bộ. Hãy giữ thời điểm gửi sớm nhất cho mọi phản hồi `429` kết thúc lượt gửi và kiểm tra hạn tại điểm gửi chung cho cả replay theo nến và hàng chờ. Thêm hai ca hồi quy qua luồng poll để kiểm tra số request trước và sau hạn.
+- [engine.py:8455–8461, 8476–8489, 8496–8508, 8665–8685] **WP-DISCORD — Replay nến đặt lại số lượt retry và bỏ qua `retry_after` khi hết lượt.** Khi tracker ghi lỗi khiến checkpoint giữ nguyên, sáu POST nhận HTTP `429` với `retry_after=65` ở các giây 0, 65, 130, 195, 260 và 325. Sau phản hồi thứ sáu, `_defer_failed_signal()` xóa cả hạn chờ lẫn bộ đếm. Poll lại ở giây 330 tạo POST thứ bảy cho cùng nến, sớm hơn hạn 390 và vượt số lượt đã định. Hãy lưu trạng thái hết lượt theo khóa cảnh báo cho đến khi nến đó hết khả năng replay, kiểm tra trạng thái này tại cổng gửi chung, và thêm ca hồi quy với checkpoint bị giữ nguyên qua toàn bộ số lượt retry.
 
-- [engine.py:8465–8475, 8642, 8745, 8933–8964, 9044–9058; test_engine.py:6544–6604] **WP-DISCORD — Cảnh báo đến hạn vẫn chờ poll nến tiếp theo.** Luồng chạy thật chỉ xả hàng chờ sau khi hoàn thành fetch nến. Với cấu hình mặc định và đồng hồ tại thứ Bảy 21/11/2026 lúc 12:00:35 UTC, lịch của các tài sản đang bật cho thấy lần poll sớm nhất còn 3.570 giây. Cảnh báo có `retry_after=65` vì thế có thể bị trễ thêm ít nhất 3.505 giây sau hạn chờ. Test vòng 18 gọi trực tiếp `_flush_deferred_retries()` ở giây 70 nên không đi qua lịch chạy này. Hãy cho tác vụ retry của notifier tự thức theo mốc đến hạn, độc lập với fetch nến, và quản lý tác vụ đó trong vòng đời `run()`. Thêm ca kiểm thử có đồng hồ giả chạy qua tác vụ retry khi toàn bộ scheduler nến đang ngủ.
+- [engine.py:8513–8543, 8596–8618, 8647–8649, 4030–4036] **WP-DISCORD — Vòng retry chặn cảnh báo đến hạn khác và lặp liên tục khi cùng luồng còn đang gửi.** `_notifier_retry_loop()` chờ toàn bộ nhóm POST hiện tại qua `await asyncio.gather(...)`. Trong ca kiểm chứng, ETH đến hạn sau 50 ms nhưng chỉ được gửi sau khi HTTP của BTC được nhả sau khoảng 200 ms. Với hai cảnh báo cùng asset và timeframe, probe khác ghi nhận 20 lần gọi lại notifier trong 60 lượt event loop khi POST trước đó còn treo. Kết quả `inflight` giữ nguyên hạn đã qua, nên cảnh báo được xếp lại ngay. Hãy quản lý các tác vụ gửi đang chạy để vòng lập lịch vẫn theo dõi hạn tiếp theo. Khi một luồng đang bận, đánh thức lịch retry lúc lượt gửi đó kết thúc hoặc đặt hạn thử lại mới. Thêm test cho hai cảnh báo khác luồng có hạn lệch nhau và hai cảnh báo cùng luồng.
+
+- [engine.py:3968–4027, 4030–4043, 8455–8461, 8630–8638] **WP-DISCORD — Hạn 429 đang gắn với từng cảnh báo dù Discord có thể giới hạn cả webhook.** Mock trả `X-RateLimit-Scope: shared` và `retry_after=65` cho BTC ở giây 0. Cùng webhook vẫn nhận POST cho ETH ở giây 1 vì khóa mang asset, timeframe, loại tín hiệu và timestamp. Hãy giữ hạn gửi sớm nhất theo webhook hoặc phạm vi rate limit tương ứng, áp dụng ngay trước mỗi POST, và chuyển hạn vào hàng retry cho các cảnh báo bị hoãn. Thêm test cho hai tài sản dùng cùng URL, xác nhận số request trước và sau hạn. [Tài liệu Discord về rate limits](https://docs.discord.com/developers/topics/rate-limits#exceeding-a-rate-limit).
 
 ## Minor
 
-- [engine.py:7754, 8744–8771] `_advice_refresh_streams` được khởi tạo nhưng không có nơi đọc hoặc ghi sau đó. Hãy xóa trường này vì `refresh_tfs` đã quản lý việc tính lại advice trong mỗi lượt poll.
+- [engine.py:4562–4575, 4596, 9149–9154] `DiskWatchdog` vẫn mô tả và định kiểu dispatcher là Telegram, trong khi `run()` truyền `DiscordNotifier`. Hãy cập nhật docstring, kiểu tham số và tên trường `_tg` cho đúng kênh hiện tại.
 
 ## Đã xác minh (lệnh đã chạy, kết quả)
 
-- `git diff --check 09f0ab8..HEAD` thoát mã 0. `git status --porcelain` trước khi ghi audit ghi nhận các thay đổi cục bộ có sẵn tại `PROJECT_ARCHITECTURE.md`, `handoff/TASK.md` và `scripts/run_loop.sh`. Các file này nằm ngoài diff commit. Lịch sử Git xác nhận các thay đổi của `handoff/AUDIT.md` trong phạm vi review thuộc các commit Auditor.
-- Chạy hai tệp test bằng `python -B` và `pytest -q` với cache tắt, SQLite trong RAM và bộ lọc bỏ qua các ca cần ghi file. Kết quả **153 passed, 14 deselected in 22.80s**, gồm cả hai ca vòng 18. Kết quả **167 passed** của REPORT chưa được xác minh độc lập vì 14 ca còn lại dùng file fixture hoặc log trên đĩa.
-- Hai probe HTTP giả lập qua `_process_asset_close()` xác nhận các mốc gửi sớm. Probe lịch UTC qua `_next_asset_schedule()` xác nhận lần poll sớm nhất sau 3.570 giây. Các probe chạy với dữ liệu giả lập, không gọi API production hoặc đọc `.env`.
-- `compile()` trong bộ nhớ đạt cho cả 8 tệp Python được Git theo dõi. Môi trường không có Ruff hoặc Flake8. Repo không có bước build riêng.
+- `git diff --check 09f0ab8..HEAD` thoát mã 0. Lịch sử Git ghi nhận các thay đổi của `handoff/AUDIT.md` trong phạm vi diff thuộc về các commit Auditor. Trước khi ghi audit, `git status --porcelain` ghi nhận ba thay đổi cục bộ có sẵn tại `PROJECT_ARCHITECTURE.md`, `handoff/TASK.md` và `scripts/run_loop.sh`.
+- Chạy `pytest -q` cho `test_engine.py` và `test_x5dca_simulation.py` bằng `python -B`, tắt cache, dùng SQLite trong RAM và bỏ các ca cần fixture ghi đĩa. Kết quả **156 passed, 14 deselected in 21.48s**. Chạy riêng `-k TestRound19AuditFixes` với cùng thiết lập được **3 passed, 159 deselected in 0.30s**. Kết quả 170 test của REPORT chưa được xác minh độc lập cho 14 ca cần ghi đĩa.
+- Kiểm chứng các mục Major bằng HTTP giả lập với webhook mẫu và qua luồng poll hoặc scheduler thực tương ứng. Không đọc `.env` hoặc gọi webhook và API production.
+- `compile()` trong bộ nhớ đạt cho cả 8 tệp Python được Git theo dõi. Môi trường thiếu Ruff và Flake8. Repo không có bước build riêng.
