@@ -4016,6 +4016,7 @@ class DiscordNotifier:
                         if attempt + 1 < retries:
                             await asyncio.sleep(wait_s)
                             continue
+                        self.last_retry_after_seconds = float(retry_after)
                         return False
                     logger.warning(f"Discord Webhook HTTP {resp.status} delivery failed.")
             except asyncio.TimeoutError:
@@ -7749,9 +7750,10 @@ class IndicatorOrchestrator:
         self._startup_history_cutoff_ts: dict[tuple[str, str], int] = {}
         self._delivered_signal_keys: dict[tuple[str, str, str, int], bool] = {}
         self._inflight_signal_keys: set[tuple[str, str, str, int]] = set()
+        self._scheduled_dispatch_keys: set[tuple[str, str, str, int]] = set()
         self._pending_retry_by_candle: dict[tuple[str, str, int], dict[str, Signal]] = {}
         self._deferred_retries: dict[tuple[str, str, str, int], tuple[float, Signal, int]] = {}
-        self._advice_refresh_streams: set[tuple[str, str]] = set()
+        self._retry_wakeup_event: Optional[asyncio.Event] = None
         self._pending_simultaneous_batches: dict[str, tuple[int, list[str], int, float]] = {}
         self._pending_batch_retry_seconds: float = 5.0
         self._pending_batch_max_attempts: int = 6
@@ -8450,29 +8452,120 @@ class IndicatorOrchestrator:
                 co_closing.append(tf)
         return co_closing
 
+    def _is_deferred_waiting(self, deliv_key: tuple[str, str, str, int], now_ts: Optional[float] = None) -> bool:
+        """Return True when `deliv_key` has a pending retry_after window whose due timestamp has not arrived yet."""
+        entry = self._deferred_retries.get(deliv_key)
+        if entry is None:
+            return False
+        now = time.time() if now_ts is None else float(now_ts)
+        return now < entry[0]
+
+    def _next_deferred_retry_due(self) -> Optional[float]:
+        """Earliest due timestamp among active, unscheduled deferred retries."""
+        if self._notifier is None and self._tg is None:
+            return None
+        dues = [
+            due
+            for key, (due, _sig, _att) in self._deferred_retries.items()
+            if key not in self._delivered_signal_keys
+            and key not in self._inflight_signal_keys
+            and key not in self._scheduled_dispatch_keys
+        ]
+        return min(dues) if dues else None
+
     def _defer_failed_signal(self, deliv_key: tuple[str, str, str, int], sig: Signal, retry_after_s: float) -> None:
-        """Store a failed delivery with an absolute due time (independent of candle checkpoint), bounded in size and attempts."""
+        """Store a failed delivery with an absolute due time (independent of candle checkpoint) and wake retry loop."""
         prev = self._deferred_retries.get(deliv_key)
         attempts = (prev[2] + 1) if prev is not None else 1
         if attempts > 5:
             self._deferred_retries.pop(deliv_key, None)
+            candle_key = (deliv_key[0], deliv_key[1], deliv_key[3])
+            bucket = self._pending_retry_by_candle.get(candle_key)
+            if bucket is not None:
+                bucket.pop(deliv_key[2], None)
+                if not bucket:
+                    self._pending_retry_by_candle.pop(candle_key, None)
             return
         self._deferred_retries[deliv_key] = (time.time() + max(0.0, float(retry_after_s)), sig, attempts)
         while len(self._deferred_retries) > 200:
             oldest = next(iter(self._deferred_retries))
             self._deferred_retries.pop(oldest, None)
+        if self._retry_wakeup_event is not None:
+            self._retry_wakeup_event.set()
 
-    def _flush_deferred_retries(self) -> None:
-        """Re-dispatch deferred failed deliveries whose retry_after window has elapsed (called every poll, checkpoint-independent)."""
+    def _schedule_signal_dispatch(self, sig: Signal, deliv_key: tuple[str, str, str, int]) -> Optional[asyncio.Task]:
+        """Single dispatch gate honoring in-flight, delivered, and retry_after due timestamps."""
+        if (
+            (self._notifier is None and self._tg is None)
+            or deliv_key in self._delivered_signal_keys
+            or deliv_key in self._inflight_signal_keys
+            or deliv_key in self._scheduled_dispatch_keys
+            or self._is_deferred_waiting(deliv_key)
+        ):
+            return None
+        self._scheduled_dispatch_keys.add(deliv_key)
+        try:
+            return asyncio.create_task(self._dispatch_signal_once(sig, deliv_key))
+        except Exception:
+            self._scheduled_dispatch_keys.discard(deliv_key)
+            raise
+
+    def _flush_deferred_retries(self) -> list[asyncio.Task]:
+        """Re-dispatch deferred failed deliveries whose retry_after window has elapsed (checkpoint-independent)."""
         if not self._deferred_retries or (self._notifier is None and self._tg is None):
-            return
+            return []
         now = time.time()
+        scheduled: list[asyncio.Task] = []
         for key, (due, sig, _att) in list(self._deferred_retries.items()):
             if key in self._delivered_signal_keys:
                 self._deferred_retries.pop(key, None)
                 continue
-            if now >= due and key not in self._inflight_signal_keys:
-                asyncio.create_task(self._dispatch_signal_once(sig, key))
+            if now >= due:
+                task = self._schedule_signal_dispatch(sig, key)
+                if task is not None:
+                    scheduled.append(task)
+        return scheduled
+
+    async def _notifier_retry_loop(self) -> None:
+        """Background task waking at each deferred alert's due_ts, independent of candle poll schedules."""
+        self._retry_wakeup_event = asyncio.Event()
+        try:
+            while True:
+                self._retry_wakeup_event.clear()
+                dispatched = self._flush_deferred_retries()
+                if dispatched:
+                    await asyncio.gather(*dispatched, return_exceptions=True)
+                    continue
+
+                next_due = self._next_deferred_retry_due()
+                if next_due is None:
+                    await self._retry_wakeup_event.wait()
+                    continue
+
+                wait_sec = max(0.0, next_due - time.time())
+                if wait_sec <= 0.0:
+                    await asyncio.sleep(0.05)
+                    continue
+
+                wait_task = asyncio.create_task(self._retry_wakeup_event.wait())
+                sleep_task = asyncio.create_task(asyncio.sleep(wait_sec))
+                try:
+                    _done, pending = await asyncio.wait(
+                        {wait_task, sleep_task},
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                    for p in pending:
+                        p.cancel()
+                    if pending:
+                        await asyncio.gather(*pending, return_exceptions=True)
+                except asyncio.CancelledError:
+                    for t in (wait_task, sleep_task):
+                        if not t.done():
+                            t.cancel()
+                    await asyncio.gather(wait_task, sleep_task, return_exceptions=True)
+                    raise
+        finally:
+            self._retry_wakeup_event = None
 
     def _refresh_published_advice(self, asset: str, tfs: list[str]) -> None:
         """Recompute published advice from the latest as-of snapshots after history was corrected (tracker/alerts untouched)."""
@@ -8500,7 +8593,12 @@ class IndicatorOrchestrator:
         - In-flight collision -> leave decision to the active attempt without marking delivered!
         - True transient delivery failure -> retain in bounded per-candle retry bucket for replay retry.
         """
-        if deliv_key in self._inflight_signal_keys or deliv_key in self._delivered_signal_keys:
+        if (
+            deliv_key in self._inflight_signal_keys
+            or deliv_key in self._delivered_signal_keys
+            or self._is_deferred_waiting(deliv_key)
+        ):
+            self._scheduled_dispatch_keys.discard(deliv_key)
             return
         candle_key = (deliv_key[0], deliv_key[1], deliv_key[3])
         sig_type = deliv_key[2]
@@ -8548,6 +8646,7 @@ class IndicatorOrchestrator:
             logger.warning(f"[Notifier] Signal delivery failed for {deliv_key}: {redact(exc)}")
         finally:
             self._inflight_signal_keys.discard(deliv_key)
+            self._scheduled_dispatch_keys.discard(deliv_key)
 
     def _evaluate_rules_for_candle(
         self,
@@ -8573,9 +8672,8 @@ class IndicatorOrchestrator:
                 existing_keys.add((sig.signal_type, sig.ts))
             if dispatch_alerts and (self._notifier is not None or self._tg is not None):
                 deliv_key = (asset, tf, sig.signal_type, ts_int)
-                if deliv_key not in self._delivered_signal_keys and deliv_key not in self._inflight_signal_keys:
+                if self._schedule_signal_dispatch(sig, deliv_key) is not None:
                     dispatched_types.add(sig.signal_type)
-                    asyncio.create_task(self._dispatch_signal_once(sig, deliv_key))
         # O(1) lookup: retry any previously failed delivery for this exact (asset, tf, candle_ts)
         if dispatch_alerts and (self._notifier is not None or self._tg is not None):
             candle_bucket = self._pending_retry_by_candle.get((asset, tf, ts_int))
@@ -8584,8 +8682,7 @@ class IndicatorOrchestrator:
                     if p_type in dispatched_types:
                         continue
                     p_key = (asset, tf, p_type, ts_int)
-                    if p_key not in self._delivered_signal_keys and p_key not in self._inflight_signal_keys:
-                        asyncio.create_task(self._dispatch_signal_once(p_sig, p_key))
+                    self._schedule_signal_dispatch(p_sig, p_key)
         return sigs
 
     async def _process_asset_close(
@@ -9047,7 +9144,8 @@ class IndicatorOrchestrator:
             if cfg.get("enabled", True)
             and any(tf in CONFIG.get("SUPPORTED_TIMEFRAMES", ["1h", "4h"]) for tf in cfg["timeframes"])
         ]
-        tasks.append(asyncio.create_task(self._flush_loop(),       name="flush"))
+        tasks.append(asyncio.create_task(self._notifier_retry_loop(), name="notifier_retry"))
+        tasks.append(asyncio.create_task(self._flush_loop(),          name="flush"))
         tasks.append(asyncio.create_task(
             DiskWatchdog(
                 self._notifier,

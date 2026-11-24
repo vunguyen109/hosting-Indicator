@@ -6604,6 +6604,378 @@ class TestRound18AuditFixes(unittest.TestCase):
         asyncio.run(_run())
 
 
+class TestRound19AuditFixes(unittest.TestCase):
+    """Regression suite for Round 18 Audit findings (2 Majors + 1 Minor)."""
+
+    @staticmethod
+    def _make_mock_http_classes():
+        class _Resp:
+            def __init__(self, status, body, headers=None):
+                self.status = status
+                self._body = body
+                self.headers = headers or {}
+
+            async def json(self, content_type=None):
+                return self._body
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+        class _Sess:
+            closed = False
+
+            def __init__(self, responses, clock_fn=None):
+                self._responses = list(responses)
+                self._clock_fn = clock_fn
+                self.calls = 0
+                self.call_times = []
+
+            def post(self, *args, **kwargs):
+                self.calls += 1
+                if self._clock_fn is not None:
+                    self.call_times.append(self._clock_fn())
+                return self._responses.pop(0)
+
+            async def close(self):
+                self.closed = True
+
+        return _Resp, _Sess
+
+    @staticmethod
+    def _build_1h_history(t0: int, count: int = 60):
+        return [
+            Candle(
+                ts=t0 - (count - 1 - i) * 3600,
+                open=100.0 + i * 0.2,
+                high=101.0 + i * 0.2,
+                low=99.5 + i * 0.2,
+                close=100.5 + i * 0.2,
+            )
+            for i in range(count)
+        ]
+
+    def test_round19_major1a_candle_replay_after_tracker_failure_respects_retry_after(self):
+        """Major 1a: Replay through _process_asset_close after tracker failure must NOT resend before retry_after due_ts."""
+        from unittest.mock import patch
+        from engine import IndicatorOrchestrator, DiscordNotifier, Signal, CONFIG
+
+        _Resp, _Sess = self._make_mock_http_classes()
+        t0 = 1700006400
+        t1 = t0 + 3600
+        hist = self._build_1h_history(t0, 60)
+        new_bar = Candle(ts=t1, open=112.0, high=115.0, low=111.0, close=114.0)
+
+        async def _run():
+            orig_assets = CONFIG["assets"]
+            orig_sleep = asyncio.sleep
+            base = 1_800_000_000.0
+            now_box = [base]
+
+            try:
+                CONFIG["assets"] = {"BTC": {**orig_assets["BTC"], "timeframes": ["1h"]}}
+
+                async def _fast_sleep(_):
+                    await orig_sleep(0)
+
+                asyncio.sleep = _fast_sleep
+
+                orch = IndicatorOrchestrator()
+                orch.outcome_tracker = None
+                sess = _Sess([_Resp(429, {"retry_after": 65.0}), _Resp(204, {})], clock_fn=lambda: now_box[0])
+                notifier = DiscordNotifier("https://discord.com/api/webhooks/123456789/valid_token_abc")
+                notifier._session = sess
+                orch._notifier = notifier
+
+                feed = {"bars": hist, "obs": t0 + 60}
+
+                async def _fetch(asset, cfg, tf, limit=300, observed_at_utc=None, start_ts_utc=None):
+                    return feed["bars"][-limit:]
+
+                orch._fetch = _fetch
+                orch._effective_observed_ts = lambda cfg, now_ts=None: feed["obs"]
+                await orch._init_buffers()
+
+                sig_t1 = Signal(asset="BTC", timeframe="1h", signal_type="BB_BREAKOUT_UP", message="alert-t1", price=114.0, ts=t1)
+                orch._rules.evaluate = lambda ind: [Signal(asset="BTC", timeframe="1h", signal_type="BB_BREAKOUT_UP", message="alert-t1", price=114.0, ts=t1)] if int(ind.get("ts", 0)) == t1 else []
+                fail_track = {"flag": True}
+
+                class _FlakyTracker:
+                    _active_tracks = {}
+                    _stream_write_failed = {}
+                    _stream_create_status = {}
+                    last_backfill_ok = True
+
+                    def backfill_active_tracks(self, *args, **kwargs):
+                        return None
+
+                    def process_closed_candle(self, asset, timeframe, candle, latest_advice):
+                        self._stream_write_failed[(asset, timeframe)] = fail_track["flag"]
+
+                    def maybe_create_track(self, *args, **kwargs):
+                        return None
+
+                orch.outcome_tracker = _FlakyTracker()
+                feed["bars"] = hist + [new_bar]
+                feed["obs"] = t1 + 60
+                now_box[0] = base
+
+                with patch("engine.time.time", side_effect=lambda: now_box[0]):
+                    await orch._process_asset_close("BTC", ["1h"], target_close_ts=t1)
+                    for _ in range(5):
+                        await orig_sleep(0)
+                    self.assertEqual(sess.calls, 1)
+                    self.assertLess(orch._last_processed_close_ts.get(("BTC", "1h"), 0), t1)
+
+                    now_box[0] = base + 30.0
+                    await orch._process_asset_close("BTC", ["1h"], target_close_ts=t1)
+                    for _ in range(5):
+                        await orig_sleep(0)
+                    self.assertEqual(sess.calls, 1)
+
+                    now_box[0] = base + 70.0
+                    fail_track["flag"] = False
+                    await orch._process_asset_close("BTC", ["1h"], target_close_ts=t1)
+                    for _ in range(5):
+                        await orig_sleep(0)
+                    self.assertEqual(sess.calls, 2)
+                    deliv_key = ("BTC", "1h", sig_t1.signal_type, t1)
+                    self.assertIn(deliv_key, orch._delivered_signal_keys)
+                    self.assertNotIn(deliv_key, orch._deferred_retries)
+            finally:
+                CONFIG["assets"] = orig_assets
+                asyncio.sleep = orig_sleep
+
+        asyncio.run(_run())
+
+    def test_round19_major1b_three_429_exhausted_send_preserves_final_retry_after(self):
+        """Major 1b: Three consecutive 429 (retry_after=20 at t=0,20,40) exhausting send() retries blocks t=45 resend and resends at t>=60."""
+        from unittest.mock import patch
+        from engine import IndicatorOrchestrator, DiscordNotifier, Signal, CONFIG
+
+        _Resp, _Sess = self._make_mock_http_classes()
+        t0 = 1700006400
+        t1 = t0 + 3600
+        hist = self._build_1h_history(t0, 60)
+        new_bar = Candle(ts=t1, open=112.0, high=115.0, low=111.0, close=114.0)
+
+        async def _run():
+            orig_assets = CONFIG["assets"]
+            orig_sleep = asyncio.sleep
+            base = 1_800_000_000.0
+            now_box = [base]
+
+            try:
+                CONFIG["assets"] = {"BTC": {**orig_assets["BTC"], "timeframes": ["1h"]}}
+
+                async def _advancing_sleep(delay):
+                    if delay and delay > 0:
+                        now_box[0] += float(delay)
+                    await orig_sleep(0)
+
+                asyncio.sleep = _advancing_sleep
+
+                orch = IndicatorOrchestrator()
+                orch.outcome_tracker = None
+                sess = _Sess(
+                    [
+                        _Resp(429, {"retry_after": 20.0}),
+                        _Resp(429, {"retry_after": 20.0}),
+                        _Resp(429, {"retry_after": 20.0}),
+                        _Resp(204, {}),
+                    ],
+                    clock_fn=lambda: now_box[0],
+                )
+                notifier = DiscordNotifier("https://discord.com/api/webhooks/123456789/valid_token_abc")
+                notifier._session = sess
+                orch._notifier = notifier
+
+                feed = {"bars": hist, "obs": t0 + 60}
+
+                async def _fetch(asset, cfg, tf, limit=300, observed_at_utc=None, start_ts_utc=None):
+                    return feed["bars"][-limit:]
+
+                orch._fetch = _fetch
+                orch._effective_observed_ts = lambda cfg, now_ts=None: feed["obs"]
+                await orch._init_buffers()
+                orch._rules.evaluate = lambda ind: [Signal(asset="BTC", timeframe="1h", signal_type="BB_BREAKOUT_UP", message="alert-429x3", price=114.0, ts=t1)] if int(ind.get("ts", 0)) == t1 else []
+                feed["bars"] = hist + [new_bar]
+                feed["obs"] = t1 + 60
+                now_box[0] = base
+
+                with patch("engine.time.time", side_effect=lambda: now_box[0]):
+                    await orch._process_asset_close("BTC", ["1h"], target_close_ts=t1)
+                    for _ in range(10):
+                        await orig_sleep(0)
+                    self.assertEqual(sess.calls, 3)
+                    self.assertEqual(sess.call_times, [base, base + 20.0, base + 40.0])
+                    deliv_key = ("BTC", "1h", "BB_BREAKOUT_UP", t1)
+                    self.assertIn(deliv_key, orch._deferred_retries)
+                    self.assertAlmostEqual(orch._deferred_retries[deliv_key][0], base + 60.0, places=3)
+
+                    now_box[0] = base + 45.0
+                    await orch._process_asset_close("BTC", ["1h"], target_close_ts=t1)
+                    for _ in range(5):
+                        await orig_sleep(0)
+                    self.assertEqual(sess.calls, 3)
+
+                    now_box[0] = base + 61.0
+                    await orch._process_asset_close("BTC", ["1h"], target_close_ts=t1)
+                    for _ in range(5):
+                        await orig_sleep(0)
+                    self.assertEqual(sess.calls, 4)
+                    self.assertIn(deliv_key, orch._delivered_signal_keys)
+                    self.assertNotIn(deliv_key, orch._deferred_retries)
+            finally:
+                CONFIG["assets"] = orig_assets
+                asyncio.sleep = orig_sleep
+
+        asyncio.run(_run())
+
+    def test_round19_major2_run_retry_task_fires_at_due_ts_while_candle_schedulers_sleep(self):
+        """Major 2: IndicatorOrchestrator.run() retry task wakes at retry_after=65s even while Saturday candle schedulers sleep ~3570s."""
+        import heapq
+        from datetime import datetime, timezone
+        from unittest.mock import patch
+        from engine import IndicatorOrchestrator, Signal, CONFIG
+
+        _Resp, _Sess = self._make_mock_http_classes()
+        sat_now = float(int(datetime(2026, 11, 21, 12, 0, 35, tzinfo=timezone.utc).timestamp()))
+        t0 = int(datetime(2026, 11, 20, 21, 0, 0, tzinfo=timezone.utc).timestamp())
+        t1 = t0 + 3600
+        hist = self._build_1h_history(t0, 60)
+        new_bar = Candle(ts=t1, open=112.0, high=115.0, low=111.0, close=114.0)
+
+        async def _run():
+            orig_assets = CONFIG["assets"]
+            orig_webhook = CONFIG.get("discord_webhook_url", "")
+            orig_flush_iv = CONFIG.get("state_flush_interval", 60)
+            orig_disk_iv = CONFIG.get("disk_check_interval", 300)
+            orig_sleep = asyncio.sleep
+            now_box = [sat_now]
+            sleep_heap = []
+            seq = [0]
+
+            async def _virtual_sleep(delay):
+                d = max(0.0, float(delay))
+                if d == 0.0:
+                    await orig_sleep(0)
+                    return
+                loop = asyncio.get_running_loop()
+                fut = loop.create_future()
+                seq[0] += 1
+                heapq.heappush(sleep_heap, (now_box[0] + d, seq[0], fut))
+                try:
+                    await fut
+                except asyncio.CancelledError:
+                    if not fut.done():
+                        fut.cancel()
+                    raise
+
+            with tempfile.TemporaryDirectory() as tmp_dir:
+                orig_state_file = CONFIG["state_file"]
+                try:
+                    CONFIG["assets"] = {"BTC": {**orig_assets["BTC"], "timeframes": ["1h"]}}
+                    CONFIG["discord_webhook_url"] = "https://discord.com/api/webhooks/123456789/valid_token_abc"
+                    CONFIG["state_file"] = os.path.join(tmp_dir, "state.json")
+                    CONFIG["state_flush_interval"] = 5000
+                    CONFIG["disk_check_interval"] = 5000
+
+                    asyncio.sleep = _virtual_sleep
+
+                    orch = IndicatorOrchestrator()
+                    orch.outcome_tracker = None
+                    sched_wait, _target, _due = orch._next_asset_schedule("BTC", now_ts=sat_now)
+                    self.assertGreaterEqual(sched_wait, 3500.0)
+
+                    sess = _Sess(
+                        [_Resp(204, {}), _Resp(429, {"retry_after": 65.0}), _Resp(204, {})],
+                        clock_fn=lambda: now_box[0],
+                    )
+
+                    async def _init_sess():
+                        orch._session = sess
+
+                    class _NoopDash:
+                        async def start(self):
+                            return None
+
+                        async def stop(self):
+                            return None
+
+                    feed = {"bars": hist, "obs": t0 + 60}
+                    poll_count = {"n": 0}
+
+                    async def _fetch(asset, cfg, tf, limit=300, observed_at_utc=None, start_ts_utc=None):
+                        poll_count["n"] += 1
+                        return feed["bars"][-limit:]
+
+                    orch._init_session = _init_sess
+                    orch._fetch = _fetch
+                    orch._effective_observed_ts = lambda cfg, now_ts=None: feed["obs"]
+                    orch._rules.evaluate = lambda ind: [Signal(asset="BTC", timeframe="1h", signal_type="BB_BREAKOUT_UP", message="alert-bg", price=114.0, ts=t1)] if int(ind.get("ts", 0)) == t1 else []
+
+                    with patch("engine.time.time", side_effect=lambda: now_box[0]), \
+                         patch("engine.DashboardServer", lambda *a, **kw: _NoopDash()), \
+                         patch("engine.aiohttp.ClientSession", lambda *a, **kw: sess):
+                        run_task = asyncio.create_task(orch.run())
+                        for _ in range(5):
+                            await orig_sleep(0)
+                        # Pump virtual sleep just past _init_buffers's 1s sleep so run() finishes startup
+                        while sleep_heap and sleep_heap[0][0] <= sat_now + 5.0:
+                            wake_ts, _s, fut = heapq.heappop(sleep_heap)
+                            if fut.done() or fut.cancelled():
+                                continue
+                            now_box[0] = wake_ts
+                            fut.set_result(None)
+                            for _ in range(10):
+                                await orig_sleep(0)
+                        self.assertEqual(sess.calls, 1)
+                        self.assertIsNotNone(orch._notifier)
+                        orch._notifier._session = sess
+
+                        feed["bars"] = hist + [new_bar]
+                        feed["obs"] = t1 + 60
+                        polls_before_wait = poll_count["n"]
+                        await orch._process_asset_close("BTC", ["1h"], target_close_ts=t1)
+                        for _ in range(10):
+                            await orig_sleep(0)
+                        self.assertEqual(sess.calls, 2)
+                        deliv_key = ("BTC", "1h", "BB_BREAKOUT_UP", t1)
+                        self.assertIn(deliv_key, orch._deferred_retries)
+
+                        t_defer = now_box[0]
+                        while sleep_heap and sleep_heap[0][0] <= t_defer + 70.0:
+                            wake_ts, _s, fut = heapq.heappop(sleep_heap)
+                            if fut.done() or fut.cancelled():
+                                continue
+                            now_box[0] = wake_ts
+                            fut.set_result(None)
+                            for _ in range(10):
+                                await orig_sleep(0)
+
+                        self.assertEqual(sess.calls, 3)
+                        self.assertAlmostEqual(sess.call_times[-1], t_defer + 65.0, places=3)
+                        self.assertEqual(poll_count["n"], polls_before_wait + 1)
+                        self.assertIn(deliv_key, orch._delivered_signal_keys)
+                        self.assertNotIn(deliv_key, orch._deferred_retries)
+
+                        run_task.cancel()
+                        await asyncio.gather(run_task, return_exceptions=True)
+                finally:
+                    CONFIG["assets"] = orig_assets
+                    CONFIG["discord_webhook_url"] = orig_webhook
+                    CONFIG["state_file"] = orig_state_file
+                    CONFIG["state_flush_interval"] = orig_flush_iv
+                    CONFIG["disk_check_interval"] = orig_disk_iv
+                    asyncio.sleep = orig_sleep
+
+        asyncio.run(_run())
+
+
+
 if __name__ == "__main__":
     unittest.main()
 
