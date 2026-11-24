@@ -6484,6 +6484,126 @@ class TestRound17AuditFixes(unittest.TestCase):
         asyncio.run(_run())
 
 
+class TestRound18AuditFixes(unittest.TestCase):
+    """Regression suite for Round 17 Audit findings (2 Majors)."""
+
+    def test_major1_poll_ohlcv_correction_republishes_advice_matching_hot_reload(self):
+        """Major 1: Same-timestamp OHLCV correction via poll republishes advice (not stale cache) and matches hot-reload payload."""
+        from engine import IndicatorOrchestrator, SignalOutcomeTracker, CONFIG
+
+        t0 = 1700006400
+        hist = [
+            Candle(ts=t0 - (59 - i) * 3600, open=100.0 + i * 0.5, high=101.0 + i * 0.5, low=99.5 + i * 0.5, close=100.5 + i * 0.5)
+            for i in range(60)
+        ]
+        revised = list(hist[:-1]) + [Candle(ts=t0, open=129.5, high=130.0, low=90.0, close=95.0)]
+
+        async def _make(tmp_dir, name):
+            orch = IndicatorOrchestrator()
+            orch.outcome_tracker = SignalOutcomeTracker(db_path=os.path.join(tmp_dir, name))
+            state = {"rev": False}
+
+            async def _fetch(asset, cfg, tf, limit=300, observed_at_utc=None, start_ts_utc=None):
+                return (revised if state["rev"] else hist)[-limit:]
+
+            orch._fetch = _fetch
+            orch._effective_observed_ts = lambda cfg, now_ts=None: t0 + 60
+            await orch._init_buffers()
+            return orch, state
+
+        async def _run():
+            with tempfile.TemporaryDirectory() as tmp_dir:
+                orig_assets = CONFIG["assets"]
+                orig_sleep = asyncio.sleep
+                try:
+                    CONFIG["assets"] = {"BTC": {**orig_assets["BTC"], "timeframes": ["1h"]}}
+                    async def _no_sleep(_): return None
+                    asyncio.sleep = _no_sleep
+
+                    o_poll, st_poll = await _make(tmp_dir, "r18_m1_poll.db")
+                    before = o_poll._latest_advice["BTC"]["1h"]
+                    st_poll["rev"] = True
+                    await o_poll._process_asset_close("BTC", ["1h"], target_close_ts=t0)
+                    after_poll = o_poll._latest_advice["BTC"]["1h"]
+                    self.assertIsNot(after_poll, before)
+
+                    o_reload, st_reload = await _make(tmp_dir, "r18_m1_reload.db")
+                    st_reload["rev"] = True
+                    await o_reload.reload_asset_buffers(["BTC"])
+                    after_reload = o_reload._latest_advice["BTC"]["1h"]
+
+                    self.assertEqual(after_poll.action, after_reload.action)
+                    self.assertEqual(after_poll.confidence_score, after_reload.confidence_score)
+                    self.assertEqual(after_poll.entry_type, after_reload.entry_type)
+                finally:
+                    CONFIG["assets"] = orig_assets
+                    asyncio.sleep = orig_sleep
+
+        asyncio.run(_run())
+
+    def test_major2_429_over_budget_retried_after_retry_after_window_independent_of_checkpoint(self):
+        """Major 2: HTTP 429 with retry_after=65 is NOT resent early and IS resent via poll flush after the window, regardless of checkpoint."""
+        from unittest.mock import patch
+        from engine import IndicatorOrchestrator, DiscordNotifier, Signal
+
+        class _Resp:
+            def __init__(self, status, body, headers=None):
+                self.status = status
+                self._body = body
+                self.headers = headers or {}
+            async def json(self, content_type=None):
+                return self._body
+            async def __aenter__(self):
+                return self
+            async def __aexit__(self, *args):
+                return False
+
+        class _Sess:
+            closed = False
+            def __init__(self, responses):
+                self._responses = list(responses)
+                self.calls = 0
+            def post(self, *args, **kwargs):
+                self.calls += 1
+                return self._responses.pop(0)
+
+        async def _run():
+            orch = IndicatorOrchestrator()
+            notifier = DiscordNotifier("https://discord.com/api/webhooks/123456789/valid_token_abc")
+            sess = _Sess([_Resp(429, {"retry_after": 65.0}), _Resp(204, {})])
+            notifier._session = sess
+            orch._notifier = notifier
+            sig = Signal(asset="BTC", timeframe="1h", signal_type="BB_BREAKOUT_UP", message="x", price=100.0, ts=1700006400)
+            key = ("BTC", "1h", "BB_BREAKOUT_UP", 1700006400)
+            base = 1_800_000_000.0
+
+            with patch("engine.time.time", return_value=base):
+                await orch._dispatch_signal_once(sig, key)
+            self.assertEqual(sess.calls, 1)
+            self.assertIn(key, orch._deferred_retries)
+
+            # Candle checkpoint advances (queue pruning) -> deferred retry must survive
+            orch._prune_retry_queue_for_stream("BTC", "1h", 1700006400 + 3600)
+
+            # Too early (30s < 65s): no resend
+            with patch("engine.time.time", return_value=base + 30):
+                orch._flush_deferred_retries()
+                await asyncio.sleep(0)
+                await asyncio.sleep(0)
+            self.assertEqual(sess.calls, 1)
+
+            # After window (70s >= 65s): resend succeeds and clears deferred entry
+            with patch("engine.time.time", return_value=base + 70):
+                orch._flush_deferred_retries()
+                for _ in range(5):
+                    await asyncio.sleep(0)
+            self.assertEqual(sess.calls, 2)
+            self.assertIn(key, orch._delivered_signal_keys)
+            self.assertNotIn(key, orch._deferred_retries)
+
+        asyncio.run(_run())
+
+
 if __name__ == "__main__":
     unittest.main()
 

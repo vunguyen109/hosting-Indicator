@@ -3967,6 +3967,7 @@ class DiscordNotifier:
 
     async def send(self, text: str, retries: int = 3) -> bool:
         """Send a JSON payload to Discord Webhook (redirects disabled). Returns True on HTTP 200/204."""
+        self.last_retry_after_seconds = None
         if not self._is_enabled:
             return True
         payload = {"content": str(text)[:2000]}
@@ -4004,6 +4005,7 @@ class DiscordNotifier:
                             retry_after = 1.0
                         max_wait = float(getattr(self, "_max_retry_after_seconds", 60.0))
                         if retry_after > max_wait:
+                            self.last_retry_after_seconds = float(retry_after)
                             logger.warning(
                                 f"Discord Webhook HTTP 429 retry_after={retry_after:.2f}s exceeds budget ({max_wait:.1f}s); "
                                 f"aborting delivery without early retry."
@@ -7748,6 +7750,8 @@ class IndicatorOrchestrator:
         self._delivered_signal_keys: dict[tuple[str, str, str, int], bool] = {}
         self._inflight_signal_keys: set[tuple[str, str, str, int]] = set()
         self._pending_retry_by_candle: dict[tuple[str, str, int], dict[str, Signal]] = {}
+        self._deferred_retries: dict[tuple[str, str, str, int], tuple[float, Signal, int]] = {}
+        self._advice_refresh_streams: set[tuple[str, str]] = set()
         self._pending_simultaneous_batches: dict[str, tuple[int, list[str], int, float]] = {}
         self._pending_batch_retry_seconds: float = 5.0
         self._pending_batch_max_attempts: int = 6
@@ -8446,6 +8450,39 @@ class IndicatorOrchestrator:
                 co_closing.append(tf)
         return co_closing
 
+    def _defer_failed_signal(self, deliv_key: tuple[str, str, str, int], sig: Signal, retry_after_s: float) -> None:
+        """Store a failed delivery with an absolute due time (independent of candle checkpoint), bounded in size and attempts."""
+        prev = self._deferred_retries.get(deliv_key)
+        attempts = (prev[2] + 1) if prev is not None else 1
+        if attempts > 5:
+            self._deferred_retries.pop(deliv_key, None)
+            return
+        self._deferred_retries[deliv_key] = (time.time() + max(0.0, float(retry_after_s)), sig, attempts)
+        while len(self._deferred_retries) > 200:
+            oldest = next(iter(self._deferred_retries))
+            self._deferred_retries.pop(oldest, None)
+
+    def _flush_deferred_retries(self) -> None:
+        """Re-dispatch deferred failed deliveries whose retry_after window has elapsed (called every poll, checkpoint-independent)."""
+        if not self._deferred_retries or (self._notifier is None and self._tg is None):
+            return
+        now = time.time()
+        for key, (due, sig, _att) in list(self._deferred_retries.items()):
+            if key in self._delivered_signal_keys:
+                self._deferred_retries.pop(key, None)
+                continue
+            if now >= due and key not in self._inflight_signal_keys:
+                asyncio.create_task(self._dispatch_signal_once(sig, key))
+
+    def _refresh_published_advice(self, asset: str, tfs: list[str]) -> None:
+        """Recompute published advice from the latest as-of snapshots after history was corrected (tracker/alerts untouched)."""
+        for tf in tfs:
+            buf = self._bufs.get(asset, {}).get(tf)
+            ind = self._latest_indicators.get(asset, {}).get(tf)
+            if buf is None or buf.latest is None or ind is None:
+                continue
+            self._compute_advice_for_asset(asset, tf, ind, decision_ts_utc=int(buf.latest.ts))
+
     def _prune_retry_queue_for_stream(self, asset: str, tf: str, up_to_ts: int) -> None:
         """Drop retry buckets for candles older than the advanced stream checkpoint so queue never grows unbounded."""
         stale = [
@@ -8491,19 +8528,23 @@ class IndicatorOrchestrator:
                     bucket.pop(sig_type, None)
                     if not bucket:
                         self._pending_retry_by_candle.pop(candle_key, None)
+                self._deferred_retries.pop(deliv_key, None)
             else:
-                # True delivery failure -> retain for bounded per-candle replay retry
+                # True delivery failure -> retain for bounded per-candle replay retry + time-based deferred retry
                 bucket = self._pending_retry_by_candle.setdefault(candle_key, {})
                 bucket[sig_type] = sig
                 if len(self._pending_retry_by_candle) > 200:
                     oldest_c = next(iter(self._pending_retry_by_candle))
                     self._pending_retry_by_candle.pop(oldest_c, None)
+                ra = getattr(self._notifier, "last_retry_after_seconds", None) if self._notifier is not None else None
+                self._defer_failed_signal(deliv_key, sig, float(ra) if ra else 0.0)
         except Exception as exc:
             bucket = self._pending_retry_by_candle.setdefault(candle_key, {})
             bucket[sig_type] = sig
             if len(self._pending_retry_by_candle) > 200:
                 oldest_c = next(iter(self._pending_retry_by_candle))
                 self._pending_retry_by_candle.pop(oldest_c, None)
+            self._defer_failed_signal(deliv_key, sig, 0.0)
             logger.warning(f"[Notifier] Signal delivery failed for {deliv_key}: {redact(exc)}")
         finally:
             self._inflight_signal_keys.discard(deliv_key)
@@ -8700,6 +8741,8 @@ class IndicatorOrchestrator:
         enabled_tfs = CONFIG.get("TRACKER_ENABLED_TIMEFRAMES", ["1h", "4h"])
         bars_by_ts: dict[int, list[tuple[str, Candle]]] = {}
         halted_tfs: set[str] = set()
+        refresh_tfs: set[str] = set()
+        self._flush_deferred_retries()
 
         for tf in due_tfs:
             buf, last_proc, to_push, new_closed = staged[tf]
@@ -8725,6 +8768,7 @@ class IndicatorOrchestrator:
                         ind_merged = _compute_indicators_with_zone(buf)
                         self._latest_indicators.setdefault(asset, {})[tf] = ind_merged
                         self._seed_rules_from_buffer(asset, tf, buf)
+                        refresh_tfs.add(tf)
                     else:
                         for c in older_bars:
                             self._push_if_not_older(buf, c)
@@ -8832,6 +8876,11 @@ class IndicatorOrchestrator:
                             continue
                 self._last_processed_close_ts[(asset, tf)] = ts_step
                 self._prune_retry_queue_for_stream(asset, tf, ts_step)
+
+        if refresh_tfs:
+            # Corrected history on already-processed bars: republish advice for the changed streams AND their MTF peers
+            # (tracker checkpoints and alert-delivery state are intentionally untouched).
+            self._refresh_published_advice(asset, sorted(set(self._bufs.get(asset, {}).keys())))
 
         if target_deferred:
             return {}
