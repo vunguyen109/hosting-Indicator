@@ -2882,7 +2882,12 @@ class SignalOutcomeTracker:
         """Alias for maybe_create_track() matching TASK specification."""
         return self.maybe_create_track(asset=asset, timeframe=timeframe, advice=advice, candle_ts=candle_ts)
 
-    def get_stream_last_ts(self, asset: str, timeframe: str) -> Optional[int]:
+    def get_stream_last_ts(
+        self,
+        asset: str,
+        timeframe: str,
+        clean_only_when_closed: bool = False,
+    ) -> Optional[int]:
         """Return latest recorded candle/track timestamp in signal_tracks for (asset, timeframe), or None if empty."""
         active_tr = self._active_tracks.get(f"{asset}_{timeframe}")
         if active_tr is not None:
@@ -2893,14 +2898,14 @@ class SignalOutcomeTracker:
             )
         try:
             with self._get_connection() as conn:
-                row = conn.execute(
-                    """
+                sql = """
                     SELECT MAX(COALESCE(last_evaluated_candle_ts, closed_at_ts, signal_candle_ts, created_at_ts)) AS max_ts
                     FROM signal_tracks
                     WHERE asset = ? AND timeframe = ?
-                    """,
-                    (asset, timeframe),
-                ).fetchone()
+                """
+                if clean_only_when_closed:
+                    sql += " AND (data_quality IS NULL OR data_quality != 'suspect_tz')"
+                row = conn.execute(sql, (asset, timeframe)).fetchone()
                 if row and row["max_ts"] is not None:
                     return int(row["max_ts"])
         except Exception as exc:
@@ -8179,6 +8184,10 @@ class IndicatorOrchestrator:
                     else active.created_at_ts
                 )
                 anchor_from_suspect_track = (active.data_quality == "suspect_tz")
+            else:
+                closed_cp = self.outcome_tracker.get_stream_last_ts(asset, tf, clean_only_when_closed=True)
+                if closed_cp and int(closed_cp) > 0:
+                    anchor = int(closed_cp)
         if anchor > 0:
             to_push: list[Candle] = []
             contiguous_new: list[Candle] = []
@@ -8323,6 +8332,7 @@ class IndicatorOrchestrator:
         self,
         asset: str,
         asset_staged: dict[str, list[Candle]],
+        anchor_by_tf: Optional[dict[str, int]] = None,
     ) -> dict[str, list[Candle]]:
         """
         WP-3: During startup (_init_buffers) or hot-reload (reload_asset_buffers), verify that
@@ -8369,20 +8379,41 @@ class IndicatorOrchestrator:
                             earliest_req_tfs = req_tfs
                         break
 
-            # 2) If a co-closing peer returned completely empty ([]), hold back the latest shared boundary in bars
-            for c in reversed(bars):
-                c_ts = int(c.ts)
-                req_tfs = self._expected_co_closing_tfs(asset, c_ts, active_tfs=active_tfs)
-                if len(req_tfs) > 1:
-                    missing_empty = [
-                        rtf for rtf in req_tfs
-                        if rtf != tf and max_ts_by_tf.get(rtf, 0) == 0
-                    ]
-                    if missing_empty:
-                        if earliest_blocked_ts is None or c_ts < earliest_blocked_ts:
-                            earliest_blocked_ts = c_ts
-                            earliest_req_tfs = req_tfs
-                    break
+            # 2) If a co-closing peer returned completely empty ([]):
+            # - When a prior stream/DB anchor exists, halt at the EARLIEST unpaired shared boundary >= anchor
+            #   so replay and checkpoint never advance past missing MTF boundaries.
+            # - When no prior anchor exists (fresh day-1 startup), hold back the latest shared boundary.
+            tf_anchor = int((anchor_by_tf or {}).get(tf, 0) or 0)
+            if tf_anchor > 0:
+                for c in bars:
+                    c_ts = int(c.ts)
+                    if c_ts < tf_anchor:
+                        continue
+                    req_tfs = self._expected_co_closing_tfs(asset, c_ts, active_tfs=active_tfs)
+                    if len(req_tfs) > 1:
+                        missing_empty = [
+                            rtf for rtf in req_tfs
+                            if rtf != tf and max_ts_by_tf.get(rtf, 0) == 0
+                        ]
+                        if missing_empty:
+                            if earliest_blocked_ts is None or c_ts < earliest_blocked_ts:
+                                earliest_blocked_ts = c_ts
+                                earliest_req_tfs = req_tfs
+                            break
+            else:
+                for c in reversed(bars):
+                    c_ts = int(c.ts)
+                    req_tfs = self._expected_co_closing_tfs(asset, c_ts, active_tfs=active_tfs)
+                    if len(req_tfs) > 1:
+                        missing_empty = [
+                            rtf for rtf in req_tfs
+                            if rtf != tf and max_ts_by_tf.get(rtf, 0) == 0
+                        ]
+                        if missing_empty:
+                            if earliest_blocked_ts is None or c_ts < earliest_blocked_ts:
+                                earliest_blocked_ts = c_ts
+                                earliest_req_tfs = req_tfs
+                        break
 
         if earliest_blocked_ts is not None:
             logger.warning(
@@ -8472,6 +8503,16 @@ class IndicatorOrchestrator:
                 orig_latest_ts = int(orig_buf.latest.ts) if (orig_buf and orig_buf.latest) else 0
                 synced_last_ts = int(synced_bars[-1].ts)
                 replay_bars = synced_bars[-1:] if synced_last_ts >= orig_latest_ts else []
+            elif has_empty_peer:
+                # Peer TF returned empty ([]) while DB/stream already has an anchor:
+                # do NOT replay or advance decision checkpoint past missing MTF context;
+                # hold decision checkpoint at the confirmed pre-outage anchor and let unsynced_tail backfill OHLC-safe tracks.
+                replay_bars = []
+                if prev_cp == 0 and replay_after > 0:
+                    self._last_processed_close_ts[(asset, tf)] = min(
+                        int(orig_buf.latest.ts) if (orig_buf and orig_buf.latest) else int(replay_after),
+                        int(replay_after),
+                    )
             elif inclusive:
                 replay_bars = [c for c in synced_bars if int(c.ts) >= replay_after]
             else:
@@ -8591,6 +8632,12 @@ class IndicatorOrchestrator:
             ):
                 self._compute_advice_for_asset(asset, tf, ind_tail, decision_ts_utc=buf_latest_ts)
             if synced_bars_tf and buf_latest_ts > 0 and tf not in db_halted_tfs:
+                has_db_anchor = bool(
+                    int(prev_cps.get(tf, 0)) > 0
+                    or (self.outcome_tracker and self.outcome_tracker.get_stream_last_ts(asset, tf, clean_only_when_closed=True) is not None)
+                )
+                if has_empty_peer and has_db_anchor:
+                    continue
                 cp_val = pending_cps.get(tf, min(buf_latest_ts, synced_last_ts)) if tf in replayed_tfs else min(buf_latest_ts, synced_last_ts)
                 prev_saved = int(self._last_processed_close_ts.get((asset, tf), 0))
                 if cp_val > prev_saved:
@@ -8606,7 +8653,11 @@ class IndicatorOrchestrator:
                 raw_bars = raw_staged.get(tf, [])
                 synced_bars_tf = synced_staged.get(tf, [])
                 synced_last_ts = int(synced_bars_tf[-1].ts) if synced_bars_tf else 0
-                unsynced_tail = [c for c in raw_bars if int(c.ts) > synced_last_ts] if synced_bars_tf else list(raw_bars)
+                unsynced_tail = (
+                    list(raw_bars)
+                    if (has_empty_peer or not synced_bars_tf)
+                    else [c for c in raw_bars if int(c.ts) > synced_last_ts]
+                )
                 if unsynced_tail:
                     self.outcome_tracker.backfill_active_tracks(
                         asset,
@@ -8640,7 +8691,13 @@ class IndicatorOrchestrator:
                 await asyncio.sleep(1)   # respect rate limits during init
 
             # WP-3: Trim unpaired shared-close tail (e.g. 1h has T+4h while 4h is missing T+4h or empty) before pushing/advising
-            synced_staged = self._trim_unpaired_shared_tail(asset, asset_raw_staged)
+            anchor_by_tf = {
+                tf: int(self.outcome_tracker.get_stream_last_ts(asset, tf, clean_only_when_closed=True) or 0)
+                if self.outcome_tracker
+                else 0
+                for tf in cfg["timeframes"]
+            }
+            synced_staged = self._trim_unpaired_shared_tail(asset, asset_raw_staged, anchor_by_tf=anchor_by_tf)
             raw_by_asset[asset] = asset_raw_staged
             synced_by_asset[asset] = synced_staged
             for tf in cfg["timeframes"]:
@@ -8724,7 +8781,15 @@ class IndicatorOrchestrator:
                 await asyncio.sleep(1)
 
             # WP-3: Trim unpaired shared-close tail before committing buffers, computing advice, or advancing checkpoint
-            synced_staged = self._trim_unpaired_shared_tail(asset, staged_to_push)
+            anchor_by_tf = {
+                tf: int(
+                    prev_cps.get(tf)
+                    or (self.outcome_tracker.get_stream_last_ts(asset, tf, clean_only_when_closed=True) if self.outcome_tracker else 0)
+                    or 0
+                )
+                for tf in cfg["timeframes"]
+            }
+            synced_staged = self._trim_unpaired_shared_tail(asset, staged_to_push, anchor_by_tf=anchor_by_tf)
             for tf in cfg["timeframes"]:
                 buf = self._bufs[asset][tf]
                 self._merge_historical_into_buffer(buf, synced_staged.get(tf, []))
@@ -8766,15 +8831,14 @@ class IndicatorOrchestrator:
         return []
 
     def _oldest_checkpoint(self, asset: str, tf: str) -> int:
-        """Return oldest non-zero checkpoint across stream _last_processed_close_ts, buffer, and active track."""
+        """Return oldest non-zero checkpoint across stream _last_processed_close_ts, buffer, and active/SQLite track."""
         candidates: list[int] = []
         stream_ts = self._last_processed_close_ts.get((asset, tf), 0)
+        buf = self._bufs.get(asset, {}).get(tf)
         if stream_ts > 0:
             candidates.append(int(stream_ts))
-        else:
-            buf = self._bufs.get(asset, {}).get(tf)
-            if buf and buf.latest:
-                candidates.append(int(buf.latest.ts))
+        elif buf and buf.latest:
+            candidates.append(int(buf.latest.ts))
         if self.outcome_tracker:
             active = self.outcome_tracker._active_tracks.get(f"{asset}_{tf}")
             if active is not None:
@@ -8785,6 +8849,10 @@ class IndicatorOrchestrator:
                 )
                 if tr_ts and int(tr_ts) > 0:
                     candidates.append(int(tr_ts))
+            elif stream_ts == 0 and (buf is None or len(buf) == 0):
+                db_ts = self.outcome_tracker.get_stream_last_ts(asset, tf, clean_only_when_closed=True)
+                if db_ts and int(db_ts) > 0:
+                    candidates.append(int(db_ts))
         return min(candidates) if candidates else 0
 
     def _compute_fetch_limit(self, asset: str, tf: str, now_utc: int) -> int:
@@ -8806,13 +8874,17 @@ class IndicatorOrchestrator:
     ) -> list[Candle]:
         """
         D1/D2: Fetch closed candles covering the full gap from oldest checkpoint to obs_ts.
-        Paginates in chunks of up to 300 bars starting from anchor when missed bars exceed 300.
+        Paginates in chunks of up to 300 bars starting before anchor (including warmup bars on cold startup)
+        when missed bars + warmup exceed 300.
         """
         import inspect
 
         tf_sec = TF_SECONDS.get(tf, 3600)
         anchor = self._oldest_checkpoint(asset, tf)
+        buf_cur = self._bufs.get(asset, {}).get(tf)
+        warmup_bars = 120 if (buf_cur is None or len(buf_cur) == 0) else 0
         missed_bars = ((obs_ts - anchor) // tf_sec + 2) if (anchor > 0 and obs_ts > anchor) else min_limit
+        total_needed = (missed_bars + warmup_bars) if (anchor > 0 and obs_ts > anchor) else min_limit
 
         fetch_fn = self._fetch
         accepts_start = False
@@ -8825,15 +8897,15 @@ class IndicatorOrchestrator:
         except Exception:
             accepts_start = False
 
-        if missed_bars <= 300 or not accepts_start or anchor <= 0:
-            lim = max(min_limit, min(300, int(missed_bars)))
+        if total_needed <= 300 or not accepts_start or anchor <= 0:
+            lim = max(min_limit, min(300, int(total_needed)))
             return await fetch_fn(asset, cfg, tf, limit=lim, observed_at_utc=obs_ts)
 
-        # Paginate forward from first missing candle open_ts (= anchor) in chunks of 300
+        # Paginate forward from pre-anchor warmup start in chunks of 300
         collected_by_ts: dict[int, Candle] = {}
-        cursor_start = int(anchor)
+        cursor_start = max(1, int(anchor) - warmup_bars * tf_sec)
         is_td = (cfg.get("source") == "twelvedata")
-        max_pages = min(50, (missed_bars // 250) + 3)
+        max_pages = min(50, (total_needed // 250) + 3)
         for _ in range(max_pages):
             if cursor_start >= obs_ts:
                 break
