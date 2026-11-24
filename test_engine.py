@@ -9063,24 +9063,361 @@ class TestRound28AuditFixes(unittest.TestCase):
 
             return asyncio.run(_inner())
 
-        # Case A: pending_limit=1 -> expires at t_next consistently across poll, reload, restart
+        # Case A: pending_limit=1 -> holds pending_entry while 4h is delayed so late MTF advice can evaluate first, then expires when 4h arrives
         for md in ("poll", "reload", "restart"):
             row_before, row_after, _ = _run_mode(md, pending_limit=1, delayed_invalidated=False)
-            self.assertEqual(row_before, ("expired", None, t_next, t_next), f"Expiry mismatch for {md}")
+            self.assertEqual(row_before, ("pending_entry", None, t_signal, None), f"Premature advance before 4h for {md}")
             self.assertEqual(row_after, ("expired", None, t_next, t_next), f"Post-4h expiry mismatch for {md}")
 
-        # Case B: pending_limit=5, non-invalidated -> stays pending with pending_bars_elapsed=1 (no double-count when 4h arrives!)
+        # Case B: pending_limit=5, non-invalidated -> holds before 4h, advances cleanly to pending_bars_elapsed=1 when 4h arrives
         for md in ("poll", "reload", "restart"):
             row_before, row_after, pending_elapsed = _run_mode(md, pending_limit=5, delayed_invalidated=False)
-            self.assertEqual(row_before, ("pending_entry", None, t_next, None))
+            self.assertEqual(row_before, ("pending_entry", None, t_signal, None))
             self.assertEqual(row_after, ("pending_entry", None, t_next, None))
             self.assertEqual(pending_elapsed, 1)
 
         # Case C: pending_limit=5, 4h arrives with invalidated MTF advice at t_next -> invalidated consistently across all 3 flows!
         for md in ("poll", "reload", "restart"):
             row_before, row_after, _ = _run_mode(md, pending_limit=5, delayed_invalidated=True)
-            self.assertEqual(row_before, ("pending_entry", None, t_next, None))
+            self.assertEqual(row_before, ("pending_entry", None, t_signal, None))
             self.assertEqual(row_after, ("invalidated", None, t_next, t_next))
+
+
+class TestRound29AuditFixes(unittest.TestCase):
+    def test_round29_major1_limit_order_defers_unfilled_unsynced_bar_so_late_4h_after_multiple_1h_cancels_before_fill_or_expires(self):
+        """Major 1: Unfilled BUY limit at unsynced 04:00 defers across poll/reload/restart even after 05:00..06:00 settle; late 4h cancels INVALIDATED or EXPIRED at 04:00 instead of falsely filling 05:00."""
+        import copy as _copy
+        import sqlite3 as _sqlite3
+        from engine import CircularBuffer, IndicatorOrchestrator, SignalOutcomeTracker, TrackStatus, TradeAdvice, CONFIG
+
+        t0_4h = 1700006400     # 00:00 UTC
+        t_signal = 1700017200  # 03:00 UTC
+        t_0400 = 1700020800    # 04:00 UTC (shared 1h+4h; 1h low=101 > 100 unfilled)
+        t_0500 = 1700024400    # 05:00 UTC (1h open=99, low=94 — would fill & SL if not cancelled at 04:00!)
+        t_0600 = 1700028000    # 06:00 UTC (additional settled 1h bar)
+        obs_ts = t_0600 + 60
+
+        bars_1h_base = [
+            Candle(ts=t_signal - i * 3600, open=100.0, high=101.0, low=99.0, close=100.0, volume=100.0)
+            for i in range(60, 0, -1)
+        ] + [
+            Candle(ts=t_signal, open=100.0, high=101.0, low=99.0, close=100.0, volume=100.0),
+            Candle(ts=t_0400, open=102.0, high=104.0, low=101.0, close=103.0, volume=100.0),
+            Candle(ts=t_0500, open=99.0, high=99.5, low=94.0, close=94.5, volume=100.0),
+            Candle(ts=t_0600, open=95.0, high=96.0, low=94.0, close=95.5, volume=100.0),
+        ]
+        bars_4h_base = [
+            Candle(ts=t0_4h - i * 14400, open=100.0, high=101.0, low=99.0, close=100.0, volume=400.0)
+            for i in range(60, 0, -1)
+        ] + [
+            Candle(ts=t0_4h, open=100.0, high=101.0, low=99.0, close=100.0, volume=400.0),
+        ]
+
+        def _run_scenario(mode: str, invalidate_at_0400: bool, pending_limit: int, on_time_4h: bool):
+            async def _inner():
+                orig_assets = _copy.deepcopy(CONFIG["assets"])
+                orig_pending = _copy.deepcopy(CONFIG["TRACK_PENDING_EXPIRY_CANDLES"])
+                orig_sleep = asyncio.sleep
+                bars_4h = list(bars_4h_base)
+                if on_time_4h:
+                    bars_4h.append(Candle(ts=t_0400, open=102.0, high=104.0, low=101.0, close=103.0, volume=400.0))
+                try:
+                    CONFIG["TRACK_PENDING_EXPIRY_CANDLES"] = {"1h": pending_limit, "4h": 5}
+                    with tempfile.TemporaryDirectory() as tmp_dir:
+                        db_path = f"{tmp_dir}/r29_m1.db"
+                        tracker = SignalOutcomeTracker(db_path, dict(CONFIG))
+                        adv = TradeAdvice(
+                            action="BUY",
+                            confidence="Cao",
+                            confidence_score=4,
+                            entry_type="wait_pullback",
+                            entry_price=100.0,
+                            stop_loss=95.0,
+                            take_profit_1=105.0,
+                            take_profit_2=110.0,
+                        )
+                        tracker.maybe_create_track("XAU", "1h", adv, candle_ts=t_signal)
+
+                        async def _no_sleep(*_args, **_kwargs):
+                            return None
+
+                        asyncio.sleep = _no_sleep
+                        CONFIG["assets"] = {
+                            "XAU": {
+                                "enabled": True,
+                                "source": "twelvedata",
+                                "symbol": "XAU/USD",
+                                "timeframes": ["1h", "4h"],
+                                "poll_interval": 300,
+                            }
+                        }
+                        orch = IndicatorOrchestrator()
+                        orch.outcome_tracker = tracker
+
+                        if on_time_4h:
+                            bars_1h = [c for c in bars_1h_base if int(c.ts) <= t_0500]
+                            eff_obs = t_0500 + 60
+                        else:
+                            bars_1h = list(bars_1h_base)
+                            eff_obs = obs_ts
+
+                        async def _fetch(asset, cfg, tf, limit=2, observed_at_utc=None, start_ts_utc=None):
+                            src = bars_1h if tf == "1h" else bars_4h
+                            return [c for c in src if start_ts_utc is None or int(c.ts) >= int(start_ts_utc)]
+
+                        orch._fetch = _fetch
+                        orch._effective_observed_ts = lambda cfg, now_ts=None: eff_obs
+
+                        orig_compute = orch._compute_advice_for_asset
+
+                        def _custom_advice(a, tf, ind, decision_ts_utc=None):
+                            if a == "XAU" and tf == "1h" and decision_ts_utc == t_0400:
+                                status = "invalidated" if invalidate_at_0400 else "fresh"
+                                res_adv = TradeAdvice(
+                                    action="BUY" if not invalidate_at_0400 else "WAIT",
+                                    confidence="Cao" if not invalidate_at_0400 else "Thấp",
+                                    confidence_score=4 if not invalidate_at_0400 else 1,
+                                    entry_type="wait_pullback",
+                                    entry_price=100.0,
+                                    stop_loss=95.0,
+                                    take_profit_1=105.0,
+                                    validity={"status": status, "reason": "test_0400"},
+                                )
+                                orch._latest_advice.setdefault(a, {})[tf] = res_adv
+                                return res_adv
+                            return orig_compute(a, tf, ind, decision_ts_utc=decision_ts_utc)
+
+                        orch._compute_advice_for_asset = _custom_advice
+
+                        if mode == "restart":
+                            await orch._init_buffers()
+                        else:
+                            orch._bufs["XAU"] = {
+                                "1h": CircularBuffer(CONFIG["buffer_size"], "XAU", "1h"),
+                                "4h": CircularBuffer(CONFIG["buffer_size"], "XAU", "4h"),
+                            }
+                            for c in [b for b in bars_1h if int(b.ts) <= t_signal]:
+                                orch._push_if_not_older(orch._bufs["XAU"]["1h"], c)
+                            for c in bars_4h_base:
+                                orch._push_if_not_older(orch._bufs["XAU"]["4h"], c)
+                            orch._last_processed_close_ts[("XAU", "1h")] = t_signal
+                            orch._last_processed_close_ts[("XAU", "4h")] = t0_4h
+                            if mode == "reload":
+                                await orch.reload_asset_buffers(["XAU"])
+                            else:
+                                await orch._process_asset_close("XAU", ["1h", "4h"], target_close_ts=t_0400)
+
+                        conn = _sqlite3.connect(db_path)
+                        try:
+                            row_step1 = conn.execute(
+                                "SELECT status, actual_entry, last_evaluated_candle_ts, closed_at_ts FROM signal_tracks WHERE signal_candle_ts=?",
+                                (t_signal,),
+                            ).fetchone()
+                        finally:
+                            conn.close()
+
+                        row_step2 = row_step1
+                        if not on_time_4h:
+                            bars_4h.append(Candle(ts=t_0400, open=102.0, high=104.0, low=101.0, close=103.0, volume=400.0))
+                            await orch._process_asset_close("XAU", ["1h", "4h"], target_close_ts=t_0400)
+                            conn = _sqlite3.connect(db_path)
+                            try:
+                                row_step2 = conn.execute(
+                                    "SELECT status, actual_entry, last_evaluated_candle_ts, closed_at_ts FROM signal_tracks WHERE signal_candle_ts=?",
+                                    (t_signal,),
+                                ).fetchone()
+                            finally:
+                                conn.close()
+                        return row_step1, row_step2
+                finally:
+                    CONFIG["assets"] = orig_assets
+                    CONFIG["TRACK_PENDING_EXPIRY_CANDLES"] = orig_pending
+                    asyncio.sleep = orig_sleep
+
+            return asyncio.run(_inner())
+
+        # Baseline on-time 4h with invalidated advice at 04:00 -> invalidated at 04:00, actual_entry=None
+        _, on_time_inv = _run_scenario("poll", invalidate_at_0400=True, pending_limit=5, on_time_4h=True)
+        self.assertEqual(on_time_inv, ("invalidated", None, t_0400, t_0400))
+
+        # Delayed 4h (arriving AFTER 04:00, 05:00, 06:00 settled) -> MUST match on-time result across poll, reload, restart!
+        for md in ("poll", "reload", "restart"):
+            before_inv, after_inv = _run_scenario(md, invalidate_at_0400=True, pending_limit=5, on_time_4h=False)
+            self.assertEqual(before_inv, ("pending_entry", None, t_signal, None), f"Premature advance in {md}")
+            self.assertEqual(after_inv, on_time_inv, f"Delayed 4h invalidated mismatch in {md}")
+
+        # Pending expiry threshold reached at 04:00 (pending_limit=1, valid advice at 04:00) -> expires at 04:00 across all flows!
+        _, on_time_exp = _run_scenario("poll", invalidate_at_0400=False, pending_limit=1, on_time_4h=True)
+        self.assertEqual(on_time_exp, ("expired", None, t_0400, t_0400))
+        for md in ("poll", "reload", "restart"):
+            before_exp, after_exp = _run_scenario(md, invalidate_at_0400=False, pending_limit=1, on_time_4h=False)
+            self.assertEqual(before_exp, ("pending_entry", None, t_signal, None))
+            self.assertEqual(after_exp, on_time_exp, f"Delayed 4h expiry mismatch in {md}")
+
+        # Non-invalidated with pending_limit=5 -> proceeds to fill at 05:00 and close_sl at 05:00 across all flows!
+        for md in ("poll", "reload", "restart"):
+            _, after_fill = _run_scenario(md, invalidate_at_0400=False, pending_limit=5, on_time_4h=False)
+            self.assertEqual(after_fill, ("closed_sl", 99.0, t_0500, t_0500), f"Delayed 4h valid fill mismatch in {md}")
+
+    def test_round29_major2_reload_and_restart_replay_synced_bars_and_create_intermediate_tracks_like_poll(self):
+        """Major 2: Using real ConfluenceDecisionEngine.decide(), reload and restart replay synced bars chronologically, creating intermediate tracks identically to poll with 0 historical webhook alerts."""
+        import copy as _copy
+        import sqlite3 as _sqlite3
+        from engine import (
+            CircularBuffer,
+            IndicatorOrchestrator,
+            SignalOutcomeTracker,
+            TradeAdvice,
+            CONFIG,
+            _compute_indicators_with_zone,
+        )
+
+        t0_4h = 1700006400     # 00:00 UTC
+        t_signal = 1700017200  # 03:00 UTC
+        t_0400 = 1700020800    # 04:00 UTC (shared 1h+4h; closes pre-existing T1 AND emits real BUY signal T2!)
+        t_0500 = 1700024400    # 05:00 UTC (1h synced with 4h 04:00; evaluates T2!)
+        obs_ts = t_0500 + 60
+
+        # Smooth uptrend up to 03:00, then strong bullish candle at 04:00 with low wick hitting T1's SL
+        bars_1h = []
+        for idx in range(60):
+            ts_i = t_signal - (60 - idx) * 3600
+            px = 120.0 + idx * 0.4
+            bars_1h.append(Candle(ts=ts_i, open=px - 0.2, high=px + 0.5, low=px - 0.5, close=px, volume=100.0))
+        bars_1h.append(Candle(ts=t_signal, open=143.8, high=144.5, low=143.5, close=144.2, volume=100.0))
+        # At 04:00: low=135.0 closes T1 (SL=138.0), close=152.0 creates strong bullish EMA+MACD+RSI signal!
+        bars_1h.append(Candle(ts=t_0400, open=144.2, high=153.0, low=135.0, close=152.0, volume=500.0))
+        # At 05:00: pullback + bounce hits entry_zone & volatile range
+        bars_1h.append(Candle(ts=t_0500, open=152.0, high=158.0, low=140.0, close=156.0, volume=500.0))
+
+        bars_4h = []
+        for idx in range(60):
+            ts_i = t0_4h - (60 - idx) * 14400
+            px = 120.0 + idx * 0.4
+            bars_4h.append(Candle(ts=ts_i, open=px - 0.2, high=px + 0.5, low=px - 0.5, close=px, volume=400.0))
+        bars_4h.append(Candle(ts=t0_4h, open=143.6, high=144.5, low=143.2, close=144.0, volume=400.0))
+        bars_4h.append(Candle(ts=t_0400, open=144.0, high=153.0, low=143.5, close=152.0, volume=800.0))
+
+        class _SpyNotifier:
+            _webhook_url = "https://discord.com/api/webhooks/123456789/abc_valid_token"
+            _cooldown_seconds = 0.0
+
+            def __init__(self):
+                self.sent = []
+
+            async def dispatch_signal(self, sig):
+                self.sent.append(sig)
+                return True
+
+        def _run_mode(mode: str):
+            async def _inner():
+                orig_assets = _copy.deepcopy(CONFIG["assets"])
+                orig_sleep = asyncio.sleep
+                try:
+                    with tempfile.TemporaryDirectory() as tmp_dir:
+                        db_path = f"{tmp_dir}/r29_m2.db"
+                        tracker = SignalOutcomeTracker(db_path, dict(CONFIG))
+                        # Pre-existing T1 created at t_signal=03:00 (already open/pending, hits SL=138.0 at t_0400)
+                        adv_t1 = TradeAdvice(
+                            action="BUY",
+                            confidence="Cao",
+                            confidence_score=4,
+                            entry_type="now",
+                            entry_price=144.2,
+                            stop_loss=138.0,
+                            take_profit_1=170.0,
+                            take_profit_2=180.0,
+                        )
+                        tracker.maybe_create_track("XAU", "1h", adv_t1, candle_ts=t_signal)
+
+                        async def _no_sleep(*_args, **_kwargs):
+                            return None
+
+                        asyncio.sleep = _no_sleep
+                        CONFIG["assets"] = {
+                            "XAU": {
+                                "enabled": True,
+                                "source": "twelvedata",
+                                "symbol": "XAU/USD",
+                                "timeframes": ["1h", "4h"],
+                                "poll_interval": 300,
+                            }
+                        }
+                        orch = IndicatorOrchestrator()
+                        orch.outcome_tracker = tracker
+                        spy = _SpyNotifier()
+                        orch._notifier = spy
+
+                        async def _fetch(asset, cfg, tf, limit=2, observed_at_utc=None, start_ts_utc=None):
+                            src = bars_1h if tf == "1h" else bars_4h
+                            return [c for c in src if start_ts_utc is None or int(c.ts) >= int(start_ts_utc)]
+
+                        orch._fetch = _fetch
+                        orch._effective_observed_ts = lambda cfg, now_ts=None: obs_ts
+
+                        if mode == "restart":
+                            await orch._init_buffers()
+                        else:
+                            orch._bufs["XAU"] = {
+                                "1h": CircularBuffer(CONFIG["buffer_size"], "XAU", "1h"),
+                                "4h": CircularBuffer(CONFIG["buffer_size"], "XAU", "4h"),
+                            }
+                            for c in [b for b in bars_1h if int(b.ts) <= t_signal]:
+                                orch._push_if_not_older(orch._bufs["XAU"]["1h"], c)
+                            for c in [b for b in bars_4h if int(b.ts) <= t0_4h]:
+                                orch._push_if_not_older(orch._bufs["XAU"]["4h"], c)
+                            orch._last_processed_close_ts[("XAU", "1h")] = t_signal
+                            orch._last_processed_close_ts[("XAU", "4h")] = t0_4h
+                            for tfn in ("1h", "4h"):
+                                ind_init = _compute_indicators_with_zone(orch._bufs["XAU"][tfn])
+                                if ind_init:
+                                    orch._latest_indicators.setdefault("XAU", {})[tfn] = ind_init
+                                orch._seed_rules_from_buffer("XAU", tfn, orch._bufs["XAU"][tfn])
+                            if mode == "reload":
+                                await orch.reload_asset_buffers(["XAU"])
+                            else:
+                                await orch._process_asset_close("XAU", ["1h", "4h"], target_close_ts=t_0400)
+
+                        # Startup/reload MUST emit ZERO historical alerts
+                        await asyncio.sleep(0)
+                        if mode in ("restart", "reload"):
+                            self.assertEqual(spy.sent, [], f"Historical alerts emitted during {mode}")
+
+                        conn = _sqlite3.connect(db_path)
+                        try:
+                            rows = conn.execute(
+                                "SELECT signal_candle_ts, status, actual_entry, closed_at_ts FROM signal_tracks WHERE asset='XAU' AND timeframe='1h' ORDER BY signal_candle_ts ASC"
+                            ).fetchall()
+                        finally:
+                            conn.close()
+                        metrics = orch.outcome_tracker.get_metrics("XAU", "1h", "ALL")
+                        cp_1h = orch._last_processed_close_ts.get(("XAU", "1h"))
+                        return rows, metrics["closed_count"], metrics["ambiguous_count"], cp_1h
+                finally:
+                    CONFIG["assets"] = orig_assets
+                    asyncio.sleep = orig_sleep
+
+            return asyncio.run(_inner())
+
+        rows_poll, closed_poll, ambig_poll, cp_poll = _run_mode("poll")
+        rows_reload, closed_reload, ambig_reload, cp_reload = _run_mode("reload")
+        rows_restart, closed_restart, ambig_restart, cp_restart = _run_mode("restart")
+
+        # Confirm intermediate track T2 was actually created at t_0400 in this fixture
+        self.assertGreaterEqual(len(rows_poll), 2)
+        self.assertEqual(rows_poll[0], (t_signal, "closed_sl", 144.2, t_0400))
+        self.assertIn(t_0400, [r[0] for r in rows_poll], "Expected intermediate track at t_0400 in poll")
+
+        # Poll, reload, and restart MUST match identically!
+        self.assertEqual(rows_reload, rows_poll)
+        self.assertEqual(rows_restart, rows_poll)
+        self.assertEqual(closed_reload, closed_poll)
+        self.assertEqual(closed_restart, closed_poll)
+        self.assertEqual(ambig_reload, ambig_poll)
+        self.assertEqual(ambig_restart, ambig_poll)
+        self.assertEqual(cp_reload, t_0500)
+        self.assertEqual(cp_restart, t_0500)
+        self.assertEqual(cp_poll, t_0500)
 
 
 if __name__ == "__main__":

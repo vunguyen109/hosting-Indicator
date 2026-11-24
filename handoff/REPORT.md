@@ -1,16 +1,20 @@
-# REPORT (Executor — Round 28)
+# REPORT (Executor — Round 29)
 
 ## Đã làm
-Khắc phục dứt điểm **1 Major** duy nhất trong `handoff/AUDIT.md` (Round 27 — 0 Blocker, 0 Minor):
+Khắc phục dứt điểm **2 Major** trong `handoff/AUDIT.md` (Round 28 — 0 Blocker, 0 Minor):
 
 ### Khắc phục Major
-1. **D1/D2/D4 — Thống nhất quy tắc replay theo nến của từng khung cho mọi track đang hoạt động (bao gồm `PENDING_ENTRY`) qua cả ba luồng (`engine.py`: `SignalOutcomeTracker.process_closed_candle`, `IndicatorOrchestrator.reload_asset_buffers`, `IndicatorOrchestrator._process_asset_close`)**:
-   - **`reload_asset_buffers()`**: Chạy `backfill_active_tracks(asset, tf, raw_bars)` trực tiếp trên lịch sử liên tục đã xác minh của từng khung (`staged_to_push`), thống nhất với `_init_buffers()` cho cả track `PENDING_ENTRY` (market `now` và limit `wait_pullback`) lẫn track đã khớp (`OPEN`, `PARTIAL_TP1`, `PARTIAL_TP2`). Vẫn giữ `synced_bars` (`_trim_unpaired_shared_tail()`) cho `_latest_indicators`, `_compute_advice_for_asset()`, `maybe_create_track()`, và `_last_processed_close_ts`.
-   - **`_process_asset_close()`**: Ở cuối chu kỳ (sau `bars_by_ts`), nếu stream không gặp lỗi ghi DB (`tf not in db_halted_tfs`) và vẫn còn active track bất kỳ trong `outcome_tracker._active_tracks` (kể cả `PENDING_ENTRY`), chạy `backfill_active_tracks(asset, tf, raw_to_push_by_tf[tf])` để xử lý khớp lệnh OHLC, SL/TP và pending expiry bằng nến đã settle của riêng khung đó mà không đẩy `_last_processed_close_ts` vượt trước mốc đồng bộ MTF.
-   - **`SignalOutcomeTracker.process_closed_candle()`**: Khi một lệnh limit đang chờ (`PENDING_ENTRY`, `entry_type != "now"`) đã được đánh giá OHLC trên nến chưa chạm entry trong lúc chờ khung kia (`int(candle.ts) == int(last_eval) > signal_ts`), lượt poll đồng bộ MTF về sau tại đúng `candle.ts` nếu truyền `latest_advice` có `validity == "invalidated"` sẽ hủy lệnh sang `TrackStatus.INVALIDATED` (`closed_at_ts = int(candle.ts)`) mà không đếm lặp `pending_bars_elapsed`.
-   - Test mới trong `TestRound28AuditFixes`:
-     - `test_round28_major_pending_market_and_limit_orders_match_across_poll_reload_restart_and_4h_sync`: đối chiếu SQLite trên cả `entry_type="now"` và `entry_type="wait_pullback"` qua `poll`, `reload`, `restart` khi `1h` đóng `1700020800` (`open=99, low=94, close=94.5`) còn `4h` đến muộn -> cả 3 luồng đóng `closed_sl` với `actual_entry=99.0`, giữ `_last_processed_close_ts[("XAU", "1h")] == 1700017200`, và khi `4h` đến ở lượt poll tiếp theo cả `1h`/`4h` tiến lên `1700020800`.
-     - `test_round28_major_unfilled_pending_limit_expiry_and_delayed_4h_invalidation_consistent_across_flows`: đối chiếu lệnh limit chưa chạm entry (`low=101 > 100`) qua `poll`, `reload`, `restart` trong cả 3 tình huống: chạm `pending_limit` (`expired`), chưa chạm limit (`pending_bars_elapsed == 1` không đếm lặp khi `4h` đến), và khi `4h` đến kèm MTF advice `invalidated` (đều đóng `invalidated` tại `1700020800`).
+1. **D1/D2/D4 — Tạm dừng backfill trước nến chưa đồng bộ không chạm entry cho lệnh limit chờ (`engine.py`: `SignalOutcomeTracker.backfill_active_tracks`, `IndicatorOrchestrator._replay_synced_and_backfill_asset`, `IndicatorOrchestrator._process_asset_close`)**:
+   - Bổ sung tham số `stop_on_unsynced_unfilled_limit: bool = False` trong `SignalOutcomeTracker.backfill_active_tracks()`. Khi các luồng điều phối (`_init_buffers`, `reload_asset_buffers`, `_process_asset_close`) backfill phần đuôi chưa đồng bộ MTF (`unsynced_tail`), nếu track vẫn ở `PENDING_ENTRY` với `entry_type != "now"` và nến chưa đồng bộ không chạm `planned_entry` (`BUY: low <= planned_entry`, `SELL: high >= planned_entry`), vòng backfill dừng (`break`) ngay trước nến đó, giữ nguyên trạng thái `pending_entry` trong SQLite (không đếm sai `pending_bars_elapsed`, không đóng `expired` sớm, và không cho nến sau khớp nhầm).
+   - Khi khung tham chiếu (`4h`) đến muộn sau nhiều nến (`04:00, 05:00, 06:00`), `_process_asset_close()` replay theo thứ tự thời gian với `latest_advice` MTF đầy đủ tại từng mốc: hủy `invalidated` (hoặc `expired` nếu chạm ngưỡng `pending_limit`) ngay tại mốc `04:00` trước khi xét các nến tiếp theo, cho kết quả trùng khớp hoàn toàn giữa `4h` đến đúng lúc và `4h` đến muộn qua cả `poll`, `reload` và `restart`.
+   - Test: cập nhật `TestRound28AuditFixes` và thêm `TestRound29AuditFixes.test_round29_major1_limit_order_defers_unfilled_unsynced_bar_so_late_4h_after_multiple_1h_cancels_before_fill_or_expires` (kiểm chứng `invalidated` tại `04:00`, `expired` tại `04:00` với `pending_limit=1`, và khớp `05:00 -> closed_sl` khi không bị hủy, trên `poll`, `reload`, `restart` cả khi `4h` đến đúng lúc lẫn sau `06:00`).
+
+2. **D1/D2 — Replay theo thứ tự thời gian các nến đã đồng bộ qua cả reload và restart (`engine.py`: `SignalOutcomeTracker.get_stream_last_ts`, `IndicatorOrchestrator._replay_synced_and_backfill_asset`, `_init_buffers`, `reload_asset_buffers`)**:
+   - Thêm `SignalOutcomeTracker.get_stream_last_ts(asset, timeframe)` để xác định mốc đã đánh giá gần nhất trong SQLite (`_active_tracks` hoặc `signal_tracks`) khi khởi động lạnh (`_init_buffers`) hoặc reload chưa có checkpoint RAM.
+   - Hợp nhất logic catch-up của `_init_buffers()` và `reload_asset_buffers()` vào `_replay_synced_and_backfill_asset()`:
+     - Replay toàn bộ nến đã đồng bộ MTF chưa xử lý (`synced_staged`) theo thứ tự thời gian tăng dần của `close_ts_utc` qua tất cả timeframe của asset với buffer tạm giữ đúng cửa sổ as-of tại mỗi mốc (tính chỉ báo as-of, cập nhật `RuleEngine` với `dispatch_alerts=False` để tắt phát cảnh báo lịch sử, tính advice MTF qua `_compute_advice_for_asset`, cập nhật `process_closed_candle(..., latest_advice=adv_next)`, gọi `maybe_create_track` tuân thủ ràng buộc chống trùng D5, và chỉ commit `_last_processed_close_ts` sau chu kỳ nếu không gặp lỗi ghi DB).
+     - Sau replay đồng bộ, khôi phục `CircularBuffer` đã đồng bộ và backfill phần đuôi chưa đồng bộ cho các track còn mở/chờ bằng `stop_on_unsynced_unfilled_limit=True`.
+   - Test mới: `TestRound29AuditFixes.test_round29_major2_reload_and_restart_replay_synced_bars_and_create_intermediate_tracks_like_poll` — dùng `ConfluenceDecisionEngine.decide()` thật trên 2 khung `1h` + `4h` XAU: track cũ đóng SL tại `04:00`, advice BUY tại `04:00` tạo track trung gian ở `04:00`, nến `05:00` đánh giá track mới; kết quả SQLite (`signal_candle_ts, status, actual_entry, closed_at_ts`), `closed_count`, `ambiguous_count`, checkpoint đều khớp 100% giữa `poll`, `reload` và `restart`, với 0 cảnh báo webhook lịch sử phát ra khi `reload`/`restart`.
 
 ### Bảng số liệu Q1 (Fixture UTC 6 nến `1h`, 2 lệnh BUY market: `entry[0]=100.0`, `entry[1]=101.0`, `ATR=2.0`, `leverage=5`)
 - Chính sách đóng cuối fixture đồng nhất: mark-to-market theo `close` của nến cuối với `status='expired'`.
@@ -33,8 +37,8 @@ Khắc phục dứt điểm **1 Major** duy nhất trong `handoff/AUDIT.md` (Rou
 *(Các file `PROJECT_ARCHITECTURE.md`, `handoff/TASK.md`, `scripts/run_loop.sh` có thay đổi cục bộ sẵn trong working tree trước Round 1; Executor không chạm và không stage các file này).*
 
 ## Cách kiểm tra / lệnh đã chạy và kết quả
-1. **`python -m pytest test_engine.py -k "TestRound28AuditFixes" -q`**: **`2 passed, 186 deselected in 2.13s`**.
-2. **`python -m pytest -q`**: **`196 passed in 45.90s`** (0 failed, 0 skipped, gồm `TestRound2AuditFixes` .. `TestRound28AuditFixes`).
+1. **`python -m pytest test_engine.py -k "TestRound24AuditFixes or TestRound25AuditFixes or TestRound26AuditFixes or TestRound27AuditFixes or TestRound28AuditFixes or TestRound29AuditFixes" -q`**: **`14 passed, 176 deselected in 9.40s`**.
+2. **`python -m pytest -q`**: **`198 passed in 52.27s`** (0 failed, 0 skipped, gồm `TestRound2AuditFixes` .. `TestRound29AuditFixes`).
 3. **`git diff --check -- engine.py test_engine.py`**: thoát mã `0`.
 
 ## Chưa làm / hạn chế / chưa test

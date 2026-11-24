@@ -2882,16 +2882,44 @@ class SignalOutcomeTracker:
         """Alias for maybe_create_track() matching TASK specification."""
         return self.maybe_create_track(asset=asset, timeframe=timeframe, advice=advice, candle_ts=candle_ts)
 
+    def get_stream_last_ts(self, asset: str, timeframe: str) -> Optional[int]:
+        """Return latest recorded candle/track timestamp in signal_tracks for (asset, timeframe), or None if empty."""
+        active_tr = self._active_tracks.get(f"{asset}_{timeframe}")
+        if active_tr is not None:
+            return int(
+                active_tr.last_evaluated_candle_ts
+                if active_tr.last_evaluated_candle_ts is not None
+                else active_tr.created_at_ts
+            )
+        try:
+            with self._get_connection() as conn:
+                row = conn.execute(
+                    """
+                    SELECT MAX(COALESCE(last_evaluated_candle_ts, closed_at_ts, signal_candle_ts, created_at_ts)) AS max_ts
+                    FROM signal_tracks
+                    WHERE asset = ? AND timeframe = ?
+                    """,
+                    (asset, timeframe),
+                ).fetchone()
+                if row and row["max_ts"] is not None:
+                    return int(row["max_ts"])
+        except Exception as exc:
+            logger.error(f"[Tracker] Failed to query stream last ts for [{asset} {timeframe}]: {exc}")
+        return None
+
     def backfill_active_tracks(
         self,
         asset: str,
         timeframe: str,
         closed_candles: list[Candle],
+        stop_on_unsynced_unfilled_limit: bool = False,
     ) -> list[SignalTrack]:
         """
         D1/D2: Sequentially evaluate any missed closed candles (close_ts_utc > last_evaluated_candle_ts)
         for active tracks after reboot or delayed poll. Never re-evaluates previously processed candles.
         Stops immediately on SQLite write failure so no later candle can skip past a failed candle.
+        When `stop_on_unsynced_unfilled_limit=True`, stops before any unsynced candle that does NOT
+        touch a pending limit order's planned_entry so delayed MTF advice is applied before advancing.
         """
         self.last_backfill_ok = True
         stream_key = f"{asset}_{timeframe}"
@@ -2911,6 +2939,21 @@ class SignalOutcomeTracker:
             )
             if int(candle.ts) <= int(last_eval):
                 continue
+            if (
+                stop_on_unsynced_unfilled_limit
+                and track.status == TrackStatus.PENDING_ENTRY.value
+                and track.entry_type != "now"
+            ):
+                touches_entry = (
+                    (track.direction == "BUY" and float(candle.low) <= float(track.planned_entry))
+                    or (track.direction == "SELL" and float(candle.high) >= float(track.planned_entry))
+                )
+                if not touches_entry:
+                    logger.info(
+                        f"[Tracker] Deferring unfilled limit track {track.track_id[:8]} [{asset} {timeframe}] "
+                        f"at unsynced ts={int(candle.ts)} pending peer MTF advice."
+                    )
+                    break
             res = self.process_closed_candle(asset=asset, timeframe=timeframe, candle=candle)
             if res is None and self._last_write_failed:
                 self.last_backfill_ok = False
@@ -2952,30 +2995,6 @@ class SignalOutcomeTracker:
             else track.created_at_ts
         )
         if int(candle.ts) <= int(last_eval):
-            # If an unfilled limit track was already OHLC-evaluated without MTF advice while waiting
-            # for a delayed peer timeframe (backfill_active_tracks), apply close-bar advice invalidation
-            # once the synchronized poll arrives at that exact candle without double-counting bars.
-            signal_ts = int(track.signal_candle_ts if track.signal_candle_ts is not None else track.created_at_ts)
-            if (
-                int(candle.ts) == int(last_eval)
-                and int(candle.ts) > signal_ts
-                and track.status == TrackStatus.PENDING_ENTRY.value
-                and track.entry_type != "now"
-                and latest_advice is not None
-            ):
-                val = getattr(latest_advice, "validity", {})
-                val_status = val.get("status") if isinstance(val, dict) else str(val)
-                if val_status == AdviceValidityStatus.INVALIDATED.value:
-                    prev_state = dict(track.__dict__)
-                    track.status = TrackStatus.INVALIDATED.value
-                    track.closed_at_ts = int(candle.ts)
-                    track.result_note = "Khuyến nghị bị vô hiệu hóa trước khi giá khớp Entry."
-                    if not self._finish_track(track):
-                        track.__dict__.update(prev_state)
-                        self._last_write_failed = True
-                        self._stream_write_failed[(asset, timeframe)] = True
-                        return None
-                    return track
             return track
 
         # Snapshot pre-bar state so SQLite write failure rolls back cleanly without advancing checkpoint
@@ -8378,9 +8397,227 @@ class IndicatorOrchestrator:
             }
         return {tf: list(bars) for tf, bars in asset_staged.items()}
 
+    def _replay_synced_and_backfill_asset(
+        self,
+        asset: str,
+        asset_tfs: list[str],
+        raw_staged: dict[str, list[Candle]],
+        synced_staged: dict[str, list[Candle]],
+        prev_cps: dict[str, int],
+    ) -> None:
+        """
+        Shared D1/D2/D4 catch-up pipeline for startup (_init_buffers) and hot-reload (reload_asset_buffers):
+        1. Replays all unprocessed synchronized bars chronologically by ascending close timestamp across the
+           asset's timeframes (updating indicators, RuleEngine with dispatch_alerts=False, MTF advice,
+           process_closed_candle, maybe_create_track, and stream checkpoints identically to live polling).
+        2. Evaluates any remaining unsynced tail candles for active tracks, deferring before any unsynced
+           candle that does not touch a pending limit order so late MTF advice runs before later bars fill.
+        """
+        enabled_tfs = CONFIG.get("TRACKER_ENABLED_TIMEFRAMES", ["1h", "4h"])
+        orig_bufs = dict(self._bufs.get(asset, {}))
+        has_empty_peer = len(asset_tfs) > 1 and any(len(orig_bufs.get(ptf, [])) == 0 for ptf in asset_tfs)
+
+        bars_by_ts: dict[int, list[tuple[str, Candle]]] = {}
+        work_bufs: dict[str, CircularBuffer] = dict(orig_bufs)
+        replayed_tfs: set[str] = set()
+        halted_tfs: set[str] = set()
+        db_halted_tfs: set[str] = set()
+        pending_cps: dict[str, int] = {}
+
+        for tf in asset_tfs:
+            orig_buf = orig_bufs.get(tf)
+            synced_bars = synced_staged.get(tf, [])
+            if not synced_bars:
+                continue
+
+            # Retry any previously failed advice insert before replaying synced candles
+            if self.outcome_tracker and tf in enabled_tfs:
+                pending_adv = self._pending_advice_inserts.get((asset, tf))
+                if pending_adv is not None:
+                    p_ts, p_adv = pending_adv
+                    self.outcome_tracker.maybe_create_track(asset, tf, p_adv, candle_ts=p_ts)
+                    if self.outcome_tracker._stream_create_status.get((asset, tf)) == "error":
+                        halted_tfs.add(tf)
+                        db_halted_tfs.add(tf)
+                        continue
+                    self._pending_advice_inserts.pop((asset, tf), None)
+
+            prev_cp = int(prev_cps.get(tf, 0))
+            active_tr = self.outcome_tracker._active_tracks.get(f"{asset}_{tf}") if self.outcome_tracker else None
+            replay_after = 0
+            inclusive = False
+            tail_only = False
+
+            if active_tr is not None:
+                track_cp = int(
+                    active_tr.last_evaluated_candle_ts
+                    if active_tr.last_evaluated_candle_ts is not None
+                    else active_tr.created_at_ts
+                )
+                if getattr(active_tr, "data_quality", "clean") == "suspect_tz":
+                    replay_after = track_cp
+                else:
+                    replay_after = min(prev_cp, track_cp) if prev_cp > 0 else track_cp
+            elif prev_cp > 0:
+                replay_after = prev_cp
+            else:
+                last_db_ts = self.outcome_tracker.get_stream_last_ts(asset, tf) if self.outcome_tracker else None
+                if last_db_ts is not None:
+                    replay_after = int(last_db_ts)
+                    inclusive = True
+                else:
+                    tail_only = True
+
+            if tail_only:
+                orig_latest_ts = int(orig_buf.latest.ts) if (orig_buf and orig_buf.latest) else 0
+                synced_last_ts = int(synced_bars[-1].ts)
+                replay_bars = synced_bars[-1:] if synced_last_ts >= orig_latest_ts else []
+            elif inclusive:
+                replay_bars = [c for c in synced_bars if int(c.ts) >= replay_after]
+            else:
+                replay_bars = [c for c in synced_bars if int(c.ts) > replay_after]
+
+            if not replay_bars:
+                continue
+
+            replayed_tfs.add(tf)
+            first_replay_ts = int(replay_bars[0].ts)
+            prefix_by_ts: dict[int, Candle] = {}
+            if orig_buf is not None:
+                for bc in orig_buf._buf:
+                    if int(bc.ts) < first_replay_ts:
+                        prefix_by_ts[int(bc.ts)] = bc
+            for sc in synced_bars:
+                if int(sc.ts) < first_replay_ts:
+                    prefix_by_ts[int(sc.ts)] = sc
+            prefix_ordered = [prefix_by_ts[k] for k in sorted(prefix_by_ts.keys())][-CONFIG["buffer_size"]:]
+
+            wbuf = CircularBuffer(CONFIG["buffer_size"], asset, tf)
+            for pc in prefix_ordered:
+                self._push_if_not_older(wbuf, pc)
+            work_bufs[tf] = wbuf
+            if len(wbuf) > 0:
+                ind_pre = _compute_indicators_with_zone(wbuf)
+                self._latest_indicators.setdefault(asset, {})[tf] = ind_pre
+                self._seed_rules_from_buffer(asset, tf, wbuf)
+
+            for c in replay_bars:
+                bars_by_ts.setdefault(int(c.ts), []).append((tf, c))
+
+        if bars_by_ts:
+            self._bufs[asset] = work_bufs
+            try:
+                for ts_step in sorted(bars_by_ts.keys()):
+                    step_items = [(tf, c) for tf, c in bars_by_ts[ts_step] if tf not in halted_tfs]
+                    if not step_items:
+                        continue
+
+                    step_inds: dict[str, Optional[dict]] = {}
+                    for tf, next_c in step_items:
+                        wbuf = self._bufs[asset][tf]
+                        self._push_if_not_older(wbuf, next_c)
+                        ind_next = _compute_indicators_as_of(wbuf, ts_step)
+                        step_inds[tf] = ind_next
+                        if ind_next is not None:
+                            self._latest_indicators.setdefault(asset, {})[tf] = ind_next
+                            self._evaluate_rules_for_candle(asset, tf, ind_next, ts_step, dispatch_alerts=False)
+
+                    for tf, next_c in step_items:
+                        ind_next = step_inds.get(tf)
+                        adv_next: Optional[TradeAdvice] = None
+                        if ind_next is not None and not has_empty_peer:
+                            adv_next = self._compute_advice_for_asset(asset, tf, ind_next, decision_ts_utc=ts_step)
+                        if self.outcome_tracker and tf in enabled_tfs:
+                            self.outcome_tracker.process_closed_candle(
+                                asset=asset,
+                                timeframe=tf,
+                                candle=next_c,
+                                latest_advice=adv_next,
+                            )
+                            if self.outcome_tracker._stream_write_failed.get((asset, tf), False):
+                                halted_tfs.add(tf)
+                                db_halted_tfs.add(tf)
+                                continue
+                            if adv_next is not None and not has_empty_peer:
+                                logger.info(
+                                    f"[Tracker] Replay advice track evaluated for [{asset} {tf}]: {adv_next.action} ({adv_next.confidence})"
+                                )
+                                self.outcome_tracker.maybe_create_track(
+                                    asset=asset,
+                                    timeframe=tf,
+                                    advice=adv_next,
+                                    candle_ts=ts_step,
+                                )
+                                if self.outcome_tracker._stream_create_status.get((asset, tf)) == "error":
+                                    self._pending_advice_inserts[(asset, tf)] = (ts_step, adv_next)
+                                    halted_tfs.add(tf)
+                                    db_halted_tfs.add(tf)
+                                    continue
+
+                        orig_b = orig_bufs.get(tf)
+                        orig_latest_ts = int(orig_b.latest.ts) if (orig_b and orig_b.latest) else 0
+                        synced_bars_tf = synced_staged.get(tf, [])
+                        synced_last_ts = int(synced_bars_tf[-1].ts) if synced_bars_tf else 0
+                        if orig_latest_ts > 0 and synced_last_ts >= orig_latest_ts:
+                            cp_val = min(orig_latest_ts, int(ts_step))
+                            if cp_val > pending_cps.get(tf, 0):
+                                pending_cps[tf] = cp_val
+                        elif orig_latest_ts > 0 and int(ts_step) <= orig_latest_ts and synced_bars_tf:
+                            # Partial recovery stopping before orig_latest_ts (e.g. gap in fetch during reload)
+                            cp_val = int(ts_step)
+                            if cp_val > pending_cps.get(tf, 0):
+                                pending_cps[tf] = cp_val
+            finally:
+                self._bufs[asset] = orig_bufs
+
+        # Restore indicators/rules/tail advice on the committed CircularBuffers when a stream had no replay or halted early
+        for tf in asset_tfs:
+            buf_tf = orig_bufs.get(tf)
+            if buf_tf is None or len(buf_tf) == 0:
+                continue
+            ind_tail = _compute_indicators_with_zone(buf_tf)
+            self._latest_indicators.setdefault(asset, {})[tf] = ind_tail
+            if tf not in replayed_tfs or tf in db_halted_tfs:
+                self._seed_rules_from_buffer(asset, tf, buf_tf)
+            synced_bars_tf = synced_staged.get(tf, [])
+            synced_last_ts = int(synced_bars_tf[-1].ts) if synced_bars_tf else 0
+            buf_latest_ts = int(buf_tf.latest.ts) if buf_tf.latest else 0
+            if (
+                ind_tail is not None
+                and not has_empty_peer
+                and synced_bars_tf
+                and synced_last_ts >= buf_latest_ts
+                and (tf not in replayed_tfs or tf in db_halted_tfs)
+            ):
+                self._compute_advice_for_asset(asset, tf, ind_tail, decision_ts_utc=buf_latest_ts)
+            if synced_bars_tf and buf_latest_ts > 0 and tf not in db_halted_tfs:
+                cp_val = pending_cps.get(tf, min(buf_latest_ts, synced_last_ts)) if tf in replayed_tfs else min(buf_latest_ts, synced_last_ts)
+                prev_saved = int(self._last_processed_close_ts.get((asset, tf), 0))
+                if cp_val > prev_saved:
+                    self._last_processed_close_ts[(asset, tf)] = cp_val
+
+        # Backfill any unsynced tail bars for remaining active tracks without crossing unfilled limit bars awaiting peer advice
+        if self.outcome_tracker:
+            for tf in asset_tfs:
+                if tf not in enabled_tfs or tf in db_halted_tfs:
+                    continue
+                if f"{asset}_{tf}" not in self.outcome_tracker._active_tracks:
+                    continue
+                raw_bars = raw_staged.get(tf, [])
+                synced_bars_tf = synced_staged.get(tf, [])
+                synced_last_ts = int(synced_bars_tf[-1].ts) if synced_bars_tf else 0
+                unsynced_tail = [c for c in raw_bars if int(c.ts) > synced_last_ts] if synced_bars_tf else list(raw_bars)
+                if unsynced_tail:
+                    self.outcome_tracker.backfill_active_tracks(
+                        asset,
+                        tf,
+                        unsynced_tail,
+                        stop_on_unsynced_unfilled_limit=True,
+                    )
+
     async def _init_buffers(self) -> None:
         logger.info("Pre-filling circular buffers with historical data...")
-        staged_to_push: dict[tuple[str, str], list[Candle]] = {}
+        raw_by_asset: dict[str, dict[str, list[Candle]]] = {}
         synced_by_asset: dict[str, dict[str, list[Candle]]] = {}
         for asset, cfg in CONFIG["assets"].items():
             if not cfg.get("enabled", True):
@@ -8399,12 +8636,12 @@ class IndicatorOrchestrator:
                 )
                 candles = await self._fetch_from_checkpoint(asset, cfg, tf, obs_ts=obs_ts, min_limit=300)
                 to_push, _ = self._filter_contiguous_candles(asset, tf, candles, last_proc=0, obs_ts=obs_ts)
-                staged_to_push[(asset, tf)] = to_push
                 asset_raw_staged[tf] = to_push
                 await asyncio.sleep(1)   # respect rate limits during init
 
             # WP-3: Trim unpaired shared-close tail (e.g. 1h has T+4h while 4h is missing T+4h or empty) before pushing/advising
             synced_staged = self._trim_unpaired_shared_tail(asset, asset_raw_staged)
+            raw_by_asset[asset] = asset_raw_staged
             synced_by_asset[asset] = synced_staged
             for tf in cfg["timeframes"]:
                 buf = self._bufs[asset][tf]
@@ -8416,48 +8653,18 @@ class IndicatorOrchestrator:
                     self._latest_indicators.setdefault(asset, {})[tf] = ind
                     self._seed_rules_from_buffer(asset, tf, buf)
 
-        # D1/D2: Backfill any missed closed candles for active tracks BEFORE creating new tracks
-        # Open/filled tracks evaluate full contiguous TF history (raw_bars) immediately without waiting for peer TFs,
-        # while pending_entry / MTF advice / decision checkpoints follow synchronized two-TF candles (synced_bars).
-        enabled_tfs = CONFIG.get("TRACKER_ENABLED_TIMEFRAMES", ["1h", "4h"])
+        # D1/D2/D4: Replay missed synchronized candles chronologically (closing old tracks, creating eligible intermediate tracks)
+        # with dispatch_alerts=False, then evaluate unsynced tail bars for remaining active tracks.
         for a, cfg_a in CONFIG["assets"].items():
             if not cfg_a.get("enabled", True):
                 continue
-            asset_tfs = cfg_a.get("timeframes", [])
-            has_empty_peer = len(asset_tfs) > 1 and any(len(self._bufs.get(a, {}).get(ptf, [])) == 0 for ptf in asset_tfs)
-            for t in asset_tfs:
-                buf_init = self._bufs.get(a, {}).get(t)
-                raw_bars = staged_to_push.get((a, t), [])
-                synced_bars = synced_by_asset.get(a, {}).get(t, [])
-                backfill_ok = True
-                if self.outcome_tracker and t in enabled_tfs and raw_bars:
-                    self.outcome_tracker.backfill_active_tracks(a, t, raw_bars)
-                    backfill_ok = self.outcome_tracker.last_backfill_ok
-
-                ind_snap = self._latest_indicators.get(a, {}).get(t)
-                create_err = False
-                last_confirmed_ts = int(synced_bars[-1].ts) if synced_bars else 0
-                buf_latest_ts = int(buf_init.latest.ts) if (buf_init and buf_init.latest) else 0
-                synced_to_tail = bool(synced_bars and buf_init and buf_init.latest and last_confirmed_ts >= buf_latest_ts)
-                if ind_snap and not has_empty_peer and synced_to_tail:
-                    last_c = buf_init.latest
-                    dec_ts = int(last_c.ts)
-                    self._compute_advice_for_asset(a, t, ind_snap, decision_ts_utc=dec_ts)
-                    if self.outcome_tracker and t in enabled_tfs and backfill_ok:
-                        init_adv = self._latest_advice.get(a, {}).get(t)
-                        if init_adv:
-                            logger.info(f"[Tracker] Initial advice track evaluated for [{a} {t}]: {init_adv.action} ({init_adv.confidence})")
-                            self.outcome_tracker.maybe_create_track(
-                                asset=a,
-                                timeframe=t,
-                                advice=init_adv,
-                                candle_ts=dec_ts,
-                            )
-                            create_err = self.outcome_tracker._stream_create_status.get((a, t)) == "error"
-                            if create_err:
-                                self._pending_advice_inserts[(a, t)] = (dec_ts, init_adv)
-                if buf_init and buf_init.latest and synced_bars and backfill_ok and not create_err:
-                    self._last_processed_close_ts[(a, t)] = min(buf_latest_ts, last_confirmed_ts)
+            self._replay_synced_and_backfill_asset(
+                a,
+                cfg_a.get("timeframes", []),
+                raw_by_asset.get(a, {}),
+                synced_by_asset.get(a, {}),
+                {},
+            )
 
     def _effective_stream_checkpoint(self, asset: str, tf: str, buf: Optional[CircularBuffer]) -> int:
         """
@@ -8492,6 +8699,7 @@ class IndicatorOrchestrator:
                 continue
             obs_ts = self._effective_observed_ts(cfg)
             staged_to_push: dict[str, list[Candle]] = {}
+            prev_cps: dict[str, int] = {}
             for tf in cfg["timeframes"]:
                 buf = self._bufs.get(asset, {}).get(tf)
                 if not buf:
@@ -8500,6 +8708,7 @@ class IndicatorOrchestrator:
                 self._startup_history_cutoff_ts[(asset, tf)] = max(
                     self._startup_history_cutoff_ts.get((asset, tf), 0), int(obs_ts)
                 )
+                prev_cps[tf] = int(self._last_processed_close_ts.get((asset, tf), 0))
                 last_proc = self._effective_stream_checkpoint(asset, tf, buf)
                 candles = await self._fetch_from_checkpoint(asset, cfg, tf, obs_ts=obs_ts, min_limit=300)
                 merged_by_ts: dict[int, Candle] = {}
@@ -8525,45 +8734,13 @@ class IndicatorOrchestrator:
                     self._latest_indicators.setdefault(asset, {})[tf] = ind
                     self._seed_rules_from_buffer(asset, tf, buf)
 
-            # Backfill active tracks & recompute advice for reloaded assets; checkpoint only up to confirmed contiguous tail
-            enabled_tfs = CONFIG.get("TRACKER_ENABLED_TIMEFRAMES", ["1h", "4h"])
-            asset_tfs = cfg["timeframes"]
-            has_empty_peer = len(asset_tfs) > 1 and any(len(self._bufs.get(asset, {}).get(ptf, [])) == 0 for ptf in asset_tfs)
-            for tf in asset_tfs:
-                rel_buf = self._bufs.get(asset, {}).get(tf)
-                raw_bars = staged_to_push.get(tf, [])
-                synced_bars = synced_staged.get(tf, [])
-                backfill_ok = True
-                if self.outcome_tracker and tf in enabled_tfs and raw_bars:
-                    self.outcome_tracker.backfill_active_tracks(asset, tf, raw_bars)
-                    backfill_ok = self.outcome_tracker.last_backfill_ok
-                ind_snap = self._latest_indicators.get(asset, {}).get(tf)
-                create_err = False
-                last_confirmed_ts = int(synced_bars[-1].ts) if synced_bars else 0
-                buf_latest_ts = int(rel_buf.latest.ts) if (rel_buf and rel_buf.latest) else 0
-                synced_to_tail = bool(synced_bars and rel_buf and rel_buf.latest and last_confirmed_ts >= buf_latest_ts)
-                if ind_snap and not has_empty_peer and synced_to_tail:
-                    rel_last = rel_buf.latest
-                    dec_ts = int(rel_last.ts)
-                    self._compute_advice_for_asset(asset, tf, ind_snap, decision_ts_utc=dec_ts)
-                    if self.outcome_tracker and tf in enabled_tfs and backfill_ok:
-                        rel_adv = self._latest_advice.get(asset, {}).get(tf)
-                        if rel_adv:
-                            logger.info(f"[Tracker] Reload advice track evaluated for [{asset} {tf}]: {rel_adv.action} ({rel_adv.confidence})")
-                            self.outcome_tracker.maybe_create_track(
-                                asset=asset,
-                                timeframe=tf,
-                                advice=rel_adv,
-                                candle_ts=dec_ts,
-                            )
-                            create_err = self.outcome_tracker._stream_create_status.get((asset, tf)) == "error"
-                            if create_err:
-                                self._pending_advice_inserts[(asset, tf)] = (dec_ts, rel_adv)
-                if rel_buf and rel_buf.latest and synced_bars and backfill_ok and not create_err:
-                    prev_cp = int(self._last_processed_close_ts.get((asset, tf), 0))
-                    confirmed_cp = min(buf_latest_ts, last_confirmed_ts)
-                    if confirmed_cp > prev_cp:
-                        self._last_processed_close_ts[(asset, tf)] = confirmed_cp
+            self._replay_synced_and_backfill_asset(
+                asset,
+                cfg["timeframes"],
+                staged_to_push,
+                synced_staged,
+                prev_cps,
+            )
 
     # --------------------------------------------------------------- fetching
     async def _fetch(
@@ -9435,14 +9612,19 @@ class IndicatorOrchestrator:
                 self._prune_retry_queue_for_stream(asset, tf, ts_step)
 
         # D1/D2: Even when a shared close bar is deferred waiting for a peer timeframe (blocked_ts / target_deferred / missing_co),
-        # apply the same single-timeframe OHLC replay/backfill to ALL saved active tracks (including PENDING_ENTRY, OPEN, PARTIAL_TP1/2)
-        # without advancing the MTF decision checkpoint (_last_processed_close_ts).
+        # apply single-timeframe OHLC replay/backfill to saved active tracks while deferring any unsynced candle that does NOT
+        # touch a pending limit order until peer MTF advice arrives.
         if self.outcome_tracker:
             for tf in due_tfs:
                 if tf not in enabled_tfs or tf in db_halted_tfs:
                     continue
                 if f"{asset}_{tf}" in self.outcome_tracker._active_tracks and raw_to_push_by_tf.get(tf):
-                    self.outcome_tracker.backfill_active_tracks(asset, tf, raw_to_push_by_tf[tf])
+                    self.outcome_tracker.backfill_active_tracks(
+                        asset,
+                        tf,
+                        raw_to_push_by_tf[tf],
+                        stop_on_unsynced_unfilled_limit=True,
+                    )
                     if not self.outcome_tracker.last_backfill_ok:
                         db_halted_tfs.add(tf)
 
