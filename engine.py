@@ -3934,6 +3934,7 @@ class DiscordNotifier:
         self._inflight_keys: set[tuple[str, str, str]] = set()
         self._inflight_streams: set[tuple[str, str]] = set()
         self._rate_limit_until_by_url: dict[str, float] = {}
+        self._rate_limit_scope_by_url: dict[str, str] = {}
         self.last_retry_after_seconds: Optional[float] = None
         self.last_rate_limit_scope: Optional[str] = None
         self.update_config(webhook_url)
@@ -3966,9 +3967,11 @@ class DiscordNotifier:
             logger.warning("Rejected invalid Discord Webhook URL (invalid scheme, host, port, or path format).")
             self._webhook_url = ""
             self._is_enabled = False
+            self.last_rate_limit_scope = None
             return
         self._webhook_url = clean
         self._is_enabled = bool(clean)
+        self.last_rate_limit_scope = self._rate_limit_scope_by_url.get(clean) if clean else None
         if self._is_enabled:
             logger.info("Discord Webhook notification is ENABLED.")
         else:
@@ -3988,29 +3991,38 @@ class DiscordNotifier:
         if not self._is_enabled:
             return True
         payload = {"content": str(text)[:2000]}
-        waited_for_429_until = 0.0
+        waited_for_429_by_url: dict[str, float] = {}
         for attempt in range(max(1, int(retries))):
-            until_ts = self.get_rate_limit_until()
-            if until_ts > waited_for_429_until:
+            target_url = self._webhook_url
+            if not target_url or not self._is_enabled:
+                return True
+            until_ts = float(self._rate_limit_until_by_url.get(target_url, 0.0))
+            if until_ts > waited_for_429_by_url.get(target_url, 0.0):
                 rem = max(0.0, until_ts - time.time())
                 if rem > 0.0:
                     self.last_retry_after_seconds = float(rem)
+                    scope_label = self._rate_limit_scope_by_url.get(target_url, "webhook")
                     logger.warning(
-                        f"Discord Webhook rate-limit active (scope={self.last_rate_limit_scope or 'webhook'}, "
+                        f"Discord Webhook rate-limit active (scope={scope_label}, "
                         f"remaining={rem:.2f}s); aborting POST without early retry."
                     )
                     return False
             try:
                 session = await self._session_get()
                 async with session.post(
-                    self._webhook_url,
+                    target_url,
                     json=payload,
                     allow_redirects=False,
                     timeout=aiohttp.ClientTimeout(total=self._timeout_seconds),
                 ) as resp:
                     if resp.status in (200, 204):
-                        self._rate_limit_until_by_url.pop(self._webhook_url, None)
-                        self.last_rate_limit_scope = None
+                        now_resp = time.time()
+                        existing_until = self._rate_limit_until_by_url.get(target_url, 0.0)
+                        if existing_until <= now_resp:
+                            self._rate_limit_until_by_url.pop(target_url, None)
+                            self._rate_limit_scope_by_url.pop(target_url, None)
+                            if target_url == self._webhook_url:
+                                self.last_rate_limit_scope = None
                         return True
                     if resp.status == 429:
                         retry_after: Optional[float] = None
@@ -4034,14 +4046,21 @@ class DiscordNotifier:
                         if retry_after is None:
                             retry_after = 1.0
                         scope = resp.headers.get("X-RateLimit-Scope")
-                        self.last_rate_limit_scope = str(scope) if scope is not None else self.last_rate_limit_scope
+                        if scope is not None:
+                            self._rate_limit_scope_by_url[target_url] = str(scope)
                         rl_until = time.time() + float(retry_after)
-                        prev_until = self._rate_limit_until_by_url.get(self._webhook_url, 0.0)
+                        prev_until = self._rate_limit_until_by_url.get(target_url, 0.0)
                         if rl_until > prev_until:
-                            self._rate_limit_until_by_url[self._webhook_url] = rl_until
+                            self._rate_limit_until_by_url[target_url] = rl_until
+                        if target_url == self._webhook_url:
+                            self.last_rate_limit_scope = self._rate_limit_scope_by_url.get(target_url)
                         max_wait = float(getattr(self, "_max_retry_after_seconds", 60.0))
                         if retry_after > max_wait:
-                            self.last_retry_after_seconds = float(retry_after)
+                            if target_url == self._webhook_url:
+                                self.last_retry_after_seconds = float(retry_after)
+                            else:
+                                rem_cur = self.get_rate_limit_remaining()
+                                self.last_retry_after_seconds = float(rem_cur) if rem_cur > 0.0 else None
                             logger.warning(
                                 f"Discord Webhook HTTP 429 retry_after={retry_after:.2f}s exceeds budget ({max_wait:.1f}s); "
                                 f"aborting delivery without early retry."
@@ -4050,10 +4069,16 @@ class DiscordNotifier:
                         wait_s = max(0.01, retry_after)
                         logger.warning(f"Discord Webhook HTTP 429 rate-limited; retrying after {wait_s:.2f}s")
                         if attempt + 1 < retries:
-                            waited_for_429_until = max(waited_for_429_until, rl_until)
+                            waited_for_429_by_url[target_url] = max(
+                                waited_for_429_by_url.get(target_url, 0.0), rl_until
+                            )
                             await asyncio.sleep(wait_s)
                             continue
-                        self.last_retry_after_seconds = float(retry_after)
+                        if target_url == self._webhook_url:
+                            self.last_retry_after_seconds = float(retry_after)
+                        else:
+                            rem_cur = self.get_rate_limit_remaining()
+                            self.last_retry_after_seconds = float(rem_cur) if rem_cur > 0.0 else None
                         return False
                     logger.warning(f"Discord Webhook HTTP {resp.status} delivery failed.")
             except asyncio.TimeoutError:
@@ -4605,7 +4630,7 @@ class DiskWatchdog:
 
     def __init__(
         self,
-        dispatcher: Optional[Union[DiscordNotifier, TelegramDispatcher]],
+        dispatcher: DiscordNotifier | TelegramDispatcher | None,
         threshold_pct: int,
         interval_seconds: int,
     ) -> None:
@@ -4630,10 +4655,12 @@ class DiskWatchdog:
                         f"Free: `{free // 1024**3:.2f} GB`\n"
                         f"Clean logs immediately!"
                     )
-                    if self._notifier is not None:
-                        await self._notifier.send(msg)
-                    self._alerted = True
                     logger.critical(f"DISK: {used_pct:.1f}% used")
+                    if self._notifier is not None:
+                        sent_ok = await self._notifier.send(msg)
+                        self._alerted = bool(sent_ok)
+                    else:
+                        self._alerted = True
                 elif used_pct < self._threshold:
                     self._alerted = False
             except AttributeError:

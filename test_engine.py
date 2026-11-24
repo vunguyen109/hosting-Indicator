@@ -7233,6 +7233,212 @@ class TestRound20AuditFixes(unittest.TestCase):
         self.assertIn("DiscordNotifier", DiskWatchdog.__doc__)
 
 
+class TestRound21AuditFixes(unittest.TestCase):
+    """Regression suite for Round 20 Audit findings (2 Majors + 2 Minors)."""
+
+    def test_round21_major1_late_204_never_clears_newer_429_rate_limit(self):
+        """Major 1: Out-of-order 204 arriving after a 429 must NOT erase active rate-limit until it expires."""
+        from unittest.mock import patch
+        from engine import IndicatorOrchestrator, DiscordNotifier, Signal
+
+        class _DelayedResp:
+            def __init__(self, status, body, headers=None, gate=None):
+                self.status = status
+                self._body = body
+                self.headers = headers or {}
+                self._gate = gate
+
+            async def json(self, content_type=None):
+                return self._body
+
+            async def __aenter__(self):
+                if self._gate is not None:
+                    await self._gate.wait()
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+        class _Sess:
+            closed = False
+
+            def __init__(self, responses):
+                self._responses = list(responses)
+                self.calls = 0
+
+            def post(self, *args, **kwargs):
+                self.calls += 1
+                return self._responses.pop(0)
+
+        async def _run():
+            now_box = [1000.0]
+            gate_btc = asyncio.Event()
+            orch = IndicatorOrchestrator()
+            sess = _Sess([
+                _DelayedResp(204, {}, gate=gate_btc),
+                _DelayedResp(429, {"retry_after": 65.0}, {"X-RateLimit-Scope": "shared"}),
+                _DelayedResp(204, {}),
+            ])
+            notifier = DiscordNotifier("https://discord.com/api/webhooks/123456789/valid_token_abc", alert_cooldown_minutes=15)
+            notifier._session = sess
+            orch._notifier = notifier
+
+            s_btc = Signal(asset="BTC", timeframe="1h", signal_type="BB_BREAKOUT_UP", message="btc", price=100.0, ts=1700006400)
+            s_eth = Signal(asset="ETH", timeframe="1h", signal_type="BB_BREAKOUT_UP", message="eth", price=100.0, ts=1700006400)
+            s_xau = Signal(asset="XAU", timeframe="1h", signal_type="BB_BREAKOUT_UP", message="xau", price=2000.0, ts=1700006400)
+            k_xau = ("XAU", "1h", "BB_BREAKOUT_UP", 1700006400)
+
+            with patch("engine.time.time", side_effect=lambda: now_box[0]):
+                t_btc = asyncio.create_task(notifier.dispatch_signal(s_btc))
+                await asyncio.sleep(0)  # BTC POST in-flight waiting on gate_btc
+
+                # t=1000: ETH receives 429 shared retry_after=65 -> sets until=1065
+                ok_eth = await notifier.dispatch_signal(s_eth)
+                self.assertFalse(ok_eth)
+                self.assertAlmostEqual(notifier.get_rate_limit_until(), 1065.0, places=3)
+
+                # t=1001: Late BTC 204 arrives -> MUST NOT clear active limit until=1065!
+                now_box[0] = 1001.0
+                gate_btc.set()
+                self.assertTrue(await t_btc)
+                self.assertAlmostEqual(notifier.get_rate_limit_until(), 1065.0, places=3)
+
+                # XAU at t=1001 must NOT trigger a 3rd POST; gets deferred until 1065
+                self.assertIsNone(orch._schedule_signal_dispatch(s_xau, k_xau))
+                await orch._dispatch_signal_once(s_xau, k_xau)
+                self.assertEqual(sess.calls, 2)
+                self.assertIn(k_xau, orch._deferred_retries)
+                self.assertAlmostEqual(orch._deferred_retries[k_xau][0], 1065.0, places=3)
+
+                # t=1066: XAU dispatches and clears expired limit
+                now_box[0] = 1066.0
+                await orch._dispatch_signal_once(s_xau, k_xau)
+                self.assertEqual(sess.calls, 3)
+                self.assertIn(k_xau, orch._delivered_signal_keys)
+                self.assertEqual(notifier.get_rate_limit_until(), 0.0)
+
+        asyncio.run(_run())
+
+    def test_round21_major2_hot_reload_during_inflight_post_scopes_429_to_original_url(self):
+        """Major 2: Capturing target_url per POST prevents a 429 on old webhook A from blocking new webhook B, while still enforcing A's limit if switched back."""
+        from unittest.mock import patch
+        from engine import DiscordNotifier
+
+        url_a = "https://discord.com/api/webhooks/111111111/token_a_valid"
+        url_b = "https://discord.com/api/webhooks/222222222/token_b_valid"
+
+        class _GateResp:
+            def __init__(self, status, body, headers=None, gate=None):
+                self.status = status
+                self._body = body
+                self.headers = headers or {}
+                self._gate = gate
+
+            async def json(self, content_type=None):
+                return self._body
+
+            async def __aenter__(self):
+                if self._gate is not None:
+                    await self._gate.wait()
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+        class _Sess:
+            closed = False
+
+            def __init__(self, mapping):
+                self._mapping = mapping
+                self.calls = []
+
+            def post(self, url, *args, **kwargs):
+                self.calls.append(url)
+                return self._mapping[url].pop(0)
+
+        async def _run():
+            now_box = [2000.0]
+            gate_a = asyncio.Event()
+            sess = _Sess({
+                url_a: [_GateResp(429, {"retry_after": 65.0}, {"X-RateLimit-Scope": "shared"}, gate=gate_a)],
+                url_b: [_GateResp(204, {})],
+            })
+            notifier = DiscordNotifier(url_a)
+            notifier._session = sess
+
+            with patch("engine.time.time", side_effect=lambda: now_box[0]):
+                # Start POST to webhook A (in-flight)
+                task_a = asyncio.create_task(notifier.send("hello A", retries=1))
+                await asyncio.sleep(0)
+                self.assertEqual(sess.calls, [url_a])
+
+                # Hot-reload to webhook B while A is still in-flight, then finish A with 429(65s)
+                notifier.update_config(url_b)
+                gate_a.set()
+                self.assertFalse(await task_a)
+
+                # Rate limit must apply to A (2065.0), NOT to B (0.0)!
+                self.assertEqual(notifier.get_rate_limit_until(), 0.0)
+                self.assertAlmostEqual(notifier._rate_limit_until_by_url[url_a], 2065.0, places=3)
+
+                # Sending to B at t=2001 succeeds immediately
+                now_box[0] = 2001.0
+                self.assertTrue(await notifier.send("hello B", retries=1))
+                self.assertEqual(sess.calls, [url_a, url_b])
+
+                # Switching config back to A at t=2002 still blocks A without making another POST!
+                now_box[0] = 2002.0
+                notifier.update_config(url_a)
+                self.assertAlmostEqual(notifier.get_rate_limit_until(), 2065.0, places=3)
+                self.assertFalse(await notifier.send("back to A", retries=1))
+                self.assertEqual(sess.calls, [url_a, url_b])
+
+        asyncio.run(_run())
+
+    def test_round21_minor1_disk_watchdog_retries_after_notifier_failure(self):
+        """Minor 1: DiskWatchdog keeps _alerted=False if notifier.send() returns False and retries on next check."""
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from engine import DiskWatchdog
+
+        async def _run():
+            calls = []
+            outcomes = [False, True]
+
+            class _FakeNotifier:
+                async def send(self, msg):
+                    calls.append(msg)
+                    return outcomes.pop(0)
+
+            wd = DiskWatchdog(_FakeNotifier(), threshold_pct=90, interval_seconds=1)
+            sleeps = {"n": 0}
+
+            async def _fake_sleep(_):
+                sleeps["n"] += 1
+                if sleeps["n"] >= 3:
+                    raise asyncio.CancelledError()
+
+            fake_stat = lambda _p: SimpleNamespace(f_blocks=100, f_frsize=1024**3, f_bfree=2)
+            with patch("engine.asyncio.sleep", side_effect=_fake_sleep), \
+                 patch("engine.os.statvfs", side_effect=fake_stat, create=True):
+                with self.assertRaises(asyncio.CancelledError):
+                    await wd.run()
+
+            self.assertEqual(len(calls), 2)
+            self.assertTrue(wd._alerted)
+
+        asyncio.run(_run())
+
+    def test_round21_minor2_disk_watchdog_get_type_hints_no_name_error(self):
+        """Minor 2: typing.get_type_hints(DiskWatchdog.__init__) succeeds without NameError."""
+        import typing
+        from engine import DiskWatchdog
+
+        hints = typing.get_type_hints(DiskWatchdog.__init__)
+        self.assertIn("dispatcher", hints)
+
+
+
 
 
 if __name__ == "__main__":
