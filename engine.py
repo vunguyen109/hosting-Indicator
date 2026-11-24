@@ -3933,7 +3933,24 @@ class DiscordNotifier:
         self._last_sent_by_stream: dict[tuple[str, str], float] = {}
         self._inflight_keys: set[tuple[str, str, str]] = set()
         self._inflight_streams: set[tuple[str, str]] = set()
+        self._rate_limit_until_by_url: dict[str, float] = {}
+        self.last_retry_after_seconds: Optional[float] = None
+        self.last_rate_limit_scope: Optional[str] = None
         self.update_config(webhook_url)
+
+    def get_rate_limit_until(self) -> float:
+        """Return epoch timestamp until which current webhook URL is rate-limited (0.0 if none)."""
+        if not self._webhook_url:
+            return 0.0
+        return float(self._rate_limit_until_by_url.get(self._webhook_url, 0.0))
+
+    def get_rate_limit_remaining(self, now_ts: Optional[float] = None) -> float:
+        """Return remaining seconds before the active webhook rate-limit expires."""
+        until = self.get_rate_limit_until()
+        if until <= 0.0:
+            return 0.0
+        now = time.time() if now_ts is None else float(now_ts)
+        return max(0.0, until - now)
 
     @property
     def is_enabled(self) -> bool:
@@ -3971,7 +3988,18 @@ class DiscordNotifier:
         if not self._is_enabled:
             return True
         payload = {"content": str(text)[:2000]}
+        waited_for_429_until = 0.0
         for attempt in range(max(1, int(retries))):
+            until_ts = self.get_rate_limit_until()
+            if until_ts > waited_for_429_until:
+                rem = max(0.0, until_ts - time.time())
+                if rem > 0.0:
+                    self.last_retry_after_seconds = float(rem)
+                    logger.warning(
+                        f"Discord Webhook rate-limit active (scope={self.last_rate_limit_scope or 'webhook'}, "
+                        f"remaining={rem:.2f}s); aborting POST without early retry."
+                    )
+                    return False
             try:
                 session = await self._session_get()
                 async with session.post(
@@ -3981,6 +4009,8 @@ class DiscordNotifier:
                     timeout=aiohttp.ClientTimeout(total=self._timeout_seconds),
                 ) as resp:
                     if resp.status in (200, 204):
+                        self._rate_limit_until_by_url.pop(self._webhook_url, None)
+                        self.last_rate_limit_scope = None
                         return True
                     if resp.status == 429:
                         retry_after: Optional[float] = None
@@ -4003,6 +4033,12 @@ class DiscordNotifier:
                                     pass
                         if retry_after is None:
                             retry_after = 1.0
+                        scope = resp.headers.get("X-RateLimit-Scope")
+                        self.last_rate_limit_scope = str(scope) if scope is not None else self.last_rate_limit_scope
+                        rl_until = time.time() + float(retry_after)
+                        prev_until = self._rate_limit_until_by_url.get(self._webhook_url, 0.0)
+                        if rl_until > prev_until:
+                            self._rate_limit_until_by_url[self._webhook_url] = rl_until
                         max_wait = float(getattr(self, "_max_retry_after_seconds", 60.0))
                         if retry_after > max_wait:
                             self.last_retry_after_seconds = float(retry_after)
@@ -4014,6 +4050,7 @@ class DiscordNotifier:
                         wait_s = max(0.01, retry_after)
                         logger.warning(f"Discord Webhook HTTP 429 rate-limited; retrying after {wait_s:.2f}s")
                         if attempt + 1 < retries:
+                            waited_for_429_until = max(waited_for_429_until, rl_until)
                             await asyncio.sleep(wait_s)
                             continue
                         self.last_retry_after_seconds = float(retry_after)
@@ -4562,17 +4599,17 @@ class StatePersistence:
 class DiskWatchdog:
     """
     Periodically checks disk usage.
-    Sends a Telegram alert (once) when usage exceeds threshold.
+    Sends a notification alert via the active dispatcher (`DiscordNotifier` / `TelegramDispatcher`) once when usage exceeds threshold.
     Resets the alert flag when disk usage falls back below threshold.
     """
 
     def __init__(
         self,
-        dispatcher: TelegramDispatcher,
+        dispatcher: Optional[Union[DiscordNotifier, TelegramDispatcher]],
         threshold_pct: int,
         interval_seconds: int,
     ) -> None:
-        self._tg        = dispatcher
+        self._notifier  = dispatcher
         self._threshold = threshold_pct
         self._interval  = interval_seconds
         self._alerted   = False
@@ -4593,7 +4630,8 @@ class DiskWatchdog:
                         f"Free: `{free // 1024**3:.2f} GB`\n"
                         f"Clean logs immediately!"
                     )
-                    await self._tg.send(msg)
+                    if self._notifier is not None:
+                        await self._notifier.send(msg)
                     self._alerted = True
                     logger.critical(f"DISK: {used_pct:.1f}% used")
                 elif used_pct < self._threshold:
@@ -7749,8 +7787,10 @@ class IndicatorOrchestrator:
         self._last_processed_close_ts: dict[tuple[str, str], int]   = {}
         self._startup_history_cutoff_ts: dict[tuple[str, str], int] = {}
         self._delivered_signal_keys: dict[tuple[str, str, str, int], bool] = {}
+        self._exhausted_signal_keys: dict[tuple[str, str, str, int], float] = {}
         self._inflight_signal_keys: set[tuple[str, str, str, int]] = set()
         self._scheduled_dispatch_keys: set[tuple[str, str, str, int]] = set()
+        self._active_dispatch_tasks: set[asyncio.Task] = set()
         self._pending_retry_by_candle: dict[tuple[str, str, int], dict[str, Signal]] = {}
         self._deferred_retries: dict[tuple[str, str, str, int], tuple[float, Signal, int]] = {}
         self._retry_wakeup_event: Optional[asyncio.Event] = None
@@ -8452,32 +8492,84 @@ class IndicatorOrchestrator:
                 co_closing.append(tf)
         return co_closing
 
+    def _notifier_rate_limit_until(self) -> float:
+        """Earliest allowed webhook send timestamp imposed by Discord HTTP 429."""
+        if self._notifier is not None and hasattr(self._notifier, "get_rate_limit_until"):
+            return float(self._notifier.get_rate_limit_until())
+        return 0.0
+
+    def _is_stream_or_key_busy(self, sig: Signal) -> bool:
+        """True when the same signal key or (if cooldown enabled) the same stream already has an active dispatch."""
+        dedup_key = (sig.asset, sig.timeframe, sig.signal_type)
+        stream_key = (sig.asset, sig.timeframe)
+        cooldown = float(getattr(self._notifier, "_cooldown_seconds", 0.0)) if self._notifier is not None else 0.0
+        if self._notifier is not None:
+            if dedup_key in getattr(self._notifier, "_inflight_keys", ()):
+                return True
+            if cooldown > 0.0 and stream_key in getattr(self._notifier, "_inflight_streams", ()):
+                return True
+        for k in (self._inflight_signal_keys | self._scheduled_dispatch_keys):
+            if (k[0], k[1], k[2]) == dedup_key:
+                return True
+            if cooldown > 0.0 and (k[0], k[1]) == stream_key:
+                return True
+        return False
+
     def _is_deferred_waiting(self, deliv_key: tuple[str, str, str, int], now_ts: Optional[float] = None) -> bool:
-        """Return True when `deliv_key` has a pending retry_after window whose due timestamp has not arrived yet."""
+        """Return True when `deliv_key` must still wait for either its retry_after or webhook-level 429 window."""
+        now = time.time() if now_ts is None else float(now_ts)
+        if now < self._notifier_rate_limit_until():
+            return True
         entry = self._deferred_retries.get(deliv_key)
         if entry is None:
             return False
-        now = time.time() if now_ts is None else float(now_ts)
         return now < entry[0]
 
     def _next_deferred_retry_due(self) -> Optional[float]:
-        """Earliest due timestamp among active, unscheduled deferred retries."""
+        """Earliest due timestamp among dispatchable deferred retries, factoring in shared webhook limits and stream locks."""
         if self._notifier is None and self._tg is None:
             return None
-        dues = [
-            due
-            for key, (due, _sig, _att) in self._deferred_retries.items()
-            if key not in self._delivered_signal_keys
-            and key not in self._inflight_signal_keys
-            and key not in self._scheduled_dispatch_keys
-        ]
+        rl_until = self._notifier_rate_limit_until()
+        dues: list[float] = []
+        for key, (due, sig, _att) in self._deferred_retries.items():
+            if (
+                key in self._delivered_signal_keys
+                or key in self._exhausted_signal_keys
+                or key in self._inflight_signal_keys
+                or key in self._scheduled_dispatch_keys
+                or self._is_stream_or_key_busy(sig)
+            ):
+                continue
+            dues.append(max(due, rl_until))
         return min(dues) if dues else None
 
+    def _defer_without_attempt(self, deliv_key: tuple[str, str, str, int], sig: Signal, due_ts: float) -> None:
+        """Park/extend a deferred retry without burning retry attempts (used for shared 429 webhook window or busy stream)."""
+        prev = self._deferred_retries.get(deliv_key)
+        attempts = prev[2] if prev is not None else 0
+        new_due = max(float(due_ts), prev[0] if prev is not None else 0.0)
+        self._deferred_retries[deliv_key] = (new_due, sig, attempts)
+        while len(self._deferred_retries) > 200:
+            oldest = next(iter(self._deferred_retries))
+            self._deferred_retries.pop(oldest, None)
+        candle_key = (deliv_key[0], deliv_key[1], deliv_key[3])
+        bucket = self._pending_retry_by_candle.setdefault(candle_key, {})
+        bucket[deliv_key[2]] = sig
+        if len(self._pending_retry_by_candle) > 200:
+            oldest_c = next(iter(self._pending_retry_by_candle))
+            self._pending_retry_by_candle.pop(oldest_c, None)
+
     def _defer_failed_signal(self, deliv_key: tuple[str, str, str, int], sig: Signal, retry_after_s: float) -> None:
-        """Store a failed delivery with an absolute due time (independent of candle checkpoint) and wake retry loop."""
+        """Store a failed delivery with an absolute due time (or mark terminal exhausted after >5 retries) and wake retry loop."""
         prev = self._deferred_retries.get(deliv_key)
         attempts = (prev[2] + 1) if prev is not None else 1
+        rl_until = self._notifier_rate_limit_until()
+        due_ts = max(time.time() + max(0.0, float(retry_after_s)), rl_until)
         if attempts > 5:
+            self._exhausted_signal_keys[deliv_key] = due_ts
+            while len(self._exhausted_signal_keys) > 2000:
+                oldest_e = next(iter(self._exhausted_signal_keys))
+                self._exhausted_signal_keys.pop(oldest_e, None)
             self._deferred_retries.pop(deliv_key, None)
             candle_key = (deliv_key[0], deliv_key[1], deliv_key[3])
             bucket = self._pending_retry_by_candle.get(candle_key)
@@ -8486,65 +8578,91 @@ class IndicatorOrchestrator:
                 if not bucket:
                     self._pending_retry_by_candle.pop(candle_key, None)
             return
-        self._deferred_retries[deliv_key] = (time.time() + max(0.0, float(retry_after_s)), sig, attempts)
+        self._deferred_retries[deliv_key] = (due_ts, sig, attempts)
         while len(self._deferred_retries) > 200:
             oldest = next(iter(self._deferred_retries))
             self._deferred_retries.pop(oldest, None)
         if self._retry_wakeup_event is not None:
             self._retry_wakeup_event.set()
 
+    def _on_dispatch_task_done(self, task: asyncio.Task) -> None:
+        self._active_dispatch_tasks.discard(task)
+        if self._retry_wakeup_event is not None:
+            self._retry_wakeup_event.set()
+
     def _schedule_signal_dispatch(self, sig: Signal, deliv_key: tuple[str, str, str, int]) -> Optional[asyncio.Task]:
-        """Single dispatch gate honoring in-flight, delivered, and retry_after due timestamps."""
+        """Single dispatch gate honoring settled/exhausted/in-flight guards, shared webhook 429, and stream locks."""
         if (
             (self._notifier is None and self._tg is None)
             or deliv_key in self._delivered_signal_keys
+            or deliv_key in self._exhausted_signal_keys
             or deliv_key in self._inflight_signal_keys
             or deliv_key in self._scheduled_dispatch_keys
-            or self._is_deferred_waiting(deliv_key)
         ):
+            return None
+        now = time.time()
+        rl_until = self._notifier_rate_limit_until()
+        if now < rl_until:
+            self._defer_without_attempt(deliv_key, sig, rl_until)
+            if self._retry_wakeup_event is not None:
+                self._retry_wakeup_event.set()
+            return None
+        entry = self._deferred_retries.get(deliv_key)
+        if entry is not None and now < entry[0]:
+            return None
+        if self._is_stream_or_key_busy(sig):
+            self._defer_without_attempt(deliv_key, sig, max(now, entry[0] if entry is not None else 0.0))
             return None
         self._scheduled_dispatch_keys.add(deliv_key)
         try:
-            return asyncio.create_task(self._dispatch_signal_once(sig, deliv_key))
+            task = asyncio.create_task(self._dispatch_signal_once(sig, deliv_key))
         except Exception:
             self._scheduled_dispatch_keys.discard(deliv_key)
             raise
+        self._active_dispatch_tasks.add(task)
+        task.add_done_callback(self._on_dispatch_task_done)
+        return task
 
     def _flush_deferred_retries(self) -> list[asyncio.Task]:
-        """Re-dispatch deferred failed deliveries whose retry_after window has elapsed (checkpoint-independent)."""
+        """Re-dispatch deferred failed deliveries whose due time and webhook rate-limit window have elapsed."""
         if not self._deferred_retries or (self._notifier is None and self._tg is None):
             return []
         now = time.time()
+        rl_until = self._notifier_rate_limit_until()
+        if now < rl_until:
+            return []
         scheduled: list[asyncio.Task] = []
         for key, (due, sig, _att) in list(self._deferred_retries.items()):
-            if key in self._delivered_signal_keys:
+            if key in self._delivered_signal_keys or key in self._exhausted_signal_keys:
                 self._deferred_retries.pop(key, None)
                 continue
-            if now >= due:
+            if now >= max(due, rl_until) and not self._is_stream_or_key_busy(sig):
                 task = self._schedule_signal_dispatch(sig, key)
                 if task is not None:
                     scheduled.append(task)
         return scheduled
 
     async def _notifier_retry_loop(self) -> None:
-        """Background task waking at each deferred alert's due_ts, independent of candle poll schedules."""
+        """Non-blocking background scheduler waking at earliest due_ts without awaiting slow in-flight HTTP calls."""
         self._retry_wakeup_event = asyncio.Event()
         try:
             while True:
                 self._retry_wakeup_event.clear()
                 dispatched = self._flush_deferred_retries()
                 if dispatched:
-                    await asyncio.gather(*dispatched, return_exceptions=True)
-                    continue
+                    # Yield one event-loop turn so spawned tasks register in-flight guards without blocking other due items
+                    await asyncio.sleep(0)
 
                 next_due = self._next_deferred_retry_due()
                 if next_due is None:
-                    await self._retry_wakeup_event.wait()
+                    if not self._retry_wakeup_event.is_set():
+                        await self._retry_wakeup_event.wait()
                     continue
 
                 wait_sec = max(0.0, next_due - time.time())
                 if wait_sec <= 0.0:
-                    await asyncio.sleep(0.05)
+                    if not self._retry_wakeup_event.is_set():
+                        await asyncio.sleep(0)
                     continue
 
                 wait_task = asyncio.create_task(self._retry_wakeup_event.wait())
@@ -8564,8 +8682,17 @@ class IndicatorOrchestrator:
                             t.cancel()
                     await asyncio.gather(wait_task, sleep_task, return_exceptions=True)
                     raise
+        except asyncio.CancelledError:
+            raise
         finally:
             self._retry_wakeup_event = None
+            active = list(self._active_dispatch_tasks)
+            for t in active:
+                if not t.done():
+                    t.cancel()
+            if active:
+                await asyncio.gather(*active, return_exceptions=True)
+            self._active_dispatch_tasks.clear()
 
     def _refresh_published_advice(self, asset: str, tfs: list[str]) -> None:
         """Recompute published advice from the latest as-of snapshots after history was corrected (tracker/alerts untouched)."""
@@ -8577,27 +8704,46 @@ class IndicatorOrchestrator:
             self._compute_advice_for_asset(asset, tf, ind, decision_ts_utc=int(buf.latest.ts))
 
     def _prune_retry_queue_for_stream(self, asset: str, tf: str, up_to_ts: int) -> None:
-        """Drop retry buckets for candles older than the advanced stream checkpoint so queue never grows unbounded."""
+        """Drop retry buckets and exhausted markers for candles older than the advanced stream checkpoint."""
+        cutoff = int(up_to_ts)
         stale = [
             k for k in self._pending_retry_by_candle
-            if k[0] == asset and k[1] == tf and k[2] < int(up_to_ts)
+            if k[0] == asset and k[1] == tf and k[2] < cutoff
         ]
         for k in stale:
             self._pending_retry_by_candle.pop(k, None)
+        stale_ex = [
+            k for k in self._exhausted_signal_keys
+            if k[0] == asset and k[1] == tf and k[3] < cutoff
+        ]
+        for k in stale_ex:
+            self._exhausted_signal_keys.pop(k, None)
 
     async def _dispatch_signal_once(self, sig: Signal, deliv_key: tuple[str, str, str, int]) -> None:
         """
         Dispatch a signal to active notifier:
         - Prevents duplicate concurrent HTTP calls while the first attempt for `deliv_key` is still in-flight.
-        - Delivered or final policy-suppressed (cooldown/dedup_window) -> mark settled, do NOT retry.
-        - In-flight collision -> leave decision to the active attempt without marking delivered!
-        - True transient delivery failure -> retain in bounded per-candle retry bucket for replay retry.
+        - Delivered, exhausted, or final policy-suppressed -> mark settled, do NOT retry.
+        - Webhook-level 429 or stream in-flight collision -> defer cleanly without spinning or early POST.
+        - True transient delivery failure -> retain in bounded per-candle retry bucket & timed deferred queue.
         """
         if (
             deliv_key in self._inflight_signal_keys
             or deliv_key in self._delivered_signal_keys
-            or self._is_deferred_waiting(deliv_key)
+            or deliv_key in self._exhausted_signal_keys
         ):
+            self._scheduled_dispatch_keys.discard(deliv_key)
+            return
+        now = time.time()
+        rl_until = self._notifier_rate_limit_until()
+        if now < rl_until:
+            self._defer_without_attempt(deliv_key, sig, rl_until)
+            self._scheduled_dispatch_keys.discard(deliv_key)
+            if self._retry_wakeup_event is not None:
+                self._retry_wakeup_event.set()
+            return
+        deferred_entry = self._deferred_retries.get(deliv_key)
+        if deferred_entry is not None and now < deferred_entry[0]:
             self._scheduled_dispatch_keys.discard(deliv_key)
             return
         candle_key = (deliv_key[0], deliv_key[1], deliv_key[3])
@@ -8614,7 +8760,8 @@ class IndicatorOrchestrator:
             else:
                 return
             if outcome == "inflight":
-                # Another in-flight delivery owns the final outcome; never lock out retry
+                # Another in-flight delivery owns the stream/key; park in deferred queue until active task finishes
+                self._defer_without_attempt(deliv_key, sig, max(time.time(), self._notifier_rate_limit_until()))
                 return
             if res is not False or outcome == "suppressed":
                 self._delivered_signal_keys[deliv_key] = True
@@ -8635,6 +8782,9 @@ class IndicatorOrchestrator:
                     oldest_c = next(iter(self._pending_retry_by_candle))
                     self._pending_retry_by_candle.pop(oldest_c, None)
                 ra = getattr(self._notifier, "last_retry_after_seconds", None) if self._notifier is not None else None
+                if ra is None and self._notifier is not None and hasattr(self._notifier, "get_rate_limit_remaining"):
+                    rem = float(self._notifier.get_rate_limit_remaining())
+                    ra = rem if rem > 0.0 else None
                 self._defer_failed_signal(deliv_key, sig, float(ra) if ra else 0.0)
         except Exception as exc:
             bucket = self._pending_retry_by_candle.setdefault(candle_key, {})
@@ -8647,6 +8797,8 @@ class IndicatorOrchestrator:
         finally:
             self._inflight_signal_keys.discard(deliv_key)
             self._scheduled_dispatch_keys.discard(deliv_key)
+            if outcome != "inflight" and self._retry_wakeup_event is not None:
+                self._retry_wakeup_event.set()
 
     def _evaluate_rules_for_candle(
         self,

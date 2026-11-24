@@ -6975,6 +6975,265 @@ class TestRound19AuditFixes(unittest.TestCase):
         asyncio.run(_run())
 
 
+class TestRound20AuditFixes(unittest.TestCase):
+    """Regression suite for Round 19 Audit findings (3 Majors + 1 Minor)."""
+
+    def test_round20_major1_exhausted_retry_never_replays_when_checkpoint_stuck(self):
+        """Major 1: With checkpoint held back across 6 HTTP 429 (retry_after=65 at 0..325s), polls at 330s and 400s never emit a 7th POST."""
+        from unittest.mock import patch
+        from engine import IndicatorOrchestrator, DiscordNotifier, Signal, CONFIG
+
+        _Resp, _Sess = TestRound19AuditFixes._make_mock_http_classes()
+        t0 = 1700006400
+        t1 = t0 + 3600
+        hist = TestRound19AuditFixes._build_1h_history(t0, 60)
+        new_bar = Candle(ts=t1, open=112.0, high=115.0, low=111.0, close=114.0)
+
+        async def _run():
+            orig_assets = CONFIG["assets"]
+            orig_sleep = asyncio.sleep
+            base = 1_800_000_000.0
+            now_box = [base]
+
+            try:
+                CONFIG["assets"] = {"BTC": {**orig_assets["BTC"], "timeframes": ["1h"]}}
+
+                async def _fast_sleep(_):
+                    await orig_sleep(0)
+
+                asyncio.sleep = _fast_sleep
+
+                orch = IndicatorOrchestrator()
+                sess = _Sess([_Resp(429, {"retry_after": 65.0}) for _ in range(8)], clock_fn=lambda: now_box[0])
+                notifier = DiscordNotifier("https://discord.com/api/webhooks/123456789/valid_token_abc")
+                notifier._session = sess
+                orch._notifier = notifier
+
+                feed = {"bars": hist, "obs": t0 + 60}
+
+                async def _fetch(asset, cfg, tf, limit=300, observed_at_utc=None, start_ts_utc=None):
+                    return feed["bars"][-limit:]
+
+                orch._fetch = _fetch
+                orch._effective_observed_ts = lambda cfg, now_ts=None: feed["obs"]
+                await orch._init_buffers()
+
+                orch._rules.evaluate = lambda ind: [Signal(asset="BTC", timeframe="1h", signal_type="BB_BREAKOUT_UP", message="alert-cap", price=114.0, ts=t1)] if int(ind.get("ts", 0)) == t1 else []
+
+                class _StuckTracker:
+                    _active_tracks = {}
+                    _stream_write_failed = {}
+                    _stream_create_status = {}
+                    last_backfill_ok = True
+
+                    def backfill_active_tracks(self, *a, **kw):
+                        return None
+
+                    def process_closed_candle(self, asset, timeframe, candle, latest_advice):
+                        self._stream_write_failed[(asset, timeframe)] = True
+
+                    def maybe_create_track(self, *a, **kw):
+                        return None
+
+                orch.outcome_tracker = _StuckTracker()
+                feed["bars"] = hist + [new_bar]
+                feed["obs"] = t1 + 60
+                deliv_key = ("BTC", "1h", "BB_BREAKOUT_UP", t1)
+
+                with patch("engine.time.time", side_effect=lambda: now_box[0]):
+                    for expected_calls, offset_s in enumerate([0.0, 65.0, 130.0, 195.0, 260.0, 325.0], start=1):
+                        now_box[0] = base + offset_s
+                        await orch._process_asset_close("BTC", ["1h"], target_close_ts=t1)
+                        for _ in range(5):
+                            await orig_sleep(0)
+                        self.assertEqual(sess.calls, expected_calls)
+
+                    self.assertIn(deliv_key, orch._exhausted_signal_keys)
+                    self.assertNotIn(deliv_key, orch._deferred_retries)
+
+                    # Checkpoint still unadvanced at 330s (inside 325+65=390) and 400s (after 390): MUST remain 6 POSTs!
+                    for extra_offset in (330.0, 400.0):
+                        now_box[0] = base + extra_offset
+                        await orch._process_asset_close("BTC", ["1h"], target_close_ts=t1)
+                        for _ in range(5):
+                            await orig_sleep(0)
+                        self.assertEqual(sess.calls, 6)
+            finally:
+                CONFIG["assets"] = orig_assets
+                asyncio.sleep = orig_sleep
+
+        asyncio.run(_run())
+
+    def test_round20_major2_nonblocking_staggered_assets_and_zero_spin_same_stream(self):
+        """Major 2: Slow BTC HTTP (200ms) never blocks ETH due at 50ms; same-stream alerts do not busy-spin notifier while first POST is in-flight."""
+        from unittest.mock import patch
+        from engine import IndicatorOrchestrator, DiscordNotifier, Signal
+
+        async def _run():
+            orig_sleep = asyncio.sleep
+            base = 1_800_000_000.0
+            now_box = [base]
+
+            # Part A: Staggered cross-asset due times (BTC due now, HTTP takes 0.20s; ETH due at +0.05s)
+            orch_a = IndicatorOrchestrator()
+            notifier_a = DiscordNotifier("https://discord.com/api/webhooks/123456789/valid_token_abc", alert_cooldown_minutes=15)
+            orch_a._notifier = notifier_a
+            btc_started = asyncio.Event()
+            btc_release = asyncio.Event()
+            send_log = []
+
+            async def _dispatch_a(sig):
+                send_log.append((sig.asset, now_box[0]))
+                if sig.asset == "BTC":
+                    btc_started.set()
+                    await btc_release.wait()
+                notifier_a._record_outcome(sig, "delivered")
+                return True
+
+            notifier_a.dispatch_signal = _dispatch_a
+            sig_btc = Signal(asset="BTC", timeframe="1h", signal_type="BB_BREAKOUT_UP", message="btc", price=100.0, ts=1700006400)
+            sig_eth = Signal(asset="ETH", timeframe="1h", signal_type="BB_BREAKOUT_UP", message="eth", price=100.0, ts=1700006400)
+            orch_a._deferred_retries[("BTC", "1h", "BB_BREAKOUT_UP", 1700006400)] = (base, sig_btc, 1)
+            orch_a._deferred_retries[("ETH", "1h", "BB_BREAKOUT_UP", 1700006400)] = (base + 0.05, sig_eth, 1)
+
+            with patch("engine.time.time", side_effect=lambda: now_box[0]):
+                loop_task = asyncio.create_task(orch_a._notifier_retry_loop())
+                await btc_started.wait()
+                # BTC HTTP is still blocked; after 60ms real wait (without releasing BTC!), ETH must already dispatch!
+                now_box[0] = base + 0.06
+                await orig_sleep(0.08)
+                self.assertEqual([x[0] for x in send_log], ["BTC", "ETH"])
+                btc_release.set()
+                await orig_sleep(0.02)
+                loop_task.cancel()
+                await asyncio.gather(loop_task, return_exceptions=True)
+
+            # Part B: Two alerts on the SAME (BTC, 1h) stream -> zero notifier calls/spins for 2nd alert while 1st hangs!
+            now_box[0] = base
+            orch_b = IndicatorOrchestrator()
+            notifier_b = DiscordNotifier("https://discord.com/api/webhooks/123456789/valid_token_abc", alert_cooldown_minutes=15)
+            orch_b._notifier = notifier_b
+            calls_b = []
+            hang_ev = asyncio.Event()
+            first_entered = asyncio.Event()
+
+            async def _dispatch_b(sig):
+                calls_b.append(sig.signal_type)
+                stream_k = (sig.asset, sig.timeframe)
+                if len(calls_b) == 1:
+                    notifier_b._inflight_streams.add(stream_k)
+                    first_entered.set()
+                    try:
+                        await hang_ev.wait()
+                        notifier_b._last_sent_by_stream[stream_k] = now_box[0]
+                        notifier_b._record_outcome(sig, "delivered")
+                        return True
+                    finally:
+                        notifier_b._inflight_streams.discard(stream_k)
+                notifier_b._record_outcome(sig, "suppressed")
+                return False
+
+            notifier_b.dispatch_signal = _dispatch_b
+            s1 = Signal(asset="BTC", timeframe="1h", signal_type="BB_BREAKOUT_UP", message="s1", price=100.0, ts=1700006400)
+            s2 = Signal(asset="BTC", timeframe="1h", signal_type="ATR_SPIKE", message="s2", price=100.0, ts=1700006400)
+            k1 = ("BTC", "1h", "BB_BREAKOUT_UP", 1700006400)
+            k2 = ("BTC", "1h", "ATR_SPIKE", 1700006400)
+            orch_b._deferred_retries[k1] = (base, s1, 1)
+            orch_b._deferred_retries[k2] = (base, s2, 1)
+
+            with patch("engine.time.time", side_effect=lambda: now_box[0]):
+                loop_task_b = asyncio.create_task(orch_b._notifier_retry_loop())
+                await first_entered.wait()
+                # Pump 60 event loop turns while 1st request is hanging -> ZERO additional calls!
+                for _ in range(60):
+                    await orig_sleep(0)
+                self.assertEqual(calls_b, ["BB_BREAKOUT_UP"])
+                hang_ev.set()
+                for _ in range(15):
+                    await orig_sleep(0)
+                # Once 1st completes, 2nd runs once, gets cooldown-suppressed, and queue drains cleanly
+                self.assertEqual(calls_b, ["BB_BREAKOUT_UP", "ATR_SPIKE"])
+                self.assertEqual(len(orch_b._deferred_retries), 0)
+                loop_task_b.cancel()
+                await asyncio.gather(loop_task_b, return_exceptions=True)
+
+        asyncio.run(_run())
+
+    def test_round20_major3_shared_webhook_429_blocks_other_asset_and_defers_until_due(self):
+        """Major 3: HTTP 429 (X-RateLimit-Scope: shared, retry_after=65) on BTC prevents ETH POST at t=1 and defers ETH until t>=65."""
+        from unittest.mock import patch
+        from engine import IndicatorOrchestrator, DiscordNotifier, Signal
+
+        _Resp, _Sess = TestRound19AuditFixes._make_mock_http_classes()
+
+        async def _run():
+            orig_sleep = asyncio.sleep
+            base = 1_800_000_000.0
+            now_box = [base]
+
+            orch = IndicatorOrchestrator()
+            sess = _Sess(
+                [
+                    _Resp(429, {"retry_after": 65.0}, {"X-RateLimit-Scope": "shared"}),
+                    _Resp(204, {}),
+                    _Resp(204, {}),
+                ],
+                clock_fn=lambda: now_box[0],
+            )
+            notifier = DiscordNotifier("https://discord.com/api/webhooks/123456789/valid_token_abc", alert_cooldown_minutes=15)
+            notifier._session = sess
+            orch._notifier = notifier
+
+            sig_btc = Signal(asset="BTC", timeframe="1h", signal_type="BB_BREAKOUT_UP", message="btc", price=100.0, ts=1700006400)
+            sig_eth = Signal(asset="ETH", timeframe="1h", signal_type="BB_BREAKOUT_UP", message="eth", price=200.0, ts=1700006400)
+            k_btc = ("BTC", "1h", "BB_BREAKOUT_UP", 1700006400)
+            k_eth = ("ETH", "1h", "BB_BREAKOUT_UP", 1700006400)
+
+            with patch("engine.time.time", side_effect=lambda: now_box[0]):
+                # t = 0: BTC hits shared 429 retry_after=65
+                await orch._dispatch_signal_once(sig_btc, k_btc)
+                self.assertEqual(sess.calls, 1)
+                self.assertEqual(notifier.last_rate_limit_scope, "shared")
+                self.assertIn(k_btc, orch._deferred_retries)
+
+                # t = 1: ETH tries on the SAME webhook via schedule gate & direct dispatch -> ZERO HTTP POST, deferred until t=65!
+                now_box[0] = base + 1.0
+                self.assertIsNone(orch._schedule_signal_dispatch(sig_eth, k_eth))
+                await orch._dispatch_signal_once(sig_eth, k_eth)
+                self.assertEqual(sess.calls, 1)
+                self.assertIn(k_eth, orch._deferred_retries)
+                self.assertAlmostEqual(orch._deferred_retries[k_eth][0], base + 65.0, places=3)
+
+                # t = 30: Flush does nothing before due
+                now_box[0] = base + 30.0
+                orch._flush_deferred_retries()
+                for _ in range(5):
+                    await orig_sleep(0)
+                self.assertEqual(sess.calls, 1)
+
+                # t = 66: Both BTC and ETH dispatch and succeed
+                now_box[0] = base + 66.0
+                tasks = orch._flush_deferred_retries()
+                if tasks:
+                    await asyncio.gather(*tasks, return_exceptions=True)
+                self.assertEqual(sess.calls, 3)
+                self.assertIn(k_btc, orch._delivered_signal_keys)
+                self.assertIn(k_eth, orch._delivered_signal_keys)
+                self.assertEqual(len(orch._deferred_retries), 0)
+
+        asyncio.run(_run())
+
+    def test_round20_minor_disk_watchdog_uses_notifier_attribute(self):
+        """Minor: DiskWatchdog stores dispatcher as _notifier and handles DiscordNotifier clean interface."""
+        from engine import DiskWatchdog, DiscordNotifier
+
+        dn = DiscordNotifier("")
+        wd = DiskWatchdog(dn, 90, 60)
+        self.assertIs(wd._notifier, dn)
+        self.assertIn("DiscordNotifier", DiskWatchdog.__doc__)
+
+
+
 
 if __name__ == "__main__":
     unittest.main()

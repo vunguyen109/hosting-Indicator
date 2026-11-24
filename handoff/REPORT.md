@@ -1,23 +1,27 @@
-# REPORT (Executor — Round 19)
+# REPORT (Executor — Round 20)
 
 ## Đã làm
-Khắc phục toàn bộ **2 Major** và **1 Minor** trong `handoff/AUDIT.md` (Round 18 — 0 Blocker):
+Khắc phục toàn bộ **3 Major** và **1 Minor** trong `handoff/AUDIT.md` (Round 19 — 0 Blocker):
 
 ### Khắc phục Major
-1. **WP-DISCORD — Kiểm tra `retry_after` tại điểm gửi chung & bảo toàn `retry_after` của phản hồi `429` cuối (`engine.py`: `DiscordNotifier.send`, `IndicatorOrchestrator._is_deferred_waiting`, `_schedule_signal_dispatch`, `_dispatch_signal_once`, `_evaluate_rules_for_candle`)**:
-   - Trong `DiscordNotifier.send()`, khi hết lượt thử nội bộ (`attempt + 1 >= retries`) mà phản hồi vẫn là HTTP `429`, ghi `self.last_retry_after_seconds = float(retry_after)` trước khi `return False` (thống nhất với nhánh `retry_after > max_wait`), không làm rơi `retry_after` của lần `429` cuối.
-   - Đưa gate `_is_deferred_waiting(deliv_key)` và `_scheduled_dispatch_keys` vào `_schedule_signal_dispatch()` làm cổng gửi chung cho cả `_evaluate_rules_for_candle()` (cả đường replay nến khi checkpoint chưa tiến và bucket `_pending_retry_by_candle`) lẫn `_flush_deferred_retries()`.
-   - Kiểm tra trực tiếp `_is_deferred_waiting(deliv_key)` ngay đầu `_dispatch_signal_once()`, đảm bảo không đường gọi nào gửi trước `due_ts`. Khi vượt quá 5 lần deferred retry trong `_defer_failed_signal()`, dọn đồng bộ cả `_pending_retry_by_candle`.
-   - Test mới (`TestRound19AuditFixes`):
-     - `test_round19_major1a_candle_replay_after_tracker_failure_respects_retry_after`: đi qua `_process_asset_close()`, tracker ghi lỗi làm checkpoint giữ nguyên, HTTP `429 (retry_after=65)` ở `t=0`; poll lại ở `t=30` không gửi request (`calls=1`); ở `t=70` gửi lại thành công (`calls=2`).
-     - `test_round19_major1b_three_429_exhausted_send_preserves_final_retry_after`: đi qua `_process_asset_close()`, 3 phản hồi `429 (retry_after=20)` ở `t=0, 20, 40` làm cạn retry nội bộ của `send()`, ghi `due = 40 + 20 = 60`; poll ở `t=45` không gửi (`calls=3`); poll ở `t=61` gửi thành công (`calls=4`).
-2. **WP-DISCORD — Tác vụ nền retry tự thức theo `due_ts`, độc lập với lịch poll nến (`engine.py`: `IndicatorOrchestrator._notifier_retry_loop`, `_next_deferred_retry_due`, `_defer_failed_signal`, `run`)**:
-   - Thêm tác vụ `_notifier_retry_loop()` vào danh sách `tasks` trong `IndicatorOrchestrator.run()` (cùng vòng đời startup/cancellation/shutdown ở `finally:`).
-   - `_notifier_retry_loop()` dùng `asyncio.Event` (`_retry_wakeup_event`, được kích hoạt bởi `_defer_failed_signal()`) kết hợp chờ đúng tới `next_due = _next_deferred_retry_due()`, tự đánh thức và gọi `_flush_deferred_retries()` đúng mốc `due_ts` mà không chờ lịch poll nến.
-   - Test mới (`TestRound19AuditFixes.test_round19_major2_run_retry_task_fires_at_due_ts_while_candle_schedulers_sleep`): chạy vòng đời `IndicatorOrchestrator.run()` với đồng hồ giả tại thứ Bảy `2026-11-21 12:00:35 UTC` (scheduler nến ngủ `>= 3500s`), phát tín hiệu gặp HTTP `429 (retry_after=65s)` và xác nhận tác vụ `notifier_retry` tự gửi lại thành công đúng tại `+65s` với `0` poll nến phát sinh trong lúc chờ, rồi dừng sạch khi hủy `run()`.
+1. **WP-DISCORD — Replay nến không đặt lại số lượt retry hoặc vượt `retry_after` khi hết lượt (`engine.py`: `IndicatorOrchestrator._exhausted_signal_keys`, `_defer_failed_signal`, `_schedule_signal_dispatch`, `_dispatch_signal_once`, `_prune_retry_queue_for_stream`)**:
+   - Khi `attempts > 5` trong `_defer_failed_signal()`, khóa cảnh báo `(asset, tf, signal_type, candle_ts)` được ghi vào `_exhausted_signal_keys` (giới hạn FIFO `2000` mục, chỉ dọn trong `_prune_retry_queue_for_stream()` khi checkpoint đã vượt nến đó), đồng thời dọn khỏi `_deferred_retries` và `_pending_retry_by_candle`.
+   - Cả cổng `_schedule_signal_dispatch()` lẫn `_dispatch_signal_once()` kiểm tra `_exhausted_signal_keys` trước khi gửi, nên dù tracker ghi lỗi giữ nguyên checkpoint thì poll tiếp theo cũng không bao giờ gửi POST thứ 7.
+   - Test mới: `TestRound20AuditFixes.test_round20_major1_exhausted_retry_never_replays_when_checkpoint_stuck` — mô phỏng 6 lần `429 (retry_after=65)` ở `0, 65, 130, 195, 260, 325s` với checkpoint giữ nguyên; poll ở `330s` và `400s` đều giữ nguyên `sess.calls == 6`.
+2. **WP-DISCORD — Vòng retry bất đồng bộ không chặn asset khác & không lặp spin khi cùng luồng đang gửi (`engine.py`: `IndicatorOrchestrator._notifier_retry_loop`, `_active_dispatch_tasks`, `_on_dispatch_task_done`, `_is_stream_or_key_busy`, `_next_deferred_retry_due`, `_flush_deferred_retries`, `_dispatch_signal_once`)**:
+   - `_notifier_retry_loop()` không `await asyncio.gather(*dispatched)` nữa mà chạy tác vụ gửi ở nền (`_active_dispatch_tasks`), dọn sạch khi hủy ở `finally:`, và đánh thức qua `_on_dispatch_task_done()` khi tác vụ hoàn tất. Nhờ đó một HTTP POST chậm của tài sản này không chặn lịch gửi tới hạn sớm hơn của tài sản khác.
+   - Bổ sung `_is_stream_or_key_busy(sig)` kiểm tra cả `_inflight_keys`/`_inflight_streams` của `DiscordNotifier` và `_inflight_signal_keys`/`_scheduled_dispatch_keys` của orchestrator; các mục bị khóa luồng không được xếp lịch lặp hoặc tính vào `_next_deferred_retry_due()` cho đến khi tác vụ đang giữ luồng kết thúc (`_on_dispatch_task_done` / `finally`).
+   - Khi `outcome == "inflight"` xảy ra ở `_dispatch_signal_once()`, cảnh báo được giữ trong `_deferred_retries` qua `_defer_without_attempt()` mà không tự đánh thức vòng lặp cho tới khi chủ sở hữu thật xong.
+   - Test mới: `TestRound20AuditFixes.test_round20_major2_nonblocking_staggered_assets_and_zero_spin_same_stream` — xác minh BTC HTTP treo vẫn cho ETH (`due=+50ms`) gửi ngay ở `~60ms`; đồng thời 2 cảnh báo cùng luồng `("BTC", "1h")` qua 60 lượt event loop chỉ gọi notifier 1 lần trong lúc POST đầu treo, và sau khi POST đầu xong thì POST thứ 2 chạy đúng 1 lần rồi settle.
+3. **WP-DISCORD — Giữ hạn HTTP `429` theo webhook / phạm vi rate limit (`engine.py`: `DiscordNotifier._rate_limit_until_by_url`, `get_rate_limit_until`, `get_rate_limit_remaining`, `send`, `IndicatorOrchestrator._notifier_rate_limit_until`, `_defer_without_attempt`, `_schedule_signal_dispatch`, `_flush_deferred_retries`)**:
+   - `DiscordNotifier.send()` đọc `X-RateLimit-Scope` (lưu `last_rate_limit_scope`) và cập nhật `_rate_limit_until_by_url[self._webhook_url] = time.time() + retry_after` cho mọi phản hồi `429`.
+   - Trước mỗi HTTP `session.post()` (tôn trọng lần ngủ retry nội bộ của chính lần gửi hiện tại nhưng chặn mọi lượt gọi mới hoặc khi có `429` mới xa hơn), `send()` kiểm tra `get_rate_limit_until()` và từ chối gửi sớm với `last_retry_after_seconds = rem`.
+   - `_schedule_signal_dispatch()`, `_flush_deferred_retries()`, `_next_deferred_retry_due()` và `_dispatch_signal_once()` áp dụng `max(due, rl_until)` và hoãn các cảnh báo đến sau (như ETH dùng chung webhook khi BTC vừa dính `429 shared`) vào `_deferred_retries` mà không tốn `attempts` cho tới đúng mốc hết hạn.
+   - Test mới: `TestRound20AuditFixes.test_round20_major3_shared_webhook_429_blocks_other_asset_and_defers_until_due` — BTC nhận `429 (X-RateLimit-Scope: shared, retry_after=65)` ở `t=0`; ETH ở `t=1` không tạo thêm POST (`calls=1`) và vào `_deferred_retries` với `due=t+65`; ở `t=30` không gửi; ở `t=66` cả BTC và ETH gửi thành công (`calls=3`).
 
 ### Khắc phục Minor
-- Xóa trường chết `self._advice_refresh_streams` trong `IndicatorOrchestrator.__init__()` (`engine.py`).
+- Cập nhật `DiskWatchdog` (`engine.py`): đổi docstring, type hint tham số `dispatcher: Optional[Union[DiscordNotifier, TelegramDispatcher]]`, trường `self._notifier` và gọi `await self._notifier.send(msg)`.
+- Test mới: `TestRound20AuditFixes.test_round20_minor_disk_watchdog_uses_notifier_attribute`.
 
 ### Bảng số liệu Q1 (Fixture UTC 6 nến `1h`, 2 lệnh BUY market, `entry=100.0`, `ATR=2.0`)
 - Chính sách đóng cuối fixture đồng nhất: mark-to-market theo `close` của nến cuối với `status='expired'`.
@@ -41,8 +45,8 @@ Khắc phục toàn bộ **2 Major** và **1 Minor** trong `handoff/AUDIT.md` (R
 *(Các file `PROJECT_ARCHITECTURE.md`, `handoff/TASK.md`, `scripts/run_loop.sh` có thay đổi cục bộ sẵn trong working tree trước Round 1; Executor không chạm và không stage các file này).*
 
 ## Cách kiểm tra / lệnh đã chạy và kết quả
-1. **`python -m pytest test_engine.py -k TestRound19AuditFixes -q`**: **`3 passed, 159 deselected in 0.58s`**.
-2. **`python -m pytest -q`**: **`170 passed in 46.07s`** (0 failed, 0 skipped, gồm `TestRound2AuditFixes` .. `TestRound19AuditFixes`).
+1. **`python -m pytest test_engine.py -k TestRound20AuditFixes -q`**: **`4 passed, 162 deselected in 1.24s`**.
+2. **`python -m pytest -q`**: **`174 passed in 47.32s`** (0 failed, 0 skipped, gồm `TestRound2AuditFixes` .. `TestRound20AuditFixes`).
 3. **`git diff --check -- engine.py test_engine.py`**: thoát mã `0`.
 
 ## Chưa làm / hạn chế / chưa test
