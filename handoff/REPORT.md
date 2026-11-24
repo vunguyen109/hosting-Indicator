@@ -1,21 +1,20 @@
-# REPORT (Executor — Round 22)
+# REPORT (Executor — Round 23)
 
 ## Đã làm
-Khắc phục toàn bộ **3 Major** trong `handoff/AUDIT.md` (Round 21 — 0 Blocker, 0 Minor):
+Khắc phục toàn bộ **3 Major** trong `handoff/AUDIT.md` (Round 22 — 0 Blocker, 0 Minor):
 
 ### Khắc phục Major
-1. **WP-2 / D1–D4 — Khử trùng nến cùng timestamp (giữ bản cuối cùng) trước khi lọc lưới liên tục (`engine.py`: `IndicatorOrchestrator._filter_contiguous_candles`)**:
-   - Trước khi kiểm tra lưới thời gian đóng nến liên tục, `_filter_contiguous_candles()` gộp các nến có cùng `int(c.ts)` (giữ bản xuất hiện sau cùng trong phản hồi) và lọc `c_ts <= int(obs_ts)`, rồi sắp tăng dần theo timestamp.
-   - Khi một lượt poll trả hai bản ghi cùng timestamp (bản cũ trước, bản cập nhật OHLCV sau), cả `CircularBuffer` lẫn `SignalOutcomeTracker.process_closed_candle()` nhận đúng bản cập nhật mới nhất ngay trong chính lượt poll đó (không bỏ lỡ SL/TP).
-   - Test mới: `TestRound22AuditFixes.test_round22_major1_duplicate_timestamp_candles_in_single_poll_keep_latest_for_buffer_and_sl` — poll trả hai bản cùng `t1` (`low=99` rồi `low=94 <= SL=95`) cập nhật `buf.latest.low == 94.0` và đóng track `closed_sl` ngay lập tức.
-2. **WP-DISCORD — Tách hạn `429` theo webhook URL trong hàng đợi & đánh thức lại khi đổi đích (`engine.py`: `DiscordNotifier.update_config`, `send`, `IndicatorOrchestrator._notifier`, `_effective_due_for_key`, `on_notifier_config_changed`, `_defer_failed_signal`, `_defer_without_attempt`, `DashboardServer.handle_api_config`)**:
-   - Tách riêng thời gian chờ không phụ thuộc URL (`_deferred_base_due`) khỏi hạn chờ `429` gắn với từng URL (`_deferred_url_rl_due[key][url]`) và luôn tính `_effective_due_for_key(key)` theo `_active_notifier_url()`.
-   - Gắn callback `_on_config_changed` qua setter `_notifier` và gọi `on_notifier_config_changed()` từ cả `DiscordNotifier.update_config()` lẫn `POST /api/config`: tính lại `due` cho các tín hiệu đang chờ theo webhook mới và đánh thức `_notifier_retry_loop()` tức thì, giữ nguyên `attempts` và `base_due` do các lỗi khác.
-   - Test mới: `TestRound22AuditFixes.test_round22_major2_hot_switch_webhook_clears_old_429_wait_for_queued_signals_and_wakes_retry_loop` — webhook A trả `429 (65s)` tại `t=1000`, `POST /api/config` đổi sang B tại `t=1001` đánh thức retry loop gửi cả tín hiệu đang chờ lẫn tín hiệu mới tới B ngay tại `t=1001`; đồng thời xác minh `attempts` và `base_due` non-429 vẫn bảo toàn khi đổi URL.
-3. **WP-DISCORD — Che toàn diện token mới đang cập nhật trong log khi lưu cấu hình thất bại (`engine.py`: `redact`, `_update_dotenv`, `DashboardServer.handle_api_config`; `test_engine.py`: `test_major3_api_config_disk_write_failure_returns_500_and_keeps_old_config`)**:
-   - Thêm tham số `extra_secrets` vào `redact(value, extra_secrets=None)` để extract và che cả full URL lẫn token mới đang chuẩn bị ghi trước khi `CONFIG` hay `os.environ` được cập nhật.
-   - Truyền `safe_updates.values()` trong `_update_dotenv()` và `updates_to_save.values()` trong `POST /api/config` vào `redact(...)`, kèm thông tin loại ngoại lệ cố định.
-   - Bổ sung assertion kiểm tra log mức `ERROR` trong `test_major3_api_config_disk_write_failure_returns_500_and_keeps_old_config` và thêm `TestRound22AuditFixes.test_round22_major3_dotenv_write_failure_redacts_new_token_in_stdout_and_error_log`.
+1. **WP-2 / D1–D3 — Thống nhất quy tắc giao phiên XAU theo khoảng mở–đóng `[open_ts, close_ts)` cho cả 4h và 1h (`engine.py`: `_xau_interval_intersects_session`, `_is_xau_weekend_closed_close_ts`, `TwelveDataFetcher._is_synthetic_weekend_candle`, `fetch_candles`, `_count_session_bars_between`, `IndicatorOrchestrator._expected_next_session_close_ts`, `_expected_co_closing_tfs`, `_next_asset_schedule`, `_process_asset_close`, `_asset_scheduler_loop`)**:
+   - Thêm `_xau_interval_intersects_session(open_ts_utc, close_ts_utc)` kiểm tra liệu nến `[open, close)` có giao với phiên giao dịch Spot Metals hay nằm trọn trong giờ nghỉ cuối tuần `[Fri 22:00, Sun 22:00] UTC`.
+   - Cập nhật `_is_xau_weekend_closed_close_ts(close_ts_utc, tf_sec=3600)` và `_is_synthetic_weekend_candle(..., tf_sec=3600)` dùng chung quy tắc theo `tf_sec`: nến XAU `4h` mở lúc `Fri 20:00 UTC` (đóng `Sat 00:00 UTC`, có 2h giao dịch trước khi đóng cửa) không bị coi là nến cuối tuần, trong khi nến `1h` mở `Fri 23:00 UTC` vẫn bị đóng như cũ; bộ lọc nến synthetic phẳng nằm trọn trong giờ nghỉ vẫn giữ nguyên.
+   - Truyền `tf_sec` đồng bộ ở tất cả các điểm gọi: lịch poll (`_next_asset_schedule`), batch hết hạn (`_process_asset_close`, `_asset_scheduler_loop`), bước lưới liên tục (`_expected_next_session_close_ts`), kiểm tra co-closing (`_expected_co_closing_tfs`), và đếm backfill (`_count_session_bars_between`).
+   - Test mới: `TestRound23AuditFixes.test_round23_major1_xau_4h_weekend_boundary_bar_closes_sl_on_poll_and_restart` — xác minh nến XAU `4h` mở `Fri 20:00 UTC` (`close = Sat 00:00 UTC`, `low = 94.0`) đóng đúng track BUY (`SL = 95.0` -> `closed_sl`) ngay trong cả luồng poll lẫn luồng cold-restart backfill vào thứ Hai.
+2. **WP-DISCORD — Đánh thức tức thì lượt chờ ngắn bên trong `send()` khi đổi webhook URL (`engine.py`: `DiscordNotifier._url_change_waiters`, `_wake_url_change_waiters`, `update_config`, `_sleep_until_or_url_change`, `send`)**:
+   - `DiscordNotifier._sleep_until_or_url_change()` đăng ký `sleep_task` đang chờ `asyncio.sleep(wait_s)`; khi `update_config()` đổi webhook URL (`clean != prev_url`), `_wake_url_change_waiters()` hủy ngay giấc ngủ của `send()` để quay sang vòng thử tiếp theo trên URL mới ngay lập tức (không phải chờ hết `retry_after=45s` của URL cũ), đồng thời giữ nguyên giới hạn `_rate_limit_until_by_url[url_A]`.
+   - Test mới: `TestRound23AuditFixes.test_round23_major2_hot_switch_wakes_inflight_send_sleeping_on_short_429` — webhook A trả `429 (retry_after=45)` tại `t=1000`, `POST /api/config` đổi sang B tại `t=1001` đánh thức `send()` gửi ngay sang B tại `t=1001` (`204`), và khi đổi lại về A tại `t=1002` thì A vẫn giữ giới hạn tới `t=1045`.
+3. **WP-DISCORD — Luôn che token webhook hợp lệ kể cả có tiền tố `YOUR_` / `your_` (`engine.py`: `redact`)**:
+   - Token trích xuất qua `_RE_DISCORD_WEBHOOK` từ URL đã cấu hình hoặc đang lưu (`CONFIG`, `os.environ`, `extra_secrets`) và các chuỗi nhạy cảm `extra_secrets` truyền trực tiếp từ nhánh lưu `.env` luôn được đưa vào danh sách che của `redact()` bất kể có tiền tố `YOUR_` hay `your_`.
+   - Test mới: `TestRound23AuditFixes.test_round23_major3_redacts_valid_webhook_token_prefixed_with_YOUR_across_stdout_log_and_http` — dùng token `YOUR_valid_secret_token_abc123` trong `PermissionError`, kiểm tra đồng thời `stdout` của `_update_dotenv()`, `logger.error` và HTTP `500` JSON của `POST /api/config` đều không chứa token này.
 
 ### Bảng số liệu Q1 (Fixture UTC 6 nến `1h`, 2 lệnh BUY market, `entry=100.0`, `ATR=2.0`)
 - Chính sách đóng cuối fixture đồng nhất: mark-to-market theo `close` của nến cuối với `status='expired'`.
@@ -39,8 +38,8 @@ Khắc phục toàn bộ **3 Major** trong `handoff/AUDIT.md` (Round 21 — 0 Bl
 *(Các file `PROJECT_ARCHITECTURE.md`, `handoff/TASK.md`, `scripts/run_loop.sh` có thay đổi cục bộ sẵn trong working tree trước Round 1; Executor không chạm và không stage các file này).*
 
 ## Cách kiểm tra / lệnh đã chạy và kết quả
-1. **`python -m pytest test_engine.py -k "TestRound22AuditFixes or test_major3_api_config_disk_write_failure" -q`**: **`4 passed, 169 deselected in 0.73s`**.
-2. **`python -m pytest -q`**: **`181 passed in 50.09s`** (0 failed, 0 skipped, gồm `TestRound2AuditFixes` .. `TestRound22AuditFixes`).
+1. **`python -m pytest test_engine.py -k "TestRound19AuditFixes or TestRound23AuditFixes" -q`**: **`6 passed, 170 deselected in 1.03s`**.
+2. **`python -m pytest -q`**: **`184 passed in 50.79s`** (0 failed, 0 skipped, gồm `TestRound2AuditFixes` .. `TestRound23AuditFixes`).
 3. **`git diff --check -- engine.py test_engine.py`**: thoát mã `0`.
 
 ## Chưa làm / hạn chế / chưa test

@@ -7648,6 +7648,279 @@ class TestRound22AuditFixes(unittest.TestCase):
         self.assertIn("****", buf.getvalue())
 
 
+class TestRound23AuditFixes(unittest.TestCase):
+    """Regression suite for Round 22 Audit findings (3 Majors)."""
+
+    def test_round23_major1_xau_4h_weekend_boundary_bar_closes_sl_on_poll_and_restart(self):
+        """Major 1: XAU 4h candle opening Fri 20:00 UTC (close Sat 00:00 UTC) overlaps trading session, hits SL=95 on poll AND on cold restart backfill."""
+        import datetime as _dt
+        import sqlite3 as _sqlite3
+        from engine import IndicatorOrchestrator, SignalOutcomeTracker, TwelveDataFetcher, TradeAdvice, CONFIG, _is_xau_weekend_closed_close_ts
+
+        # Anchor: Friday 2026-11-20 20:00 UTC (bar Fri 16:00..20:00); boundary bar Fri 20:00..Sat 00:00; reopen Sun 20:00..Mon 00:00
+        fri_1600_open = int(_dt.datetime(2026, 11, 20, 12, 0, tzinfo=_dt.timezone.utc).timestamp())
+        fri_2000_close = int(_dt.datetime(2026, 11, 20, 20, 0, tzinfo=_dt.timezone.utc).timestamp())
+        sat_0000_close = int(_dt.datetime(2026, 11, 21, 0, 0, tzinfo=_dt.timezone.utc).timestamp())
+        mon_0000_close = int(_dt.datetime(2026, 11, 23, 0, 0, tzinfo=_dt.timezone.utc).timestamp())
+        sat_0400_close = sat_0000_close + 4 * 3600
+
+        self.assertFalse(_is_xau_weekend_closed_close_ts(sat_0000_close, tf_sec=14400))
+        self.assertTrue(_is_xau_weekend_closed_close_ts(sat_0400_close, tf_sec=14400))
+        self.assertFalse(_is_xau_weekend_closed_close_ts(mon_0000_close, tf_sec=14400))
+        # Meanwhile 1h opening Fri 23:00 -> Sat 00:00 is fully inside weekend closure
+        self.assertTrue(_is_xau_weekend_closed_close_ts(sat_0000_close, tf_sec=3600))
+
+        # Mock TwelveDataFetcher._is_synthetic_weekend_candle allows flat or non-flat boundary bar
+        self.assertFalse(TwelveDataFetcher._is_synthetic_weekend_candle("XAU/USD", fri_2000_close, 100.0, 100.0, 100.0, 100.0, 0.0, tf_sec=14400))
+        self.assertTrue(TwelveDataFetcher._is_synthetic_weekend_candle("XAU/USD", sat_0000_close, 100.0, 100.0, 100.0, 100.0, 0.0, tf_sec=14400))
+
+        # Build contiguous XAU 4h history ending at Fri 20:00 UTC
+        hist = []
+        ts_cur = fri_2000_close
+        for i in range(60):
+            # Step backward skipping full weekend closures for 4h
+            hist.append(Candle(ts=ts_cur, open=100.0, high=102.0, low=98.0, close=100.0, open_ts_utc=ts_cur - 14400))
+            prev = ts_cur - 14400
+            while _is_xau_weekend_closed_close_ts(prev, tf_sec=14400):
+                prev -= 14400
+            ts_cur = prev
+        hist.reverse()
+
+        boundary_bar = Candle(ts=sat_0000_close, open=100.0, high=101.0, low=94.0, close=94.5, open_ts_utc=fri_2000_close)
+        mon_bar = Candle(ts=mon_0000_close, open=95.0, high=106.0, low=95.0, close=105.0, open_ts_utc=mon_0000_close - 14400)
+
+        async def _run():
+            orig_assets = CONFIG["assets"]
+            orig_sleep = asyncio.sleep
+            with tempfile.TemporaryDirectory() as tmp_dir:
+                try:
+                    CONFIG["assets"] = {"XAU": {**orig_assets["XAU"], "timeframes": ["4h"]}}
+
+                    async def _no_sleep(_):
+                        return None
+
+                    asyncio.sleep = _no_sleep
+
+                    # Verify schedule picks Sat 00:00 UTC + 20s when observed on Fri 20:05 UTC
+                    orch_sched = IndicatorOrchestrator()
+                    orch_sched.outcome_tracker = None
+                    _w, next_close, _due = orch_sched._next_asset_schedule("XAU", now_ts=float(fri_2000_close + 300))
+                    self.assertEqual(next_close, sat_0000_close)
+
+                    # Part A: Live poll at Sat 00:01 UTC -> ingests Fri 20:00..Sat 00:00 (low=94) and closes SL=95!
+                    db_a = os.path.join(tmp_dir, "r23_poll.db")
+                    orch_a = IndicatorOrchestrator()
+                    orch_a.outcome_tracker = SignalOutcomeTracker(db_path=db_a)
+                    feed_a = {"bars": hist, "obs": fri_2000_close + 60}
+
+                    async def _fetch_a(asset, cfg, tf, limit=300, observed_at_utc=None, start_ts_utc=None):
+                        return feed_a["bars"][-limit:]
+
+                    orch_a._fetch = _fetch_a
+                    orch_a._effective_observed_ts = lambda cfg, now_ts=None: feed_a["obs"]
+                    await orch_a._init_buffers()
+
+                    adv = TradeAdvice(
+                        action="BUY", confidence="Cao", confidence_score=4, entry_type="now",
+                        entry_price=100.0, stop_loss=95.0, take_profit_1=105.0, take_profit_2=108.0,
+                        tp_levels=[{"price": 105.0, "pct": 0.5, "label": "TP1"}, {"price": 108.0, "pct": 0.5, "label": "TP2"}],
+                    )
+                    orch_a.outcome_tracker.maybe_create_track("XAU", "4h", adv, candle_ts=fri_2000_close)
+                    self.assertIn("XAU_4h", orch_a.outcome_tracker._active_tracks)
+
+                    feed_a["bars"] = hist + [boundary_bar, mon_bar]
+                    feed_a["obs"] = mon_0000_close + 60
+                    await orch_a._process("XAU", "4h")
+
+                    self.assertNotIn("XAU_4h", orch_a.outcome_tracker._active_tracks)
+                    self.assertEqual(orch_a._last_processed_close_ts[("XAU", "4h")], mon_0000_close)
+                    conn_a = _sqlite3.connect(db_a)
+                    try:
+                        st_a = [r[0] for r in conn_a.execute("SELECT status FROM signal_tracks").fetchall()]
+                    finally:
+                        conn_a.close()
+                    self.assertEqual(st_a, ["closed_sl"])
+
+                    # Part B: Cold restart backfill at Mon 00:01 UTC -> open track at Fri 20:00 backfills through boundary_bar (low=94) and closes SL=95 before mon_bar TP1!
+                    db_b = os.path.join(tmp_dir, "r23_restart.db")
+                    tr_seed = SignalOutcomeTracker(db_path=db_b)
+                    tr_seed.maybe_create_track("XAU", "4h", adv, candle_ts=fri_2000_close)
+
+                    orch_b = IndicatorOrchestrator()
+                    orch_b.outcome_tracker = SignalOutcomeTracker(db_path=db_b)
+                    self.assertIn("XAU_4h", orch_b.outcome_tracker._active_tracks)
+
+                    async def _fetch_b(asset, cfg, tf, limit=300, observed_at_utc=None, start_ts_utc=None):
+                        return (hist + [boundary_bar, mon_bar])[-limit:]
+
+                    orch_b._fetch = _fetch_b
+                    orch_b._effective_observed_ts = lambda cfg, now_ts=None: mon_0000_close + 60
+                    await orch_b._init_buffers()
+
+                    self.assertNotIn("XAU_4h", orch_b.outcome_tracker._active_tracks)
+                    conn_b = _sqlite3.connect(db_b)
+                    try:
+                        st_b = [r[0] for r in conn_b.execute("SELECT status FROM signal_tracks").fetchall()]
+                    finally:
+                        conn_b.close()
+                    self.assertEqual(st_b, ["closed_sl"])
+                finally:
+                    CONFIG["assets"] = orig_assets
+                    asyncio.sleep = orig_sleep
+
+        asyncio.run(_run())
+
+    def test_round23_major2_hot_switch_wakes_inflight_send_sleeping_on_short_429(self):
+        """Major 2: Switching A -> B via POST /api/config at t=1001 wakes send() sleeping on A's 45s 429 and sends immediately to B, while A retains its limit."""
+        from aiohttp.test_utils import TestServer, TestClient
+        from unittest.mock import patch
+        from engine import IndicatorOrchestrator, DashboardServer, DiscordNotifier, CONFIG
+
+        url_a = "https://discord.com/api/webhooks/111111111111/webhook_a_short429"
+        url_b = "https://discord.com/api/webhooks/222222222222/webhook_b_short429"
+
+        class _Resp:
+            def __init__(self, status, body, headers=None):
+                self.status = status
+                self._body = body
+                self.headers = headers or {}
+
+            async def json(self, content_type=None):
+                return self._body
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+        class _Sess:
+            closed = False
+
+            def __init__(self, mapping, clock_fn):
+                self._mapping = mapping
+                self._clock_fn = clock_fn
+                self.posted = []
+
+            def post(self, url, *args, **kwargs):
+                self.posted.append((url, self._clock_fn()))
+                return self._mapping[url].pop(0)
+
+        async def _run():
+            orig_cfg_url = CONFIG.get("discord_webhook_url", "")
+            orig_sleep = asyncio.sleep
+            now_box = [1000.0]
+            admin_tok = "test_admin_secret_token_r23_abcdef"
+            sleeping_started = asyncio.Event()
+
+            async def _long_sleep(delay):
+                if float(delay) >= 40.0:
+                    sleeping_started.set()
+                    await orig_sleep(30.0)  # Would stall 30s unless woken immediately by URL change!
+                else:
+                    await orig_sleep(0)
+
+            sess = _Sess(
+                {
+                    url_a: [_Resp(429, {"retry_after": 45.0}, {"X-RateLimit-Scope": "shared"})],
+                    url_b: [_Resp(204, {})],
+                },
+                clock_fn=lambda: now_box[0],
+            )
+            orch = IndicatorOrchestrator()
+            notifier = DiscordNotifier(url_a)
+            notifier._session = sess
+            orch._notifier = notifier
+            CONFIG["discord_webhook_url"] = url_a
+
+            try:
+                with patch("engine.time.time", side_effect=lambda: now_box[0]), \
+                     patch("engine.asyncio.sleep", side_effect=_long_sleep), \
+                     patch.dict(os.environ, {"ADMIN_TOKEN": admin_tok}), \
+                     patch("engine._update_dotenv", return_value=None):
+                    # t=1000: send() hits A (429 retry_after=45s <= 60s budget) and enters sleep wait
+                    send_task = asyncio.create_task(notifier.send("alert while sleeping", retries=3))
+                    await asyncio.wait_for(sleeping_started.wait(), timeout=2.0)
+
+                    # t=1001: hot-switch A -> B via POST /api/config -> wakes send_task immediately and delivers to B!
+                    now_box[0] = 1001.0
+                    srv = DashboardServer(orch, host="127.0.0.1", port=0)
+                    async with TestServer(srv._app) as ts:
+                        async with TestClient(ts) as client:
+                            resp = await client.post(
+                                "/api/config",
+                                json={"discord_webhook_url": url_b},
+                                headers={"Authorization": f"Bearer {admin_tok}"},
+                            )
+                            self.assertEqual(resp.status, 200)
+
+                    ok = await asyncio.wait_for(send_task, timeout=2.0)
+                    self.assertTrue(ok)
+                    self.assertEqual(sess.posted, [(url_a, 1000.0), (url_b, 1001.0)])
+
+                    # A must STILL enforce its 45s rate limit (until=1045.0) if switched back at t=1002
+                    now_box[0] = 1002.0
+                    notifier.update_config(url_a)
+                    self.assertAlmostEqual(notifier.get_rate_limit_until(), 1045.0, places=3)
+                    self.assertFalse(await notifier.send("back to A", retries=1))
+                    self.assertEqual(len(sess.posted), 2)
+            finally:
+                CONFIG["discord_webhook_url"] = orig_cfg_url
+
+        asyncio.run(_run())
+
+    def test_round23_major3_redacts_valid_webhook_token_prefixed_with_YOUR_across_stdout_log_and_http(self):
+        """Major 3: Valid Discord webhook token prefixed with YOUR_/your_ is redacted across _update_dotenv stdout, ERROR logs, and HTTP 500 JSON."""
+        import io
+        from contextlib import redirect_stdout
+        from aiohttp.test_utils import TestServer, TestClient
+        from unittest.mock import patch
+        from engine import IndicatorOrchestrator, DashboardServer, DiscordNotifier, CONFIG, _update_dotenv
+
+        tok_prefixed = "YOUR_valid_secret_token_abc123"
+        new_url = f"https://discord.com/api/webhooks/333333333333/{tok_prefixed}"
+        old_url = "https://discord.com/api/webhooks/111111111111/old_valid_token_999"
+
+        # 1. _update_dotenv stdout must redact YOUR_ token
+        stdout_buf = io.StringIO()
+        with patch("engine.os.replace", side_effect=PermissionError(f"cannot write {tok_prefixed}")):
+            with redirect_stdout(stdout_buf):
+                with self.assertRaises(PermissionError):
+                    _update_dotenv({"DISCORD_WEBHOOK_URL": new_url}, filepath=os.path.join(tempfile.gettempdir(), "dummy_r23.env"))
+        self.assertNotIn(tok_prefixed, stdout_buf.getvalue())
+        self.assertIn("****", stdout_buf.getvalue())
+
+        # 2. POST /api/config ERROR log & HTTP 500 JSON must redact YOUR_ token
+        async def _run():
+            orch = IndicatorOrchestrator()
+            orch._notifier = DiscordNotifier(old_url)
+            orig_cfg_url = CONFIG.get("discord_webhook_url")
+            CONFIG["discord_webhook_url"] = old_url
+            admin_tok = "test_admin_secret_token_r23_logchk"
+            try:
+                with patch.dict(os.environ, {"ADMIN_TOKEN": admin_tok}):
+                    srv = DashboardServer(orch, host="127.0.0.1", port=0)
+                    async with TestServer(srv._app) as ts:
+                        async with TestClient(ts) as client:
+                            with patch("engine._update_dotenv", side_effect=PermissionError(f"Access denied for {tok_prefixed}")):
+                                with self.assertLogs("indicator", level="ERROR") as log_cap:
+                                    resp = await client.post(
+                                        "/api/config",
+                                        json={"discord_webhook_url": new_url},
+                                        headers={"Authorization": f"Bearer {admin_tok}"},
+                                    )
+                                body = await resp.json()
+                                self.assertEqual(resp.status, 500)
+                                self.assertNotIn(tok_prefixed, str(body))
+                                for line in log_cap.output:
+                                    self.assertNotIn(tok_prefixed, line)
+            finally:
+                CONFIG["discord_webhook_url"] = orig_cfg_url
+
+        asyncio.run(_run())
+
+
+
 
 
 

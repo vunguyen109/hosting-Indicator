@@ -465,7 +465,7 @@ def redact(value: Any, extra_secrets: Any = None) -> str:
     text = _RE_BEARER.sub(r"\1****", text)
     text = _RE_CHAT_ID.sub(r"\1****", text)
 
-    extra_list = [str(s) for s in (extra_secrets or ()) if s]
+    extra_list = [str(s).strip() for s in (extra_secrets or ()) if s and len(str(s).strip()) >= 6]
     raw_discord_urls = (
         str(CONFIG.get("discord_webhook_url") or ""),
         os.environ.get("DISCORD_WEBHOOK_URL", ""),
@@ -482,21 +482,28 @@ def redact(value: Any, extra_secrets: Any = None) -> str:
         str(CONFIG.get("twelvedata_api_key") or ""),
         str(CONFIG.get("telegram_bot_token") or ""),
         str(CONFIG.get("telegram_chat_id") or ""),
-        *raw_discord_urls,
-        *discord_tokens,
-        *extra_list,
+        os.environ.get("DISCORD_WEBHOOK_URL", ""),
+        str(CONFIG.get("discord_webhook_url") or ""),
         os.environ.get("TWELVE_API_KEY", ""),
         os.environ.get("TG_BOT_TOKEN", ""),
         os.environ.get("TG_CHAT_ID", ""),
     )
+    secrets_to_mask: list[str] = []
     for raw_sec in dynamic_secrets:
         sec = (raw_sec or "").strip()
         if len(sec) >= 6 and not sec.startswith(("YOUR_", "your_")):
-            if sec in text:
-                text = text.replace(sec, "****")
-            quoted = urllib.parse.quote(sec, safe="")
-            if len(quoted) >= 6 and quoted in text:
-                text = text.replace(quoted, "****")
+            secrets_to_mask.append(sec)
+    # Validated webhook tokens and caller-supplied in-flight secrets must always be redacted even if prefixed with YOUR_/your_
+    for tok_or_extra in (*discord_tokens, *extra_list):
+        sec = (tok_or_extra or "").strip()
+        if len(sec) >= 6:
+            secrets_to_mask.append(sec)
+    for sec in secrets_to_mask:
+        if sec in text:
+            text = text.replace(sec, "****")
+        quoted = urllib.parse.quote(sec, safe="")
+        if len(quoted) >= 6 and quoted in text:
+            text = text.replace(quoted, "****")
 
     return text
 
@@ -3942,6 +3949,7 @@ class DiscordNotifier:
         self.last_rate_limit_scope: Optional[str] = None
         self.last_rate_limit_url: Optional[str] = None
         self._on_config_changed = None
+        self._url_change_waiters: dict[asyncio.Task, dict[str, bool]] = {}
         self.update_config(webhook_url)
 
     def get_rate_limit_until(self) -> float:
@@ -3966,13 +3974,22 @@ class DiscordNotifier:
     def is_configured(self) -> bool:
         return self._is_enabled
 
+    def _wake_url_change_waiters(self) -> None:
+        for sleep_t, st in list(self._url_change_waiters.items()):
+            st["changed"] = True
+            if not sleep_t.done():
+                sleep_t.cancel()
+
     def update_config(self, webhook_url: str) -> None:
+        prev_url = self._webhook_url
         clean = (webhook_url or "").strip()
         if clean and not _is_valid_discord_webhook_url(clean, allow_loopback_for_test=self._allow_loopback_for_test):
             logger.warning("Rejected invalid Discord Webhook URL (invalid scheme, host, port, or path format).")
             self._webhook_url = ""
             self._is_enabled = False
             self.last_rate_limit_scope = None
+            if prev_url:
+                self._wake_url_change_waiters()
             cb = getattr(self, "_on_config_changed", None)
             if cb is not None:
                 cb()
@@ -3984,9 +4001,29 @@ class DiscordNotifier:
             logger.info("Discord Webhook notification is ENABLED.")
         else:
             logger.info("Discord Webhook not configured -> Running in Web UI & Console mode.")
+        if clean != prev_url:
+            self._wake_url_change_waiters()
         cb = getattr(self, "_on_config_changed", None)
         if cb is not None:
             cb()
+
+    async def _sleep_until_or_url_change(self, wait_s: float) -> bool:
+        """Sleep `wait_s` seconds unless webhook URL changes mid-wait. Returns True if woken by URL change."""
+        sleep_task = asyncio.create_task(asyncio.sleep(wait_s))
+        wake_state = {"changed": False}
+        self._url_change_waiters[sleep_task] = wake_state
+        try:
+            await sleep_task
+            return False
+        except asyncio.CancelledError:
+            if wake_state["changed"]:
+                return True
+            if not sleep_task.done():
+                sleep_task.cancel()
+                await asyncio.gather(sleep_task, return_exceptions=True)
+            raise
+        finally:
+            self._url_change_waiters.pop(sleep_task, None)
 
     async def _session_get(self) -> aiohttp.ClientSession:
         if self._session is None or self._session.closed:
@@ -4087,7 +4124,7 @@ class DiscordNotifier:
                             waited_for_429_by_url[target_url] = max(
                                 waited_for_429_by_url.get(target_url, 0.0), rl_until
                             )
-                            await asyncio.sleep(wait_s)
+                            await self._sleep_until_or_url_change(wait_s)
                             continue
                         if target_url == self._webhook_url:
                             self.last_retry_after_seconds = float(retry_after)
@@ -4103,7 +4140,7 @@ class DiscordNotifier:
             except Exception as exc:
                 logger.warning(f"Discord Webhook attempt {attempt + 1} failed ({type(exc).__name__}).")
             if attempt + 1 < retries:
-                await asyncio.sleep(min(2 ** attempt, 4))
+                await self._sleep_until_or_url_change(min(2 ** attempt, 4))
         return False
 
     def _is_suppressed(self, sig: Signal, now_ts: float) -> Optional[str]:
@@ -4454,10 +4491,19 @@ class TwelveDataFetcher:
             logger.info("TwelveData API key configured dynamically via Web UI!")
 
     @staticmethod
-    def _is_synthetic_weekend_candle(symbol: str, open_ts_utc: int, o: float, h: float, l: float, c: float, v: float) -> bool:
+    def _is_synthetic_weekend_candle(
+        symbol: str,
+        open_ts_utc: int,
+        o: float,
+        h: float,
+        l: float,
+        c: float,
+        v: float,
+        tf_sec: int = 3600,
+    ) -> bool:
         """
         WP-2: Filter out flat synthetic weekend candles for XAU/USD and USO
-        when Metals / NYSE markets are closed so ATR14, BB, and bar-count expiry are not distorted.
+        when Metals / NYSE markets are closed (entire [open, close) interval has zero session overlap).
         """
         sym_upper = (symbol or "").upper()
         if sym_upper not in ("XAU/USD", "USO"):
@@ -4470,12 +4516,9 @@ class TwelveDataFetcher:
             if wd in (5, 6) and is_flat:
                 return True
         elif sym_upper == "XAU/USD":
-            # Spot metals closed Fri 22:00 UTC -> Sun 22:00 UTC
-            in_weekend_closed = (
-                (wd == 4 and dt_utc.hour >= 22)
-                or wd == 5
-                or (wd == 6 and dt_utc.hour < 22)
-            )
+            # Spot metals closed Fri 22:00 UTC -> Sun 22:00 UTC; keep any bar overlapping active hours
+            close_ts_utc = int(open_ts_utc) + max(1, int(tf_sec))
+            in_weekend_closed = not _xau_interval_intersects_session(open_ts_utc, close_ts_utc)
             if in_weekend_closed and is_flat:
                 return True
         return False
@@ -4548,7 +4591,7 @@ class TwelveDataFetcher:
                             c_val = float(row["close"])
                             v_val = float(row.get("volume", 0) or 0)
 
-                            if self._is_synthetic_weekend_candle(symbol, open_ts_utc, o_val, h_val, l_val, c_val, v_val):
+                            if self._is_synthetic_weekend_candle(symbol, open_ts_utc, o_val, h_val, l_val, c_val, v_val, tf_sec=tf_sec):
                                 continue
 
                             candles.append(Candle(
@@ -4690,20 +4733,31 @@ class DiskWatchdog:
 # SECTION 9: CANDLE-CLOSE SCHEDULER  (timer arithmetic)
 # =============================================================================
 
-def _is_xau_weekend_closed_close_ts(close_ts_utc: int) -> bool:
+_WEEK_SECONDS = 7 * 86400
+_MON_EPOCH_OFFSET = 4 * 86400  # 1970-01-05 00:00:00 UTC is Monday
+
+
+def _xau_interval_intersects_session(open_ts_utc: int, close_ts_utc: int) -> bool:
+    """True when [open_ts_utc, close_ts_utc) overlaps Spot Metals active trading hours (outside [Fri 22:00, Sun 22:00] UTC)."""
+    start = int(open_ts_utc)
+    end = int(close_ts_utc)
+    if end <= start:
+        return False
+    week_idx = (start - _MON_EPOCH_OFFSET) // _WEEK_SECONDS
+    mon_start = _MON_EPOCH_OFFSET + week_idx * _WEEK_SECONDS
+    fri_close = mon_start + 4 * 86400 + 22 * 3600
+    sun_open = mon_start + 6 * 86400 + 22 * 3600
+    return not (start >= fri_close and end <= sun_open)
+
+
+def _is_xau_weekend_closed_close_ts(close_ts_utc: int, tf_sec: int = 3600) -> bool:
     """
     WP-2: Spot Metals (XAU/USD) are closed from Friday 22:00 UTC to Sunday 22:00 UTC.
-    A candle close timestamp falls in the weekend closure if close_ts_utc is in (Fri 22:00, Sun 22:00].
+    Returns True only when the entire candle [close_ts_utc - tf_sec, close_ts_utc) has ZERO overlap with trading hours.
     """
-    dt_utc = datetime.datetime.fromtimestamp(int(close_ts_utc), datetime.timezone.utc)
-    wd = dt_utc.weekday()  # Mon=0 .. Fri=4, Sat=5, Sun=6
-    if wd == 4:
-        return (dt_utc.hour > 22) or (dt_utc.hour == 22 and (dt_utc.minute > 0 or dt_utc.second > 0))
-    if wd == 5:
-        return True
-    if wd == 6:
-        return (dt_utc.hour < 22) or (dt_utc.hour == 22 and dt_utc.minute == 0 and dt_utc.second == 0)
-    return False
+    c_ts = int(close_ts_utc)
+    o_ts = c_ts - max(1, int(tf_sec))
+    return not _xau_interval_intersects_session(o_ts, c_ts)
 
 
 class _USEasternTZ(datetime.tzinfo):
@@ -4805,7 +4859,7 @@ def _count_session_bars_between(asset: str, tf: str, start_ts: int, end_ts: int)
     for _ in range(5000):
         if asset == "XAU":
             nxt = cur + tf_sec
-            while _is_xau_weekend_closed_close_ts(nxt):
+            while _is_xau_weekend_closed_close_ts(nxt, tf_sec=tf_sec):
                 nxt += tf_sec
         else:
             _, nxt, _ = next_oil_nyse_poll_schedule([tf], offset=0, now_ts=float(cur))
@@ -8002,7 +8056,7 @@ class IndicatorOrchestrator:
         tf_sec = TF_SECONDS.get(tf, 3600)
         if asset == "XAU":
             cand = int(prev_close_ts) + tf_sec
-            while _is_xau_weekend_closed_close_ts(cand):
+            while _is_xau_weekend_closed_close_ts(cand, tf_sec=tf_sec):
                 cand += tf_sec
             return cand
         if asset == "OIL":
@@ -8549,10 +8603,10 @@ class IndicatorOrchestrator:
                 if dt_ny.second == 0 and (dt_ny.hour, dt_ny.minute) in valid_times:
                     co_closing.append(tf)
             return co_closing
-        if asset == "XAU" and _is_xau_weekend_closed_close_ts(ts_int):
-            return []
         for tf in tfs:
             tf_sec = TF_SECONDS.get(tf, 3600)
+            if asset == "XAU" and _is_xau_weekend_closed_close_ts(ts_int, tf_sec=tf_sec):
+                continue
             if tf_sec > 0 and (ts_int % tf_sec) == 0:
                 co_closing.append(tf)
         return co_closing
@@ -9093,7 +9147,13 @@ class IndicatorOrchestrator:
                     first_ts = time.time()
                 max_att = int(getattr(self, "_pending_batch_max_attempts", 6))
                 ttl_sec = float(getattr(self, "_pending_batch_ttl_seconds", 300.0))
-                is_xau_closed = (asset == "XAU" and _is_xau_weekend_closed_close_ts(int(target_close_ts)))
+                is_xau_closed = (
+                    asset == "XAU"
+                    and all(
+                        _is_xau_weekend_closed_close_ts(int(target_close_ts), tf_sec=TF_SECONDS.get(dtf, 3600))
+                        for dtf in (due_tfs or ["1h"])
+                    )
+                )
                 if is_xau_closed or attempts >= max_att or (time.time() - first_ts) >= ttl_sec:
                     self._pending_simultaneous_batches.pop(asset, None)
                     logger.warning(
@@ -9295,9 +9355,9 @@ class IndicatorOrchestrator:
             phase_offset = int(phase_map.get(tf, 0) if isinstance(phase_map, dict) else phase_map or 0)
             wait_sec = seconds_until_next_close(tf_sec, poll_offset, phase_offset_seconds=phase_offset, now_ts=now)
             close_ts = int(round(now + wait_sec - poll_offset))
-            # WP-2: Skip XAU weekend closure (Fri 22:00 UTC -> Sun 22:00 UTC)
+            # WP-2: Skip XAU weekend closure (bars with zero overlap with [Sun 22:00, Fri 22:00] UTC)
             if asset == "XAU":
-                while _is_xau_weekend_closed_close_ts(close_ts):
+                while _is_xau_weekend_closed_close_ts(close_ts, tf_sec=tf_sec):
                     close_ts += tf_sec
             by_close_ts.setdefault(close_ts, []).append(tf)
 
@@ -9318,7 +9378,13 @@ class IndicatorOrchestrator:
                 if (
                     attempts >= max_att
                     or (time.time() - first_ts) >= ttl_sec
-                    or (asset == "XAU" and _is_xau_weekend_closed_close_ts(int(target_close_ts)))
+                    or (
+                        asset == "XAU"
+                        and all(
+                            _is_xau_weekend_closed_close_ts(int(target_close_ts), tf_sec=TF_SECONDS.get(dtf, 3600))
+                            for dtf in (due_tfs or ["1h"])
+                        )
+                    )
                 ):
                     self._pending_simultaneous_batches.pop(asset, None)
                     logger.warning(f"[{asset}] Expired pending batch target_close_ts={target_close_ts}; resuming normal schedule.")
