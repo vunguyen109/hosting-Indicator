@@ -8503,12 +8503,263 @@ class TestRound26AuditFixes(unittest.TestCase):
         asyncio.run(_run())
 
 
+class TestRound27AuditFixes(unittest.TestCase):
+    def test_round27_major1_open_track_closes_sl_on_1h_when_4h_delayed_across_reload_poll_and_restart(self):
+        """Major 1: Already-open XAU 1h track evaluates SL at settled 1700020800 consistently across reload, poll, and restart even when 4h is delayed."""
+        import copy as _copy
+        import sqlite3 as _sqlite3
+        from engine import CircularBuffer, IndicatorOrchestrator, SignalOutcomeTracker, TrackStatus, TradeAdvice, CONFIG
 
+        t_signal = 1700006400   # 2023-11-15 00:00 UTC (1h + 4h shared)
+        t_eval_done = 1700017200  # 2023-11-15 03:00 UTC (already evaluated)
+        t_sl = 1700020800       # 2023-11-15 04:00 UTC (1h + 4h shared; 1h hits SL=95, 4h delayed)
+        obs_ts = t_sl + 60
 
+        bars_1h = [
+            Candle(
+                ts=t_signal - i * 3600,
+                open=100.0,
+                high=101.0,
+                low=99.0,
+                close=100.0,
+                volume=100.0,
+            )
+            for i in range(60, 0, -1)
+        ]
+        # t_signal..t_eval_done (non-SL bars) + t_sl (SL hit low=94.0)
+        for ts_step, lo in [(t_signal, 99.0), (1700010000, 99.0), (1700013600, 99.0), (t_eval_done, 99.0), (t_sl, 94.0)]:
+            bars_1h.append(
+                Candle(ts=ts_step, open=100.0, high=101.0, low=lo, close=94.5 if ts_step == t_sl else 100.0, volume=100.0)
+            )
 
+        bars_4h_base = [
+            Candle(
+                ts=t_signal - i * 14400,
+                open=100.0,
+                high=101.0,
+                low=99.0,
+                close=100.0,
+                volume=400.0,
+            )
+            for i in range(60, 0, -1)
+        ]
+        bars_4h_base.append(Candle(ts=t_signal, open=100.0, high=101.0, low=99.0, close=100.0, volume=400.0))
 
+        def _seed_open_track(db_path: str) -> SignalOutcomeTracker:
+            tracker = SignalOutcomeTracker(db_path, dict(CONFIG))
+            adv = TradeAdvice(
+                action="BUY",
+                confidence="Cao",
+                confidence_score=4,
+                entry_type="now",
+                entry_price=100.0,
+                stop_loss=95.0,
+                take_profit_1=105.0,
+                take_profit_2=110.0,
+            )
+            tr = tracker.maybe_create_track("XAU", "1h", adv, candle_ts=t_signal)
+            self.assertIsNotNone(tr)
+            for c in [b for b in bars_1h if t_signal < int(b.ts) <= t_eval_done]:
+                tracker.process_closed_candle("XAU", "1h", c)
+            active = tracker._active_tracks.get("XAU_1h")
+            self.assertIsNotNone(active)
+            self.assertEqual(active.status, TrackStatus.OPEN.value)
+            self.assertEqual(int(active.last_evaluated_candle_ts), t_eval_done)
+            return tracker
 
+        def _run_mode(mode: str):
+            async def _inner():
+                orig_assets = _copy.deepcopy(CONFIG["assets"])
+                orig_sleep = asyncio.sleep
+                bars_4h = list(bars_4h_base)
+                try:
+                    with tempfile.TemporaryDirectory() as tmp_dir:
+                        db_path = f"{tmp_dir}/tracker.db"
+                        tracker = _seed_open_track(db_path)
 
+                        async def _no_sleep(*_args, **_kwargs):
+                            return None
+
+                        asyncio.sleep = _no_sleep
+                        CONFIG["assets"] = {
+                            "XAU": {
+                                "enabled": True,
+                                "source": "twelvedata",
+                                "symbol": "XAU/USD",
+                                "timeframes": ["1h", "4h"],
+                                "poll_interval": 300,
+                            }
+                        }
+                        orch = IndicatorOrchestrator()
+                        orch.outcome_tracker = tracker
+                        include_4h_t_sl = {"val": False}
+
+                        async def _fetch(asset, cfg, tf, limit=2, observed_at_utc=None, start_ts_utc=None):
+                            if tf == "1h":
+                                return [c for c in bars_1h if start_ts_utc is None or int(c.ts) >= int(start_ts_utc)]
+                            return [
+                                c
+                                for c in bars_4h
+                                if (include_4h_t_sl["val"] or int(c.ts) < t_sl)
+                                and (start_ts_utc is None or int(c.ts) >= int(start_ts_utc))
+                            ]
+
+                        orch._fetch = _fetch
+                        orch._effective_observed_ts = lambda cfg, now_ts=None: obs_ts
+
+                        if mode == "restart":
+                            await orch._init_buffers()
+                        elif mode in ("reload", "poll"):
+                            orch._bufs["XAU"] = {
+                                "1h": CircularBuffer(CONFIG["buffer_size"], "XAU", "1h"),
+                                "4h": CircularBuffer(CONFIG["buffer_size"], "XAU", "4h"),
+                            }
+                            for c in [b for b in bars_1h if int(b.ts) <= t_eval_done]:
+                                orch._push_if_not_older(orch._bufs["XAU"]["1h"], c)
+                            for c in bars_4h:
+                                orch._push_if_not_older(orch._bufs["XAU"]["4h"], c)
+                            orch._last_processed_close_ts[("XAU", "1h")] = t_eval_done
+                            orch._last_processed_close_ts[("XAU", "4h")] = t_signal
+                            if mode == "reload":
+                                await orch.reload_asset_buffers(["XAU"])
+                            else:
+                                await orch._process_asset_close("XAU", ["1h", "4h"], target_close_ts=t_sl)
+
+                        cp_after_delay = orch._last_processed_close_ts.get(("XAU", "1h"))
+                        conn = _sqlite3.connect(db_path)
+                        try:
+                            row = conn.execute(
+                                "SELECT status, actual_entry, last_evaluated_candle_ts, closed_at_ts FROM signal_tracks"
+                            ).fetchone()
+                        finally:
+                            conn.close()
+
+                        # When 4h arrives later in poll mode, MTF checkpoint catches up to t_sl without double-touching closed track
+                        cp_after_sync = None
+                        if mode == "poll":
+                            bars_4h.append(Candle(ts=t_sl, open=100.0, high=101.0, low=94.0, close=94.5, volume=400.0))
+                            include_4h_t_sl["val"] = True
+                            await orch._process_asset_close("XAU", ["1h", "4h"], target_close_ts=t_sl)
+                            cp_after_sync = orch._last_processed_close_ts.get(("XAU", "1h"))
+
+                        return row, cp_after_delay, cp_after_sync
+                finally:
+                    CONFIG["assets"] = orig_assets
+                    asyncio.sleep = orig_sleep
+
+            return asyncio.run(_inner())
+
+        row_restart, cp_restart, _ = _run_mode("restart")
+        row_reload, cp_reload, _ = _run_mode("reload")
+        row_poll, cp_poll, cp_poll_sync = _run_mode("poll")
+
+        expected_row = ("closed_sl", 100.0, t_sl, t_sl)
+        self.assertEqual(row_restart, expected_row)
+        self.assertEqual(row_reload, expected_row)
+        self.assertEqual(row_poll, expected_row)
+
+        # Decision checkpoint stays before unpaired t_sl until 4h arrives
+        self.assertEqual(cp_restart, t_eval_done)
+        self.assertEqual(cp_reload, t_eval_done)
+        self.assertEqual(cp_poll, t_eval_done)
+        self.assertEqual(cp_poll_sync, t_sl)
+
+    def test_round27_major2_limit_order_fill_precedes_close_advice_invalidation(self):
+        """Major 2: BUY/SELL limit orders filled at open/intrabar are not cancelled by close-bar invalidated advice, matching restart backfill."""
+        import sqlite3 as _sqlite3
+        from engine import SignalOutcomeTracker, TrackStatus, TradeAdvice, CONFIG
+
+        t0 = 1700000000
+        t1 = t0 + 3600
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            # 1) BUY limit filled at open (open=99 <= 100) and SL hit (low=94 <= 95), close advice is invalidated
+            db_buy = f"{tmp_dir}/buy.db"
+            tr_buy = SignalOutcomeTracker(db_buy, dict(CONFIG))
+            adv_buy = TradeAdvice(
+                action="BUY",
+                confidence="Cao",
+                confidence_score=4,
+                entry_type="wait_pullback",
+                entry_price=100.0,
+                stop_loss=95.0,
+                take_profit_1=110.0,
+                take_profit_2=120.0,
+                tp_levels=[
+                    {"tier": "tp1", "price": 110.0, "pct": 0.40},
+                    {"tier": "tp2", "price": 115.0, "pct": 0.35},
+                    {"tier": "tp3", "price": 120.0, "pct": 0.25},
+                ],
+                validity={"status": "fresh", "reason": None},
+            )
+            tr_buy.maybe_create_track("BTC", "1h", adv_buy, candle_ts=t0)
+            close_inv_adv = TradeAdvice(
+                action="BUY",
+                confidence="Thấp",
+                confidence_score=1,
+                entry_type="wait_pullback",
+                entry_price=100.0,
+                stop_loss=95.0,
+                take_profit_1=110.0,
+                take_profit_2=120.0,
+                validity={"status": "invalidated", "reason": "close below SL"},
+            )
+            c_buy = Candle(ts=t1, open=99.0, high=99.5, low=94.0, close=94.5, volume=100.0)
+            res_buy = tr_buy.process_closed_candle("BTC", "1h", c_buy, latest_advice=close_inv_adv)
+            self.assertIsNotNone(res_buy)
+            self.assertEqual(res_buy.status, TrackStatus.CLOSED_SL.value)
+            self.assertEqual(res_buy.actual_entry, 99.0)
+
+            # Compare with backfill after restart (latest_advice=None) -> identical outcome
+            db_buy_bf = f"{tmp_dir}/buy_bf.db"
+            tr_buy_bf = SignalOutcomeTracker(db_buy_bf, dict(CONFIG))
+            tr_buy_bf.maybe_create_track("BTC", "1h", adv_buy, candle_ts=t0)
+            tr_buy_bf.backfill_active_tracks("BTC", "1h", [c_buy])
+            c1 = _sqlite3.connect(db_buy)
+            c2 = _sqlite3.connect(db_buy_bf)
+            try:
+                r1 = c1.execute("SELECT status, actual_entry, closed_at_ts, realized_r FROM signal_tracks").fetchone()
+                r2 = c2.execute("SELECT status, actual_entry, closed_at_ts, realized_r FROM signal_tracks").fetchone()
+            finally:
+                c1.close()
+                c2.close()
+            self.assertEqual(r1, r2)
+
+            # 2) SELL limit filled at open (open=101 >= 100) and SL hit (high=106 >= 105), close advice is invalidated
+            db_sell = f"{tmp_dir}/sell.db"
+            tr_sell = SignalOutcomeTracker(db_sell, dict(CONFIG))
+            adv_sell = TradeAdvice(
+                action="SELL",
+                confidence="Cao",
+                confidence_score=4,
+                entry_type="wait_pullback",
+                entry_price=100.0,
+                stop_loss=105.0,
+                take_profit_1=90.0,
+                take_profit_2=80.0,
+                tp_levels=[
+                    {"tier": "tp1", "price": 90.0, "pct": 0.40},
+                    {"tier": "tp2", "price": 85.0, "pct": 0.35},
+                    {"tier": "tp3", "price": 80.0, "pct": 0.25},
+                ],
+                validity={"status": "fresh", "reason": None},
+            )
+            tr_sell.maybe_create_track("ETH", "1h", adv_sell, candle_ts=t0)
+            c_sell = Candle(ts=t1, open=101.0, high=106.0, low=100.5, close=105.5, volume=100.0)
+            res_sell = tr_sell.process_closed_candle("ETH", "1h", c_sell, latest_advice=close_inv_adv)
+            self.assertIsNotNone(res_sell)
+            self.assertEqual(res_sell.status, TrackStatus.CLOSED_SL.value)
+            self.assertEqual(res_sell.actual_entry, 101.0)
+
+            # 3) BUY limit NOT filled (low=101 > 100) + close advice invalidated -> still cancelled as INVALIDATED with actual_entry=None
+            db_unfilled = f"{tmp_dir}/unfilled.db"
+            tr_unf = SignalOutcomeTracker(db_unfilled, dict(CONFIG))
+            tr_unf.maybe_create_track("SOL", "1h", adv_buy, candle_ts=t0)
+            c_unf = Candle(ts=t1, open=103.0, high=104.0, low=101.0, close=102.0, volume=100.0)
+            res_unf = tr_unf.process_closed_candle("SOL", "1h", c_unf, latest_advice=close_inv_adv)
+            self.assertIsNotNone(res_unf)
+            self.assertEqual(res_unf.status, TrackStatus.INVALIDATED.value)
+            self.assertIsNone(res_unf.actual_entry)
 
 
 if __name__ == "__main__":

@@ -2981,20 +2981,9 @@ class SignalOutcomeTracker:
         # 1. Track is in PENDING_ENTRY
         # ---------------------------------------------------------------------
         if track.status == TrackStatus.PENDING_ENTRY.value:
-            # Check if advice was invalidated before entry (ONLY for pending limit orders;
-            # market orders fill deterministically at candle.open BEFORE end-of-bar advice forms!)
-            if latest_advice and track.entry_type != "now":
-                val = getattr(latest_advice, "validity", {})
-                val_status = val.get("status") if isinstance(val, dict) else str(val)
-                if val_status == AdviceValidityStatus.INVALIDATED.value:
-                    track.status = TrackStatus.INVALIDATED.value
-                    track.closed_at_ts = int(candle.ts)
-                    track.result_note = "Khuyến nghị bị vô hiệu hóa trước khi giá khớp Entry."
-                    return _commit_or_rollback(finish=True)
-
             track.pending_bars_elapsed += 1
 
-            # D4: Fill model for pending -> open
+            # D4: Fill model for pending -> open (OHLC fill precedes close-bar advice invalidation)
             filled = False
             actual_entry = track.planned_entry
             filled_at_open = False
@@ -3086,6 +3075,16 @@ class SignalOutcomeTracker:
                             logger.info(f"[Tracker] Track {track.track_id[:8]} filled Entry @ {track.actual_entry}")
                         return res
             else:
+                # Check if advice was invalidated at candle close while limit order is STILL pending (not filled)
+                if latest_advice and track.entry_type != "now":
+                    val = getattr(latest_advice, "validity", {})
+                    val_status = val.get("status") if isinstance(val, dict) else str(val)
+                    if val_status == AdviceValidityStatus.INVALIDATED.value:
+                        track.status = TrackStatus.INVALIDATED.value
+                        track.closed_at_ts = int(candle.ts)
+                        track.result_note = "Khuyến nghị bị vô hiệu hóa trước khi giá khớp Entry."
+                        return _commit_or_rollback(finish=True)
+
                 # D3: Expire pending track based on actual closed trading candles elapsed
                 pending_limit = self.config.get("TRACK_PENDING_EXPIRY_CANDLES", {}).get(timeframe, 5)
                 if track.pending_bars_elapsed >= pending_limit:
@@ -8358,6 +8357,7 @@ class IndicatorOrchestrator:
     async def _init_buffers(self) -> None:
         logger.info("Pre-filling circular buffers with historical data...")
         staged_to_push: dict[tuple[str, str], list[Candle]] = {}
+        synced_by_asset: dict[str, dict[str, list[Candle]]] = {}
         for asset, cfg in CONFIG["assets"].items():
             if not cfg.get("enabled", True):
                 logger.info(
@@ -8381,6 +8381,7 @@ class IndicatorOrchestrator:
 
             # WP-3: Trim unpaired shared-close tail (e.g. 1h has T+4h while 4h is missing T+4h or empty) before pushing/advising
             synced_staged = self._trim_unpaired_shared_tail(asset, asset_raw_staged)
+            synced_by_asset[asset] = synced_staged
             for tf in cfg["timeframes"]:
                 buf = self._bufs[asset][tf]
                 for c in synced_staged.get(tf, []):
@@ -8392,7 +8393,8 @@ class IndicatorOrchestrator:
                     self._seed_rules_from_buffer(asset, tf, buf)
 
         # D1/D2: Backfill any missed closed candles for active tracks BEFORE creating new tracks
-        # Replay full contiguous history (staged_to_push) so bars > buffer_size are never dropped before tracker reads them.
+        # Open/filled tracks evaluate full contiguous TF history (raw_bars) immediately without waiting for peer TFs,
+        # while pending_entry / MTF advice / decision checkpoints follow synchronized two-TF candles (synced_bars).
         enabled_tfs = CONFIG.get("TRACKER_ENABLED_TIMEFRAMES", ["1h", "4h"])
         for a, cfg_a in CONFIG["assets"].items():
             if not cfg_a.get("enabled", True):
@@ -8401,17 +8403,18 @@ class IndicatorOrchestrator:
             has_empty_peer = len(asset_tfs) > 1 and any(len(self._bufs.get(a, {}).get(ptf, [])) == 0 for ptf in asset_tfs)
             for t in asset_tfs:
                 buf_init = self._bufs.get(a, {}).get(t)
-                full_bars = staged_to_push.get((a, t), [])
+                raw_bars = staged_to_push.get((a, t), [])
+                synced_bars = synced_by_asset.get(a, {}).get(t, [])
                 backfill_ok = True
-                if self.outcome_tracker and t in enabled_tfs and full_bars:
-                    self.outcome_tracker.backfill_active_tracks(a, t, full_bars)
+                if self.outcome_tracker and t in enabled_tfs and raw_bars:
+                    self.outcome_tracker.backfill_active_tracks(a, t, raw_bars)
                     backfill_ok = self.outcome_tracker.last_backfill_ok
 
                 ind_snap = self._latest_indicators.get(a, {}).get(t)
                 create_err = False
-                last_confirmed_ts = int(full_bars[-1].ts) if full_bars else 0
+                last_confirmed_ts = int(synced_bars[-1].ts) if synced_bars else 0
                 buf_latest_ts = int(buf_init.latest.ts) if (buf_init and buf_init.latest) else 0
-                synced_to_tail = bool(full_bars and buf_init and buf_init.latest and last_confirmed_ts >= buf_latest_ts)
+                synced_to_tail = bool(synced_bars and buf_init and buf_init.latest and last_confirmed_ts >= buf_latest_ts)
                 if ind_snap and not has_empty_peer and synced_to_tail:
                     last_c = buf_init.latest
                     dec_ts = int(last_c.ts)
@@ -8429,7 +8432,7 @@ class IndicatorOrchestrator:
                             create_err = self.outcome_tracker._stream_create_status.get((a, t)) == "error"
                             if create_err:
                                 self._pending_advice_inserts[(a, t)] = (dec_ts, init_adv)
-                if buf_init and buf_init.latest and full_bars and backfill_ok and not create_err:
+                if buf_init and buf_init.latest and synced_bars and backfill_ok and not create_err:
                     self._last_processed_close_ts[(a, t)] = min(buf_latest_ts, last_confirmed_ts)
 
     def _effective_stream_checkpoint(self, asset: str, tf: str, buf: Optional[CircularBuffer]) -> int:
@@ -8504,16 +8507,27 @@ class IndicatorOrchestrator:
             has_empty_peer = len(asset_tfs) > 1 and any(len(self._bufs.get(asset, {}).get(ptf, [])) == 0 for ptf in asset_tfs)
             for tf in asset_tfs:
                 rel_buf = self._bufs.get(asset, {}).get(tf)
-                full_bars = synced_staged.get(tf, [])
+                raw_bars = staged_to_push.get(tf, [])
+                synced_bars = synced_staged.get(tf, [])
                 backfill_ok = True
-                if self.outcome_tracker and tf in enabled_tfs and full_bars:
-                    self.outcome_tracker.backfill_active_tracks(asset, tf, full_bars)
-                    backfill_ok = self.outcome_tracker.last_backfill_ok
+                if self.outcome_tracker and tf in enabled_tfs:
+                    if synced_bars:
+                        self.outcome_tracker.backfill_active_tracks(asset, tf, synced_bars)
+                        backfill_ok = self.outcome_tracker.last_backfill_ok
+                    active_tr = self.outcome_tracker._active_tracks.get(f"{asset}_{tf}")
+                    if (
+                        backfill_ok
+                        and active_tr is not None
+                        and active_tr.status in (TrackStatus.OPEN.value, TrackStatus.PARTIAL_TP1.value, TrackStatus.PARTIAL_TP2.value)
+                        and raw_bars
+                    ):
+                        self.outcome_tracker.backfill_active_tracks(asset, tf, raw_bars)
+                        backfill_ok = self.outcome_tracker.last_backfill_ok
                 ind_snap = self._latest_indicators.get(asset, {}).get(tf)
                 create_err = False
-                last_confirmed_ts = int(full_bars[-1].ts) if full_bars else 0
+                last_confirmed_ts = int(synced_bars[-1].ts) if synced_bars else 0
                 buf_latest_ts = int(rel_buf.latest.ts) if (rel_buf and rel_buf.latest) else 0
-                synced_to_tail = bool(full_bars and rel_buf and rel_buf.latest and last_confirmed_ts >= buf_latest_ts)
+                synced_to_tail = bool(synced_bars and rel_buf and rel_buf.latest and last_confirmed_ts >= buf_latest_ts)
                 if ind_snap and not has_empty_peer and synced_to_tail:
                     rel_last = rel_buf.latest
                     dec_ts = int(rel_last.ts)
@@ -8531,7 +8545,7 @@ class IndicatorOrchestrator:
                             create_err = self.outcome_tracker._stream_create_status.get((asset, tf)) == "error"
                             if create_err:
                                 self._pending_advice_inserts[(asset, tf)] = (dec_ts, rel_adv)
-                if rel_buf and rel_buf.latest and full_bars and backfill_ok and not create_err:
+                if rel_buf and rel_buf.latest and synced_bars and backfill_ok and not create_err:
                     prev_cp = int(self._last_processed_close_ts.get((asset, tf), 0))
                     confirmed_cp = min(buf_latest_ts, last_confirmed_ts)
                     if confirmed_cp > prev_cp:
@@ -9150,6 +9164,7 @@ class IndicatorOrchestrator:
 
         # Stage contiguous-grid filtering for EVERY due timeframe BEFORE committing buffers or clearing pending batch
         staged: dict[str, tuple[CircularBuffer, int, list[Candle], list[Candle]]] = {}
+        raw_to_push_by_tf: dict[str, list[Candle]] = {}
         for tf, candles in fetched_pairs:
             buf = self._bufs.setdefault(asset, {}).get(tf)
             if buf is None:
@@ -9171,10 +9186,12 @@ class IndicatorOrchestrator:
             if not combined_candles:
                 logger.warning(f"No candles: {asset} {tf}")
                 staged[tf] = (buf, last_proc, [], [])
+                raw_to_push_by_tf[tf] = []
                 continue
 
             to_push, new_closed = self._filter_contiguous_candles(asset, tf, combined_candles, last_proc=last_proc, obs_ts=obs_ts)
             staged[tf] = (buf, last_proc, to_push, new_closed)
+            raw_to_push_by_tf[tf] = list(to_push)
 
         # WP-3: For single-TF delayed polls that cross a shared close boundary (e.g. 1h poll delayed past T+4h)
         # where a co-closing timeframe (e.g. 4h) is active in buffers but does NOT yet have that shared bar,
@@ -9261,6 +9278,7 @@ class IndicatorOrchestrator:
         enabled_tfs = CONFIG.get("TRACKER_ENABLED_TIMEFRAMES", ["1h", "4h"])
         bars_by_ts: dict[int, list[tuple[str, Candle]]] = {}
         halted_tfs: set[str] = set()
+        db_halted_tfs: set[str] = set()
         refresh_tfs: set[str] = set()
         self._flush_deferred_retries()
 
@@ -9301,6 +9319,7 @@ class IndicatorOrchestrator:
                     self.outcome_tracker.maybe_create_track(asset, tf, p_adv, candle_ts=p_ts)
                     if self.outcome_tracker._stream_create_status.get((asset, tf)) == "error":
                         halted_tfs.add(tf)
+                        db_halted_tfs.add(tf)
                         continue
                     self._pending_advice_inserts.pop((asset, tf), None)
 
@@ -9309,6 +9328,7 @@ class IndicatorOrchestrator:
                     self.outcome_tracker.backfill_active_tracks(asset, tf, to_push)
                     if not self.outcome_tracker.last_backfill_ok:
                         halted_tfs.add(tf)
+                        db_halted_tfs.add(tf)
                 continue
 
             # Backfill any active track on historical bars <= last_proc before stepping into new_closed
@@ -9316,6 +9336,7 @@ class IndicatorOrchestrator:
                 self.outcome_tracker.backfill_active_tracks(asset, tf, older_bars)
                 if not self.outcome_tracker.last_backfill_ok:
                     halted_tfs.add(tf)
+                    db_halted_tfs.add(tf)
                     continue
 
             for c in new_closed:
@@ -9382,6 +9403,7 @@ class IndicatorOrchestrator:
                     )
                     if self.outcome_tracker._stream_write_failed.get((asset, tf), False):
                         halted_tfs.add(tf)
+                        db_halted_tfs.add(tf)
                         continue
                     if adv_next:
                         self.outcome_tracker.maybe_create_track(
@@ -9393,9 +9415,25 @@ class IndicatorOrchestrator:
                         if self.outcome_tracker._stream_create_status.get((asset, tf)) == "error":
                             self._pending_advice_inserts[(asset, tf)] = (ts_step, adv_next)
                             halted_tfs.add(tf)
+                            db_halted_tfs.add(tf)
                             continue
                 self._last_processed_close_ts[(asset, tf)] = ts_step
                 self._prune_retry_queue_for_stream(asset, tf, ts_step)
+
+        # D1/D2: Even when a shared close bar is deferred waiting for a peer timeframe (blocked_ts / target_deferred / missing_co),
+        # evaluate SL/TP/expiry for any already-filled active track using its own verified contiguous candles without advancing
+        # the stream decision checkpoint (_last_processed_close_ts).
+        if self.outcome_tracker:
+            for tf in due_tfs:
+                if tf not in enabled_tfs or tf in db_halted_tfs:
+                    continue
+                active_tr = self.outcome_tracker._active_tracks.get(f"{asset}_{tf}")
+                if (
+                    active_tr is not None
+                    and active_tr.status in (TrackStatus.OPEN.value, TrackStatus.PARTIAL_TP1.value, TrackStatus.PARTIAL_TP2.value)
+                    and raw_to_push_by_tf.get(tf)
+                ):
+                    self.outcome_tracker.backfill_active_tracks(asset, tf, raw_to_push_by_tf[tf])
 
         if refresh_tfs:
             # Corrected history on already-processed bars: republish advice for the changed streams AND their MTF peers

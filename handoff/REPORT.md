@@ -1,15 +1,19 @@
-# REPORT (Executor — Round 26)
+# REPORT (Executor — Round 27)
 
 ## Đã làm
-Khắc phục dứt điểm **1 Major** duy nhất trong `handoff/AUDIT.md` (Round 25 — 0 Blocker, 0 Minor):
+Khắc phục dứt điểm **2 Major** trong `handoff/AUDIT.md` (Round 26 — 0 Blocker, 0 Minor):
 
 ### Khắc phục Major
-1. **D1/D2 — Giới hạn checkpoint luồng và tạo track theo đuôi đoạn liên tục đã xác minh; kiểm tra liên tục từ checkpoint riêng của track (`engine.py`: `IndicatorOrchestrator._effective_stream_checkpoint`, `_init_buffers`, `reload_asset_buffers`, `_process_asset_close`)**:
-   - Thêm helper `_effective_stream_checkpoint(asset, tf, buf)` dùng chung cho cả `_process_asset_close()` và `reload_asset_buffers()`: nếu stream đang có track `"clean"` trong `outcome_tracker._active_tracks` với checkpoint `track_cp < stream_cp` (hoặc `stream_cp == 0`), neo bộ lọc liên tục bắt đầu từ `track_cp` (`min(stream_cp, track_cp)`), đồng thời giữ đường quarantine khi track mang `data_quality == "suspect_tz"`.
-   - Trong `_init_buffers()` và `reload_asset_buffers()`, tính `last_confirmed_ts = int(full_bars[-1].ts)` (nến cuối của đoạn liên tục `synced_staged` / `staged_to_push` đã kiểm tra và backfill thành công):
-     - Chỉ gán `_last_processed_close_ts` bằng `min(buf_latest_ts, last_confirmed_ts)` (không bao giờ nhảy tới `rel_buf.latest.ts` `#351` khi nguồn chỉ trả một phần tới `#2`).
-     - Chỉ tạo track mới tại `buf.latest` khi `last_confirmed_ts >= buf_latest_ts` (buffer và nguồn đã đồng bộ liên tục tới đuôi).
-   - Test mới: `TestRound26AuditFixes.test_round26_major_partial_reload_then_empty_poll_then_recovery_closes_bar3_sl` — mô phỏng chuỗi `init` fail SQLite ở `#2` (`351` nến sau tín hiệu, `buf` giữ `#52..#351`) -> `reload_asset_buffers(["XAU"])` tải một phần tới `#2` (checkpoint chỉ dừng ở `#2`, không nhảy `#351`) -> poll rỗng (`candles=[]`, track vẫn `open` chờ `#3` chứ không `expired` ở `#122`) -> poll phục hồi xử lý `#3 (low=94, SL=95)` và đóng `closed_sl` tại đúng `#3`.
+1. **D1/D2 — Đồng bộ đánh giá SL/TP/expiry theo nến của từng khung cho track đã khớp trên cả ba luồng (`engine.py`: `IndicatorOrchestrator._init_buffers`, `reload_asset_buffers`, `_process_asset_close`)**:
+   - **`reload_asset_buffers()`**: Chạy `backfill_active_tracks(asset, tf, synced_bars)` cho track chưa khớp và khi track đang hoạt động ở trạng thái đã khớp (`TrackStatus.OPEN`, `PARTIAL_TP1`, `PARTIAL_TP2`), tiếp tục chạy `backfill_active_tracks(asset, tf, raw_bars)` trên lịch sử liên tục `staged_to_push` chưa bị cắt bởi `_trim_unpaired_shared_tail()`. Đồng thời vẫn giữ `synced_staged` làm nguồn cho `_latest_indicators`, `_compute_advice_for_asset()`, `maybe_create_track()`, và `_last_processed_close_ts`.
+   - **`_init_buffers()`**: Tách rõ `raw_bars = staged_to_push[(a, t)]` cho `backfill_active_tracks()` và `synced_bars = synced_by_asset[a][t]` cho `last_confirmed_ts`, `synced_to_tail`, `maybe_create_track()` và `_last_processed_close_ts`.
+   - **`_process_asset_close()`**: Lưu `raw_to_push_by_tf[tf] = list(to_push)` ngay sau `_filter_contiguous_candles()` (trước khi cắt `blocked_ts`, trì hoãn `target_deferred`, hoặc dừng tại `missing_co`), theo dõi lỗi ghi DB riêng qua `db_halted_tfs`. Sau vòng lặp `bars_by_ts`, nếu một stream có track đã khớp (`OPEN`, `PARTIAL_TP1`, `PARTIAL_TP2`) và `tf not in db_halted_tfs`, gọi `backfill_active_tracks(asset, tf, raw_to_push_by_tf[tf])` để đóng SL/TP/expiry ngay theo nến đã settle của riêng khung đó mà vẫn giữ `_last_processed_close_ts` ở mốc đồng bộ hai khung chờ khung kia cho MTF advice và `maybe_create_track()`.
+   - Test mới: `TestRound27AuditFixes.test_round27_major1_open_track_closes_sl_on_1h_when_4h_delayed_across_reload_poll_and_restart` — đối chiếu SQLite giữa `_init_buffers()`, `reload_asset_buffers(["XAU"])`, và `_process_asset_close("XAU", ["1h", "4h"], target_close_ts=1700020800)` khi XAU `1h` BUY đã khớp (`actual_entry=100.0`, `stop_loss=95.0`) có nến `1700020800` (`low=94.0`) trong khi `4h` thiếu `1700020800`: cả ba luồng đều đóng `closed_sl` tại `1700020800` với `_last_processed_close_ts[("XAU", "1h")] == 1700017200`, và lượt poll sau khi `4h` có `1700020800` đưa checkpoint lên `1700020800`.
+
+2. **D4 — Khớp lệnh limit theo OHLC trước khi kiểm tra vô hiệu hóa advice tại đóng nến (`engine.py`: `SignalOutcomeTracker.process_closed_candle`)**:
+   - Đưa điều kiện khớp OHLC (`filled`, `actual_entry`, `filled_at_open`) và xử lý gap-through-SL/SL/TP của nến lên **trước** nhánh kiểm tra `AdviceValidityStatus.INVALIDATED`.
+   - Chỉ kiểm tra `latest_advice.validity` để hủy `INVALIDATED` trong nhánh `else:` (`not filled`, khi giá trong nến chưa chạm `planned_entry`), ngay trước kiểm tra hết hạn `pending_bars_elapsed >= pending_limit`. Nhờ đó `process_closed_candle(..., latest_advice=...)` khi limit khớp tại open/intrabar cho cùng kết quả `closed_sl` với `backfill_active_tracks()` sau restart.
+   - Test mới: `TestRound27AuditFixes.test_round27_major2_limit_order_fill_precedes_close_advice_invalidation` — kiểm chứng BUY limit (`open=99, low=94, close=94.5`) khớp ở `99.0` và đóng `closed_sl` trùng khớp SQLite với `backfill_active_tracks`, SELL limit (`open=101, high=106, close=105.5`) khớp ở `101.0` và đóng `closed_sl`, và BUY limit chưa chạm (`low=101 > 100`) vẫn bị hủy `invalidated` (`actual_entry=None`).
 
 ### Bảng số liệu Q1 (Fixture UTC 6 nến `1h`, 2 lệnh BUY market: `entry[0]=100.0`, `entry[1]=101.0`, `ATR=2.0`, `leverage=5`)
 - Chính sách đóng cuối fixture đồng nhất: mark-to-market theo `close` của nến cuối với `status='expired'`.
@@ -32,8 +36,8 @@ Khắc phục dứt điểm **1 Major** duy nhất trong `handoff/AUDIT.md` (Rou
 *(Các file `PROJECT_ARCHITECTURE.md`, `handoff/TASK.md`, `scripts/run_loop.sh` có thay đổi cục bộ sẵn trong working tree trước Round 1; Executor không chạm và không stage các file này).*
 
 ## Cách kiểm tra / lệnh đã chạy và kết quả
-1. **`python -m pytest test_engine.py -k "TestRound26AuditFixes or TestRound25AuditFixes" -q`**: **`4 passed, 180 deselected in 2.93s`**.
-2. **`python -m pytest -q`**: **`192 passed in 43.34s`** (0 failed, 0 skipped, gồm `TestRound2AuditFixes` .. `TestRound26AuditFixes`).
+1. **`python -m pytest -q`**: **`194 passed in 45.40s`** (0 failed, 0 skipped, gồm `TestRound2AuditFixes` .. `TestRound27AuditFixes`).
+2. **`python -m pytest test_engine.py -k "TestRound27AuditFixes" -q`**: **`2 passed, 184 deselected in 0.92s`**.
 3. **`git diff --check -- engine.py test_engine.py`**: thoát mã `0`.
 
 ## Chưa làm / hạn chế / chưa test
