@@ -8361,7 +8361,10 @@ class IndicatorOrchestrator:
         earliest_req_tfs: list[str] = []
 
         for tf, bars in asset_staged.items():
-            # 1) Check every shared close boundary within or ahead of any non-empty peer's window
+            tf_anchor = int((anchor_by_tf or {}).get(tf, 0) or 0)
+            # Check every shared close boundary where a co-closing peer is missing:
+            # - At or after tf_anchor (unprocessed catch-up window): ANY peer missing c_ts (whether empty or late-starting) halts!
+            # - Before/without tf_anchor (fresh historical window): halt on internal peer holes (>= min_ts) or empty-peer tail.
             for c in bars:
                 c_ts = int(c.ts)
                 req_tfs = self._expected_co_closing_tfs(asset, c_ts, active_tfs=active_tfs)
@@ -8369,9 +8372,11 @@ class IndicatorOrchestrator:
                     missing_peer = [
                         rtf for rtf in req_tfs
                         if rtf != tf
-                        and max_ts_by_tf.get(rtf, 0) > 0
-                        and c_ts >= min_ts_by_tf.get(rtf, 0)
                         and c_ts not in avail_by_tf.get(rtf, set())
+                        and (
+                            (tf_anchor > 0 and c_ts >= tf_anchor)
+                            or (max_ts_by_tf.get(rtf, 0) > 0 and c_ts >= min_ts_by_tf.get(rtf, 0))
+                        )
                     ]
                     if missing_peer:
                         if earliest_blocked_ts is None or c_ts < earliest_blocked_ts:
@@ -8379,28 +8384,8 @@ class IndicatorOrchestrator:
                             earliest_req_tfs = req_tfs
                         break
 
-            # 2) If a co-closing peer returned completely empty ([]):
-            # - When a prior stream/DB anchor exists, halt at the EARLIEST unpaired shared boundary >= anchor
-            #   so replay and checkpoint never advance past missing MTF boundaries.
-            # - When no prior anchor exists (fresh day-1 startup), hold back the latest shared boundary.
-            tf_anchor = int((anchor_by_tf or {}).get(tf, 0) or 0)
-            if tf_anchor > 0:
-                for c in bars:
-                    c_ts = int(c.ts)
-                    if c_ts < tf_anchor:
-                        continue
-                    req_tfs = self._expected_co_closing_tfs(asset, c_ts, active_tfs=active_tfs)
-                    if len(req_tfs) > 1:
-                        missing_empty = [
-                            rtf for rtf in req_tfs
-                            if rtf != tf and max_ts_by_tf.get(rtf, 0) == 0
-                        ]
-                        if missing_empty:
-                            if earliest_blocked_ts is None or c_ts < earliest_blocked_ts:
-                                earliest_blocked_ts = c_ts
-                                earliest_req_tfs = req_tfs
-                            break
-            else:
+            # Fallback when no DB/stream anchor exists yet (day-1 startup) and peer TF returned completely empty ([])
+            if tf_anchor <= 0:
                 for c in reversed(bars):
                     c_ts = int(c.ts)
                     req_tfs = self._expected_co_closing_tfs(asset, c_ts, active_tfs=active_tfs)
@@ -8741,8 +8726,13 @@ class IndicatorOrchestrator:
             if stream_cp == 0:
                 return min(int(buf.latest.ts), track_cp) if (buf and buf.latest) else track_cp
             return min(stream_cp, track_cp)
-        if stream_cp == 0 and buf and buf.latest:
-            return int(buf.latest.ts)
+        if stream_cp == 0:
+            if buf and buf.latest:
+                return int(buf.latest.ts)
+            if self.outcome_tracker:
+                closed_cp = self.outcome_tracker.get_stream_last_ts(asset, tf, clean_only_when_closed=True)
+                if closed_cp and int(closed_cp) > 0:
+                    return int(closed_cp)
         return stream_cp
 
     async def reload_asset_buffers(self, asset_names: list[str]) -> None:
@@ -9552,6 +9542,9 @@ class IndicatorOrchestrator:
             # into buf so chronological replay starts cleanly at the live/target synchronization point.
             if last_proc == 0 and len(buf) == 0 and new_closed:
                 boot_cutoff = int(target_close_ts) if target_close_ts is not None else int(new_closed[-1].ts)
+                peer_starts = [int(staged[ptf][3][0].ts) for ptf in due_tfs if ptf != tf and staged[ptf][3]]
+                if peer_starts:
+                    boot_cutoff = min(boot_cutoff, min(peer_starts))
                 bootstrap_bars = [c for c in new_closed if int(c.ts) < boot_cutoff]
                 live_new_closed = [c for c in new_closed if int(c.ts) >= boot_cutoff]
                 for c in bootstrap_bars:

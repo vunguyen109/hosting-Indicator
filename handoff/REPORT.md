@@ -1,20 +1,18 @@
-# REPORT (Executor — Round 30)
+# REPORT (Executor — Round 31)
 
 ## Đã làm
-Khắc phục dứt điểm **2 Major** trong `handoff/AUDIT.md` (Round 29 — 0 Blocker, 0 Minor):
+Khắc phục dứt điểm **2 Major** trong `handoff/AUDIT.md` (Round 30 — 0 Blocker, 0 Minor):
 
 ### Khắc phục Major
-1. **D1/D2/D4 và WP-3 — Cắt đuôi đồng bộ trước mốc đóng chung đầu tiên chưa có dữ liệu khi khung kia rỗng (`engine.py`: `IndicatorOrchestrator._trim_unpaired_shared_tail`, `_replay_synced_and_backfill_asset`, `_init_buffers`, `reload_asset_buffers`)**:
-   - Cập nhật `_trim_unpaired_shared_tail(asset, asset_staged, anchor_by_tf=...)`: khi một khung tham chiếu trả rỗng (`[]`) và stream đang có mốc neo trước đó (`anchor_by_tf`), quét **từ trước ra sau** để cắt ngay trước mốc đóng chung **sớm nhất** (`c_ts >= anchor`) còn thiếu khung kia (thay vì cắt tại mốc cuối cùng rồi bỏ lọt các mốc trước đó), đồng thời giữ cơ chế chặn mốc đóng chung cuối khi chưa có bất kỳ track/checkpoint nào (khởi động ngày đầu `tail_only`).
-   - Trong `_replay_synced_and_backfill_asset()`: khi `has_empty_peer` và stream đã có neo (`not tail_only`), không replay hoặc đẩy `_last_processed_close_ts` vượt trước mốc neo chưa xác nhận MTF; giữ checkpoint ở mốc đã xác nhận và chuyển toàn bộ nến chưa đồng bộ vào `backfill_active_tracks(..., stop_on_unsynced_unfilled_limit=True)` để track mở/market/chạm entry xử lý OHLC ngay trong khi lệnh limit chưa chạm entry dừng trước mốc chờ advice.
-   - Test mới: `TestRound30AuditFixes.test_round30_major1_empty_4h_on_startup_and_reload_holds_before_first_unpaired_shared_close_and_recovers_identically` — kiểm chứng cả trường hợp BUY limit bị hủy tại `04:00` khi `1h` chạy tới `09:00 UTC` và trường hợp `ConfluenceDecisionEngine.decide()` thật tới `08:00 UTC`: với `4h=[]` lúc khởi động, checkpoint giữ `<= 03:00`, limit chưa khớp giữ `pending_entry`, track mở đóng SL ngay, và khi poll nhận lại `4h` cho kết quả SQLite trùng khớp 100% với luồng có sẵn `4h`.
+1. **WP-3/D1/D2 — Chặn mọi mốc đóng chung thiếu nến khung kia trong vùng chưa xử lý kể cả khi khung kia bắt đầu muộn (`engine.py`: `IndicatorOrchestrator._trim_unpaired_shared_tail`, `_process_asset_close`)**:
+   - Trong `_trim_unpaired_shared_tail(asset, asset_staged, anchor_by_tf=...)`, với mọi nến ở hoặc sau mốc neo đã có (`tf_anchor > 0 and c_ts >= tf_anchor`), bất kỳ mốc đóng chung nào thiếu khung tham chiếu (`c_ts not in avail_by_tf[rtf]`) đều bị chặn ngay từ mốc sớm nhất — không phụ thuộc `c_ts >= min_ts_by_tf[rtf]` (bao gồm cả trường hợp khung `4h` chỉ trả về nến muộn như `[08:00]` mà thiếu `04:00`).
+   - Trong nhánh bootstrap của `_process_asset_close()` khi một khung chưa từng có buffer phục hồi cùng lượt với khung còn lại đang replay từ neo sớm hơn, giới hạn `boot_cutoff = min(boot_cutoff, min(peer_starts))` để cả hai khung cùng bước vào `bars_by_ts` tại đúng mốc đồng bộ chung sớm nhất (`04:00`), không bỏ qua các quyết định trung gian.
+   - Test mới: `TestRound31AuditFixes.test_round31_major1_late_starting_4h_window_holds_earlier_shared_close_0400_and_recovers_tracks_on_poll` — dùng `ConfluenceDecisionEngine.decide()` thật: khởi động chỉ nhận `4h=[08:00]` (thiếu `04:00`) giữ checkpoint `1h <= 03:00`, khi poll nhận lại đầy đủ `4h` bắt đủ các track tại `04:00`/`05:00` trùng khớp 100% với luồng khởi động đầy đủ.
 
-2. **D1/D2 — Khôi phục checkpoint SQLite của track đã đóng trước khi fetch & kiểm tra liên tục khi gián đoạn vượt 300 nến (`engine.py`: `SignalOutcomeTracker.get_stream_last_ts`, `IndicatorOrchestrator._oldest_checkpoint`, `_fetch_from_checkpoint`, `_filter_contiguous_candles`)**:
-   - Mở rộng `get_stream_last_ts(asset, tf, clean_only_when_closed=True)` để truy vấn mốc cuối của các track sạch ngay cả khi `_active_tracks` rỗng (chỉ còn track đã đóng trong SQLite).
-   - Cập nhật `_oldest_checkpoint()` và `_filter_contiguous_candles()` sử dụng mốc track đã đóng làm neo khi khởi động nguội (`stream_ts == 0` và buffer rỗng):
-     - `_fetch_from_checkpoint()` cộng thêm `120` nến warmup khi buffer rỗng và phân trang tiến từ `anchor - 120 * tf_sec` vượt ngưỡng 300 nến, đảm bảo đủ lịch sử tính chỉ báo EMA/ATR/RSI ngay từ mốc bắt đầu khoảng gián đoạn.
-     - `_filter_contiguous_candles()` kiểm tra liên tục ngay sau mốc track đã đóng, không cho phép đẩy checkpoint nhảy qua khoảng trống nếu nguồn thiếu nến ngay sau `T`.
-   - Test mới: `TestRound30AuditFixes.test_round30_major2_cold_restart_with_only_closed_tracks_paginates_past_300_bars_with_warmup_and_catches_missed_track` — mô phỏng SQLite chỉ còn track đã đóng tại `T`, gián đoạn 310 nến, nguồn giới hạn 300 nến mỗi trang và tín hiệu BUY tại `T+5`: xác nhận khởi động nguội phân trang >1 lượt từ vùng warmup trước `T`, bắt đủ và đóng track `T+5`, đồng thời chặn tiến checkpoint tới `T+310` nếu `[T+1..T+10]` bị thiếu.
+2. **D1/D2 — Khôi phục checkpoint SQLite của track đã đóng trong `_effective_stream_checkpoint()` để poll phục hồi không bootstrap nhảy cóc (`engine.py`: `IndicatorOrchestrator._effective_stream_checkpoint`)**:
+   - Trong `_effective_stream_checkpoint(asset, tf, buf)`, khi `stream_cp == 0`, `active_tr is None`, và buffer vẫn rỗng (`buf is None or buf.latest is None`), truy vấn `self.outcome_tracker.get_stream_last_ts(asset, tf, clean_only_when_closed=True)` để trả về mốc track sạch đã đóng gần nhất (`T`) thay vì `0`.
+   - Nhờ đó, sau lần startup gặp lỗi thiếu đoạn `[T+1..T+10]` làm buffer rỗng, lượt poll phục hồi nhận đầy đủ `[T-120..T+310]` dùng `last_proc = T != 0`, khởi tạo chỉ báo cho `<= T`, rồi replay tuần tự toàn bộ `[T+1..T+310]` qua `RuleEngine`, `decide()` và `OutcomeTracker` thay vì chạy nhánh bootstrap nhảy thẳng tới `T+310`.
+   - Test mới: `TestRound31AuditFixes.test_round31_major2_poll_recovery_after_empty_startup_buffer_with_closed_track_replays_from_sqlite_checkpoint` — khởi động với SQLite chỉ có track đóng tại `T` và nguồn chỉ trả `[T+11..T+310]` (buffer startup rỗng `0` nến, `_effective_stream_checkpoint` trả `T`), sau đó poll phục hồi nhận đủ lịch sử: tạo và đóng SL đúng track `T+5 -> T+6`, tiến checkpoint lên `T+310`.
 
 ### Bảng số liệu Q1 (Fixture UTC 6 nến `1h`, 2 lệnh BUY market: `entry[0]=100.0`, `entry[1]=101.0`, `ATR=2.0`, `leverage=5`)
 - Chính sách đóng cuối fixture đồng nhất: mark-to-market theo `close` của nến cuối với `status='expired'`.
@@ -37,8 +35,8 @@ Khắc phục dứt điểm **2 Major** trong `handoff/AUDIT.md` (Round 29 — 0
 *(Các file `PROJECT_ARCHITECTURE.md`, `handoff/TASK.md`, `scripts/run_loop.sh` có thay đổi cục bộ sẵn trong working tree trước Round 1; Executor không chạm và không stage các file này).*
 
 ## Cách kiểm tra / lệnh đã chạy và kết quả
-1. **`python -m pytest test_engine.py -k "TestRound12AuditFixes or TestRound24AuditFixes or TestRound25AuditFixes or TestRound26AuditFixes or TestRound27AuditFixes or TestRound28AuditFixes or TestRound29AuditFixes or TestRound30AuditFixes" -q`**: **`19 passed, 173 deselected in 14.86s`**.
-2. **`python -m pytest -q`**: **`200 passed in 57.29s`** (0 failed, 0 skipped, gồm `TestRound2AuditFixes` .. `TestRound30AuditFixes`).
+1. **`python -m pytest test_engine.py -k "TestRound12AuditFixes or TestRound13AuditFixes or TestRound30AuditFixes or TestRound31AuditFixes" -q`**: **`11 passed, 183 deselected in 5.35s`**.
+2. **`python -m pytest -q`**: **`202 passed in 60.88s`** (0 failed, 0 skipped, gồm `TestRound2AuditFixes` .. `TestRound31AuditFixes`).
 3. **`git diff --check -- engine.py test_engine.py`**: thoát mã `0`.
 
 ## Chưa làm / hạn chế / chưa test

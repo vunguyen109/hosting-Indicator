@@ -9727,6 +9727,208 @@ class TestRound30AuditFixes(unittest.TestCase):
         self.assertNotEqual(cp_gap, t_end)
 
 
+class TestRound31AuditFixes(unittest.TestCase):
+    def test_round31_major1_late_starting_4h_window_holds_earlier_shared_close_0400_and_recovers_tracks_on_poll(self):
+        """Major 1: When 4h startup returns only late bar [08:00] missing 04:00, 1h halts before 04:00 instead of checkpointing 08:00, and recovers identical tracks once 4h supplies full history."""
+        import copy as _copy
+        import sqlite3 as _sqlite3
+        from engine import IndicatorOrchestrator, SignalOutcomeTracker, TradeAdvice, CONFIG
+
+        t0_4h = 1700006400     # 00:00 UTC
+        t_0300 = 1700017200    # 03:00 UTC
+        t_0400 = 1700020800    # 04:00 UTC
+        t_0500 = 1700024400    # 05:00 UTC
+        t_0800 = 1700035200    # 08:00 UTC
+
+        bars_1h = []
+        for idx in range(60):
+            ts_i = t_0300 - (60 - idx) * 3600
+            px = 120.0 + idx * 0.4
+            bars_1h.append(Candle(ts=ts_i, open=px - 0.2, high=px + 0.5, low=px - 0.5, close=px, volume=100.0))
+        bars_1h.extend([
+            Candle(ts=t_0300, open=143.8, high=144.5, low=143.5, close=144.2, volume=100.0),
+            Candle(ts=t_0400, open=144.2, high=153.0, low=135.0, close=152.0, volume=500.0),
+            Candle(ts=t_0500, open=152.0, high=158.0, low=140.0, close=156.0, volume=500.0),
+            Candle(ts=t_0400 + 2 * 3600, open=156.0, high=157.0, low=155.0, close=156.5, volume=200.0),
+            Candle(ts=t_0400 + 3 * 3600, open=156.5, high=157.5, low=155.5, close=157.0, volume=200.0),
+            Candle(ts=t_0800, open=157.0, high=158.0, low=156.0, close=157.5, volume=200.0),
+        ])
+        bars_4h = []
+        for idx in range(60):
+            ts_i = t0_4h - (60 - idx) * 14400
+            px = 120.0 + idx * 0.4
+            bars_4h.append(Candle(ts=ts_i, open=px - 0.2, high=px + 0.5, low=px - 0.5, close=px, volume=400.0))
+        bars_4h.extend([
+            Candle(ts=t0_4h, open=143.6, high=144.5, low=143.2, close=144.0, volume=400.0),
+            Candle(ts=t_0400, open=144.0, high=153.0, low=143.5, close=152.0, volume=800.0),
+            Candle(ts=t_0800, open=152.0, high=158.0, low=151.0, close=157.5, volume=600.0),
+        ])
+
+        def _run_case(late_4h_only_0800_at_init: bool):
+            async def _inner():
+                orig_assets = _copy.deepcopy(CONFIG["assets"])
+                orig_sleep = asyncio.sleep
+                full_4h = {"val": not late_4h_only_0800_at_init}
+                try:
+                    with tempfile.TemporaryDirectory() as tmp_dir:
+                        db_path = f"{tmp_dir}/r31_m1.db"
+                        tracker = SignalOutcomeTracker(db_path, dict(CONFIG))
+                        adv_t1 = TradeAdvice(
+                            action="BUY", confidence="Cao", confidence_score=4, entry_type="now",
+                            entry_price=144.2, stop_loss=138.0, take_profit_1=170.0, take_profit_2=180.0,
+                        )
+                        tracker.maybe_create_track("XAU", "1h", adv_t1, candle_ts=t_0300)
+
+                        async def _no_sleep(*_args, **_kwargs):
+                            return None
+
+                        asyncio.sleep = _no_sleep
+                        CONFIG["assets"] = {
+                            "XAU": {"enabled": True, "source": "twelvedata", "symbol": "XAU/USD", "timeframes": ["1h", "4h"], "poll_interval": 300}
+                        }
+                        orch = IndicatorOrchestrator()
+                        orch.outcome_tracker = tracker
+
+                        async def _fetch(asset, cfg, tf, limit=2, observed_at_utc=None, start_ts_utc=None):
+                            if tf == "1h":
+                                return [c for c in bars_1h if start_ts_utc is None or int(c.ts) >= int(start_ts_utc)]
+                            if not full_4h["val"]:
+                                return [Candle(ts=t_0800, open=152.0, high=158.0, low=151.0, close=157.5, volume=600.0)]
+                            return [c for c in bars_4h if start_ts_utc is None or int(c.ts) >= int(start_ts_utc)]
+
+                        orch._fetch = _fetch
+                        orch._effective_observed_ts = lambda cfg, now_ts=None: t_0800 + 60
+                        await orch._init_buffers()
+                        cp_init = orch._last_processed_close_ts.get(("XAU", "1h"))
+
+                        if late_4h_only_0800_at_init:
+                            self.assertLessEqual(cp_init or 0, t_0300)
+                            self.assertNotIn(("XAU", "4h"), orch._last_processed_close_ts)
+                            full_4h["val"] = True
+                            await orch._process_asset_close("XAU", ["1h", "4h"], target_close_ts=t_0800)
+
+                        conn = _sqlite3.connect(db_path)
+                        try:
+                            rows = conn.execute(
+                                "SELECT signal_candle_ts, status, actual_entry, closed_at_ts FROM signal_tracks WHERE asset='XAU' AND timeframe='1h' ORDER BY signal_candle_ts ASC"
+                            ).fetchall()
+                        finally:
+                            conn.close()
+                        return rows, orch._last_processed_close_ts.get(("XAU", "1h")), orch._last_processed_close_ts.get(("XAU", "4h"))
+                finally:
+                    CONFIG["assets"] = orig_assets
+                    asyncio.sleep = orig_sleep
+
+            return asyncio.run(_inner())
+
+        rows_full, cp_1h_full, cp_4h_full = _run_case(late_4h_only_0800_at_init=False)
+        rows_rec, cp_1h_rec, cp_4h_rec = _run_case(late_4h_only_0800_at_init=True)
+        self.assertIn(t_0400, [r[0] for r in rows_full])
+        self.assertEqual(rows_rec, rows_full)
+        self.assertEqual(cp_1h_rec, t_0800)
+        self.assertEqual(cp_4h_rec, t_0800)
+        self.assertEqual(cp_1h_full, t_0800)
+        self.assertEqual(cp_4h_full, t_0800)
+
+    def test_round31_major2_poll_recovery_after_empty_startup_buffer_with_closed_track_replays_from_sqlite_checkpoint(self):
+        """Major 2: When startup leaves empty buffer due to missing [T+1..T+10] after closed track T, recovery poll restores checkpoint T (not 0), replays sequentially, and catches track T+5 -> SL T+6."""
+        import copy as _copy
+        import sqlite3 as _sqlite3
+        from engine import IndicatorOrchestrator, SignalOutcomeTracker, TradeAdvice, CONFIG
+
+        t_closed = 1700006400
+        t_sig = t_closed + 5 * 3600
+        t_end = t_closed + 310 * 3600
+        obs_ts = t_end + 60
+
+        all_bars = [
+            Candle(ts=t_closed - i * 3600, open=100.0, high=101.0, low=99.0, close=100.0, volume=100.0)
+            for i in range(130, 0, -1)
+        ]
+        for idx in range(0, 311):
+            ts_i = t_closed + idx * 3600
+            if idx == 6:
+                all_bars.append(Candle(ts=ts_i, open=100.0, high=101.0, low=94.0, close=94.5, volume=200.0))
+            else:
+                all_bars.append(Candle(ts=ts_i, open=100.0 + idx * 0.01, high=101.0 + idx * 0.01, low=99.0 + idx * 0.01, close=100.0 + idx * 0.01, volume=100.0))
+
+        async def _run():
+            orig_assets = _copy.deepcopy(CONFIG["assets"])
+            orig_sleep = asyncio.sleep
+            with tempfile.TemporaryDirectory() as tmp_dir:
+                db_path = f"{tmp_dir}/r31_m2.db"
+                seed = SignalOutcomeTracker(db_path, dict(CONFIG))
+                adv = TradeAdvice(
+                    action="BUY", confidence="Cao", confidence_score=4, entry_type="now",
+                    entry_price=100.0, stop_loss=95.0, take_profit_1=105.0, take_profit_2=110.0,
+                )
+                seed.maybe_create_track("BTC", "1h", adv, candle_ts=t_closed - 3600)
+                seed.process_closed_candle("BTC", "1h", Candle(ts=t_closed, open=100.0, high=101.0, low=94.0, close=94.5, volume=100.0))
+
+                try:
+                    async def _no_sleep(*_args, **_kwargs):
+                        return None
+
+                    asyncio.sleep = _no_sleep
+                    CONFIG["assets"] = {
+                        "BTC": {"enabled": True, "source": "binance", "symbol": "BTCUSDT", "timeframes": ["1h"], "poll_interval": 60}
+                    }
+                    orch = IndicatorOrchestrator()
+                    orch.outcome_tracker = SignalOutcomeTracker(db_path, dict(CONFIG))
+                    mode = {"gap": True}
+
+                    async def _fetch(asset, cfg, tf, limit=300, observed_at_utc=None, start_ts_utc=None):
+                        if mode["gap"]:
+                            # Startup outage only returns T+11..T+310 -> contiguous filter leaves startup buffer empty!
+                            src = [c for c in all_bars if int(c.ts) >= t_closed + 11 * 3600]
+                        else:
+                            src = all_bars
+                        if start_ts_utc is not None:
+                            return [c for c in src if int(c.ts) >= int(start_ts_utc)][:min(limit, 300)]
+                        return src[-min(limit, 300):]
+
+                    orch._fetch = _fetch
+                    orch._effective_observed_ts = lambda cfg, now_ts=None: obs_ts
+                    orig_compute = orch._compute_advice_for_asset
+
+                    def _emit_at_t5(a, tf, ind, decision_ts_utc=None):
+                        if a == "BTC" and tf == "1h" and decision_ts_utc == t_sig and ind is not None:
+                            adv_t5 = TradeAdvice(
+                                action="BUY", confidence="Cao", confidence_score=4, entry_type="now",
+                                entry_price=100.0, stop_loss=95.0, take_profit_1=105.0, take_profit_2=110.0,
+                            )
+                            orch._latest_advice.setdefault(a, {})[tf] = adv_t5
+                            return adv_t5
+                        return orig_compute(a, tf, ind, decision_ts_utc=decision_ts_utc)
+
+                    orch._compute_advice_for_asset = _emit_at_t5
+
+                    # Step 1: Startup with gap [T+1..T+10] -> buffer remains empty, checkpoint stays unset
+                    await orch._init_buffers()
+                    self.assertEqual(len(orch._bufs["BTC"]["1h"]), 0)
+                    self.assertNotIn(("BTC", "1h"), orch._last_processed_close_ts)
+                    self.assertEqual(orch._effective_stream_checkpoint("BTC", "1h", orch._bufs["BTC"]["1h"]), t_closed)
+
+                    # Step 2: Recovery poll at T+310 with full history -> replays sequentially from T, creates & closes T+5 track!
+                    mode["gap"] = False
+                    await orch._process_asset_close("BTC", ["1h"], target_close_ts=t_end)
+                    self.assertEqual(orch._last_processed_close_ts.get(("BTC", "1h")), t_end)
+
+                    conn = _sqlite3.connect(db_path)
+                    try:
+                        rows = conn.execute(
+                            "SELECT signal_candle_ts, status, closed_at_ts FROM signal_tracks WHERE asset='BTC' AND timeframe='1h' ORDER BY signal_candle_ts ASC"
+                        ).fetchall()
+                    finally:
+                        conn.close()
+                    self.assertEqual(rows, [(t_closed - 3600, "closed_sl", t_closed), (t_sig, "closed_sl", t_closed + 6 * 3600)])
+                finally:
+                    CONFIG["assets"] = orig_assets
+                    asyncio.sleep = orig_sleep
+
+        asyncio.run(_run())
+
+
 if __name__ == "__main__":
     unittest.main()
 
