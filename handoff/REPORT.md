@@ -1,23 +1,21 @@
-# REPORT (Executor — Round 21)
+# REPORT (Executor — Round 22)
 
 ## Đã làm
-Khắc phục toàn bộ **2 Major** và **2 Minor** trong `handoff/AUDIT.md` (Round 20 — 0 Blocker):
+Khắc phục toàn bộ **3 Major** trong `handoff/AUDIT.md` (Round 21 — 0 Blocker, 0 Minor):
 
 ### Khắc phục Major
-1. **WP-DISCORD — Phản hồi `200/204` đến muộn không xóa hạn chờ `429` đang còn hiệu lực (`engine.py`: `DiscordNotifier.send`)**:
-   - Khi nhận HTTP `200/204`, `DiscordNotifier.send()` chỉ xóa mục trong `_rate_limit_until_by_url[target_url]` và `_rate_limit_scope_by_url[target_url]` nếu `existing_until <= time.time()` (đã hết hạn).
-   - Nếu một request khác vừa thiết lập hạn `429` xa hơn trong khi request cũ còn đang chờ, phản hồi `204` đến muộn giữ nguyên hạn chờ đó cho các lượt gửi tiếp theo.
-   - Test mới: `TestRound21AuditFixes.test_round21_major1_late_204_never_clears_newer_429_rate_limit` — BTC gửi trước (đang treo), ETH nhận `429 shared (retry_after=65)` tại `t=1000`, `204` của BTC về tại `t=1001` giữ nguyên `due=1065`, XAU tại `t=1001` không tạo POST thứ 3 mà được hoãn tới `t=1065` rồi gửi thành công tại `t=1066`.
-2. **WP-DISCORD — Chụp `target_url` theo từng POST để hot-reload webhook không làm sai hạn chờ (`engine.py`: `DiscordNotifier.update_config`, `send`)**:
-   - Đầu mỗi attempt trong `send()`, chụp `target_url = self._webhook_url` và dùng chính `target_url` cho `session.post(target_url, ...)` lẫn việc kiểm tra/cập nhật `_rate_limit_until_by_url[target_url]` và `_rate_limit_scope_by_url[target_url]`.
-   - `update_config()` đồng bộ `last_rate_limit_scope` theo webhook đang kích hoạt và không xóa hạn của URL cũ; nếu response `429` đến từ URL cũ sau khi đã chuyển sang URL mới, `last_retry_after_seconds` chỉ phản ánh trạng thái URL hiện tại.
-   - Test mới: `TestRound21AuditFixes.test_round21_major2_hot_reload_during_inflight_post_scopes_429_to_original_url` — đổi webhook từ A sang B khi POST tới A đang treo; A nhận `429 (65s)` chỉ gắn hạn lên A (`2065`), B gửi được ngay, và khi cấu hình quay lại A tại `t=2002` thì A vẫn bị chặn không gửi POST.
-
-### Khắc phục Minor
-1. **`DiskWatchdog.run()` chỉ đặt `_alerted = True` khi notifier xác nhận thành công (`engine.py`: `DiskWatchdog.run`)**: giữ `logger.critical` và kiểm tra `sent_ok = await self._notifier.send(msg); self._alerted = bool(sent_ok)` để thử gửi lại ở chu kỳ sau nếu lần trước bị `429` / lỗi mạng.
-   - Test mới: `TestRound21AuditFixes.test_round21_minor1_disk_watchdog_retries_after_notifier_failure`.
-2. **Sửa type hint `DiskWatchdog.__init__` bỏ `Union` chưa import (`engine.py`: `DiskWatchdog.__init__`)**: dùng `dispatcher: DiscordNotifier | TelegramDispatcher | None`.
-   - Test mới: `TestRound21AuditFixes.test_round21_minor2_disk_watchdog_get_type_hints_no_name_error`.
+1. **WP-2 / D1–D4 — Khử trùng nến cùng timestamp (giữ bản cuối cùng) trước khi lọc lưới liên tục (`engine.py`: `IndicatorOrchestrator._filter_contiguous_candles`)**:
+   - Trước khi kiểm tra lưới thời gian đóng nến liên tục, `_filter_contiguous_candles()` gộp các nến có cùng `int(c.ts)` (giữ bản xuất hiện sau cùng trong phản hồi) và lọc `c_ts <= int(obs_ts)`, rồi sắp tăng dần theo timestamp.
+   - Khi một lượt poll trả hai bản ghi cùng timestamp (bản cũ trước, bản cập nhật OHLCV sau), cả `CircularBuffer` lẫn `SignalOutcomeTracker.process_closed_candle()` nhận đúng bản cập nhật mới nhất ngay trong chính lượt poll đó (không bỏ lỡ SL/TP).
+   - Test mới: `TestRound22AuditFixes.test_round22_major1_duplicate_timestamp_candles_in_single_poll_keep_latest_for_buffer_and_sl` — poll trả hai bản cùng `t1` (`low=99` rồi `low=94 <= SL=95`) cập nhật `buf.latest.low == 94.0` và đóng track `closed_sl` ngay lập tức.
+2. **WP-DISCORD — Tách hạn `429` theo webhook URL trong hàng đợi & đánh thức lại khi đổi đích (`engine.py`: `DiscordNotifier.update_config`, `send`, `IndicatorOrchestrator._notifier`, `_effective_due_for_key`, `on_notifier_config_changed`, `_defer_failed_signal`, `_defer_without_attempt`, `DashboardServer.handle_api_config`)**:
+   - Tách riêng thời gian chờ không phụ thuộc URL (`_deferred_base_due`) khỏi hạn chờ `429` gắn với từng URL (`_deferred_url_rl_due[key][url]`) và luôn tính `_effective_due_for_key(key)` theo `_active_notifier_url()`.
+   - Gắn callback `_on_config_changed` qua setter `_notifier` và gọi `on_notifier_config_changed()` từ cả `DiscordNotifier.update_config()` lẫn `POST /api/config`: tính lại `due` cho các tín hiệu đang chờ theo webhook mới và đánh thức `_notifier_retry_loop()` tức thì, giữ nguyên `attempts` và `base_due` do các lỗi khác.
+   - Test mới: `TestRound22AuditFixes.test_round22_major2_hot_switch_webhook_clears_old_429_wait_for_queued_signals_and_wakes_retry_loop` — webhook A trả `429 (65s)` tại `t=1000`, `POST /api/config` đổi sang B tại `t=1001` đánh thức retry loop gửi cả tín hiệu đang chờ lẫn tín hiệu mới tới B ngay tại `t=1001`; đồng thời xác minh `attempts` và `base_due` non-429 vẫn bảo toàn khi đổi URL.
+3. **WP-DISCORD — Che toàn diện token mới đang cập nhật trong log khi lưu cấu hình thất bại (`engine.py`: `redact`, `_update_dotenv`, `DashboardServer.handle_api_config`; `test_engine.py`: `test_major3_api_config_disk_write_failure_returns_500_and_keeps_old_config`)**:
+   - Thêm tham số `extra_secrets` vào `redact(value, extra_secrets=None)` để extract và che cả full URL lẫn token mới đang chuẩn bị ghi trước khi `CONFIG` hay `os.environ` được cập nhật.
+   - Truyền `safe_updates.values()` trong `_update_dotenv()` và `updates_to_save.values()` trong `POST /api/config` vào `redact(...)`, kèm thông tin loại ngoại lệ cố định.
+   - Bổ sung assertion kiểm tra log mức `ERROR` trong `test_major3_api_config_disk_write_failure_returns_500_and_keeps_old_config` và thêm `TestRound22AuditFixes.test_round22_major3_dotenv_write_failure_redacts_new_token_in_stdout_and_error_log`.
 
 ### Bảng số liệu Q1 (Fixture UTC 6 nến `1h`, 2 lệnh BUY market, `entry=100.0`, `ATR=2.0`)
 - Chính sách đóng cuối fixture đồng nhất: mark-to-market theo `close` của nến cuối với `status='expired'`.
@@ -41,8 +39,8 @@ Khắc phục toàn bộ **2 Major** và **2 Minor** trong `handoff/AUDIT.md` (R
 *(Các file `PROJECT_ARCHITECTURE.md`, `handoff/TASK.md`, `scripts/run_loop.sh` có thay đổi cục bộ sẵn trong working tree trước Round 1; Executor không chạm và không stage các file này).*
 
 ## Cách kiểm tra / lệnh đã chạy và kết quả
-1. **`python -m pytest test_engine.py -k TestRound21AuditFixes -q`**: **`4 passed, 166 deselected in 0.88s`**.
-2. **`python -m pytest -q`**: **`178 passed in 46.19s`** (0 failed, 0 skipped, gồm `TestRound2AuditFixes` .. `TestRound21AuditFixes`).
+1. **`python -m pytest test_engine.py -k "TestRound22AuditFixes or test_major3_api_config_disk_write_failure" -q`**: **`4 passed, 169 deselected in 0.73s`**.
+2. **`python -m pytest -q`**: **`181 passed in 50.09s`** (0 failed, 0 skipped, gồm `TestRound2AuditFixes` .. `TestRound22AuditFixes`).
 3. **`git diff --check -- engine.py test_engine.py`**: thoát mã `0`.
 
 ## Chưa làm / hạn chế / chưa test

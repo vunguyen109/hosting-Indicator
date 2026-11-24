@@ -5172,15 +5172,18 @@ class TestRound10AuditFixes(unittest.TestCase):
                     async with TestServer(srv._app) as ts:
                         async with TestClient(ts) as client:
                             with patch("engine._update_dotenv", side_effect=PermissionError("Access denied for new_secret_token_999")):
-                                resp = await client.post(
-                                    "/api/config",
-                                    json={"discord_webhook_url": new_url},
-                                    headers={"Authorization": f"Bearer {admin_tok}"},
-                                )
+                                with self.assertLogs("indicator", level="ERROR") as log_cap:
+                                    resp = await client.post(
+                                        "/api/config",
+                                        json={"discord_webhook_url": new_url},
+                                        headers={"Authorization": f"Bearer {admin_tok}"},
+                                    )
                                 body = await resp.json()
                                 self.assertEqual(resp.status, 500)
                                 self.assertEqual(body.get("status"), "error")
                                 self.assertNotIn("new_secret_token_999", str(body))
+                                for rec_msg in log_cap.output:
+                                    self.assertNotIn("new_secret_token_999", rec_msg)
                                 # Old config MUST remain active in both CONFIG and DiscordNotifier!
                                 self.assertEqual(CONFIG["discord_webhook_url"], old_url)
                                 self.assertEqual(orch._notifier._webhook_url, old_url)
@@ -7436,6 +7439,214 @@ class TestRound21AuditFixes(unittest.TestCase):
 
         hints = typing.get_type_hints(DiskWatchdog.__init__)
         self.assertIn("dispatcher", hints)
+
+
+class TestRound22AuditFixes(unittest.TestCase):
+    """Regression suite for Round 21 Audit findings (3 Majors)."""
+
+    def test_round22_major1_duplicate_timestamp_candles_in_single_poll_keep_latest_for_buffer_and_sl(self):
+        """Major 1: When one poll returns two candles sharing the same timestamp, last-wins deduplication updates both CircularBuffer and SL tracker immediately."""
+        from engine import IndicatorOrchestrator, SignalOutcomeTracker, TradeAdvice, CONFIG
+
+        t0 = 1700006400
+        t1 = t0 + 3600
+        hist = [
+            Candle(ts=t0 - (59 - i) * 3600, open=100.0, high=102.0, low=98.0, close=100.0)
+            for i in range(60)
+        ]
+        # Same-timestamp duplicate in single poll: stale (low=99) first, revised (low=94 <= SL=95) second
+        dup_poll_bars = hist + [
+            Candle(ts=t1, open=100.0, high=101.0, low=99.0, close=99.5),
+            Candle(ts=t1, open=100.0, high=101.0, low=94.0, close=94.5),
+        ]
+
+        async def _run():
+            orig_assets = CONFIG["assets"]
+            orig_sleep = asyncio.sleep
+            with tempfile.TemporaryDirectory() as tmp_dir:
+                try:
+                    CONFIG["assets"] = {"BTC": {**orig_assets["BTC"], "timeframes": ["1h"]}}
+
+                    async def _no_sleep(_):
+                        return None
+
+                    asyncio.sleep = _no_sleep
+
+                    orch = IndicatorOrchestrator()
+                    orch.outcome_tracker = SignalOutcomeTracker(db_path=os.path.join(tmp_dir, "r22_m1.db"))
+                    feed = {"bars": hist, "obs": t0 + 60}
+
+                    async def _fetch(asset, cfg, tf, limit=300, observed_at_utc=None, start_ts_utc=None):
+                        return feed["bars"][-limit:]
+
+                    orch._fetch = _fetch
+                    orch._effective_observed_ts = lambda cfg, now_ts=None: feed["obs"]
+                    await orch._init_buffers()
+
+                    # Open active BUY track at t0 with SL=95.0
+                    adv = TradeAdvice(
+                        action="BUY", confidence="Cao", confidence_score=4, entry_type="now",
+                        entry_price=100.0, stop_loss=95.0, take_profit_1=105.0, take_profit_2=108.0,
+                        tp_levels=[{"price": 105.0, "pct": 0.5, "label": "TP1"}, {"price": 108.0, "pct": 0.5, "label": "TP2"}],
+                    )
+                    orch.outcome_tracker.maybe_create_track("BTC", "1h", adv, candle_ts=t0)
+                    self.assertIn("BTC_1h", orch.outcome_tracker._active_tracks)
+
+                    # Single poll delivers duplicate timestamp t1 -> must retain low=94.0 and close SL on this exact poll!
+                    feed["bars"] = dup_poll_bars
+                    feed["obs"] = t1 + 60
+                    await orch._process("BTC", "1h")
+
+                    buf = orch._bufs["BTC"]["1h"]
+                    self.assertEqual(int(buf.latest.ts), t1)
+                    self.assertAlmostEqual(buf.latest.low, 94.0, places=3)
+                    self.assertNotIn("BTC_1h", orch.outcome_tracker._active_tracks)
+                    import sqlite3 as _sqlite3
+                    _conn = _sqlite3.connect(os.path.join(tmp_dir, "r22_m1.db"))
+                    try:
+                        rows = _conn.execute("SELECT status FROM signal_tracks").fetchall()
+                    finally:
+                        _conn.close()
+                        if hasattr(orch.outcome_tracker, "_conn") and orch.outcome_tracker._conn is not None:
+                            orch.outcome_tracker._conn.close()
+                    self.assertEqual([r[0] for r in rows], ["closed_sl"])
+                finally:
+                    CONFIG["assets"] = orig_assets
+                    asyncio.sleep = orig_sleep
+
+        asyncio.run(_run())
+
+    def test_round22_major2_hot_switch_webhook_clears_old_429_wait_for_queued_signals_and_wakes_retry_loop(self):
+        """Major 2: Queued retry from webhook A's 429 (65s) dispatches immediately at t=1001 once POST /api/config switches to webhook B, preserving attempts & base errors."""
+        from aiohttp.test_utils import TestServer, TestClient
+        from unittest.mock import patch
+        from engine import IndicatorOrchestrator, DashboardServer, DiscordNotifier, Signal, CONFIG
+
+        url_a = "https://discord.com/api/webhooks/111111111111/webhook_a_secret"
+        url_b = "https://discord.com/api/webhooks/222222222222/webhook_b_secret"
+
+        class _Resp:
+            def __init__(self, status, body, headers=None):
+                self.status = status
+                self._body = body
+                self.headers = headers or {}
+
+            async def json(self, content_type=None):
+                return self._body
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+        class _Sess:
+            closed = False
+
+            def __init__(self, mapping):
+                self._mapping = mapping
+                self.posted = []
+
+            def post(self, url, *args, **kwargs):
+                self.posted.append(url)
+                return self._mapping[url].pop(0)
+
+        async def _run():
+            orig_cfg_url = CONFIG.get("discord_webhook_url", "")
+            orig_sleep = asyncio.sleep
+            now_box = [1000.0]
+            admin_tok = "test_admin_secret_token_r22_abcdef"
+
+            sess = _Sess({
+                url_a: [_Resp(429, {"retry_after": 65.0}, {"X-RateLimit-Scope": "shared"})],
+                url_b: [_Resp(204, {}), _Resp(204, {})],
+            })
+
+            orch = IndicatorOrchestrator()
+            notifier = DiscordNotifier(url_a, alert_cooldown_minutes=15)
+            notifier._session = sess
+            orch._notifier = notifier
+            CONFIG["discord_webhook_url"] = url_a
+
+            s_queued = Signal(asset="BTC", timeframe="1h", signal_type="BB_BREAKOUT_UP", message="queued-msg", price=100.0, ts=1700006400)
+            s_new = Signal(asset="ETH", timeframe="1h", signal_type="ATR_SPIKE", message="new-msg", price=200.0, ts=1700006400)
+            k_queued = ("BTC", "1h", "BB_BREAKOUT_UP", 1700006400)
+            k_new = ("ETH", "1h", "ATR_SPIKE", 1700006400)
+
+            try:
+                with patch("engine.time.time", side_effect=lambda: now_box[0]), \
+                     patch.dict(os.environ, {"ADMIN_TOKEN": admin_tok}), \
+                     patch("engine._update_dotenv", return_value=None):
+                    # t=1000: webhook A returns 429 retry_after=65 -> queued in _deferred_retries with attempts=1
+                    await orch._dispatch_signal_once(s_queued, k_queued)
+                    self.assertEqual(sess.posted, [url_a])
+                    self.assertIn(k_queued, orch._deferred_retries)
+                    self.assertEqual(orch._deferred_retries[k_queued][2], 1)
+
+                    loop_task = asyncio.create_task(orch._notifier_retry_loop())
+                    await orig_sleep(0)
+
+                    # t=1001: hot-switch webhook A -> B via POST /api/config; retry loop wakes and dispatches queued signal immediately!
+                    now_box[0] = 1001.0
+                    srv = DashboardServer(orch, host="127.0.0.1", port=0)
+                    async with TestServer(srv._app) as ts:
+                        async with TestClient(ts) as client:
+                            resp = await client.post(
+                                "/api/config",
+                                json={"discord_webhook_url": url_b},
+                                headers={"Authorization": f"Bearer {admin_tok}"},
+                            )
+                            self.assertEqual(resp.status, 200)
+
+                    for _ in range(10):
+                        await orig_sleep(0)
+
+                    # Send a new signal to B as well -> both queued and new delivered to B at t=1001 without waiting 65s!
+                    await orch._dispatch_signal_once(s_new, k_new)
+                    for _ in range(5):
+                        await orig_sleep(0)
+
+                    self.assertEqual(sess.posted, [url_a, url_b, url_b])
+                    self.assertIn(k_queued, orch._delivered_signal_keys)
+                    self.assertIn(k_new, orch._delivered_signal_keys)
+                    self.assertEqual(len(orch._deferred_retries), 0)
+
+                    loop_task.cancel()
+                    await asyncio.gather(loop_task, return_exceptions=True)
+
+                    # Also verify non-429 base_due & attempts remain intact on webhook switch
+                    with patch("engine.time.time", return_value=1001.0):
+                        orch2 = IndicatorOrchestrator()
+                        orch2._notifier = DiscordNotifier(url_a)
+                        s_mix = Signal(asset="SOL", timeframe="1h", signal_type="BB_BREAKOUT_UP", message="mix", price=50.0, ts=1700006400)
+                        k_mix = ("SOL", "1h", "BB_BREAKOUT_UP", 1700006400)
+                        orch2._defer_failed_signal(k_mix, s_mix, 12.0, rate_limit_url=None)       # attempts=1, base_due=1013
+                        orch2._defer_failed_signal(k_mix, s_mix, 65.0, rate_limit_url=url_a)      # attempts=2, url_A due=1066
+                        orch2._notifier.update_config(url_b)
+                        # After switch to B: 65s wait of A is dropped, 12s base_due and attempts=2 are preserved!
+                        self.assertEqual(orch2._deferred_retries[k_mix][2], 2)
+                        self.assertAlmostEqual(orch2._deferred_retries[k_mix][0], 1013.0, places=3)
+            finally:
+                CONFIG["discord_webhook_url"] = orig_cfg_url
+
+        asyncio.run(_run())
+
+    def test_round22_major3_dotenv_write_failure_redacts_new_token_in_stdout_and_error_log(self):
+        """Major 3: _update_dotenv failure redacts brand-new webhook token from both printed warning and logger.error."""
+        import io
+        from contextlib import redirect_stdout
+        from unittest.mock import patch
+        from engine import _update_dotenv
+
+        buf = io.StringIO()
+        new_tok = "brand_new_unregistered_token_xyz987"
+        with patch("engine.os.replace", side_effect=PermissionError(f"denied writing {new_tok}")):
+            with redirect_stdout(buf):
+                with self.assertRaises(PermissionError):
+                    _update_dotenv({"DISCORD_WEBHOOK_URL": f"https://discord.com/api/webhooks/333333/{new_tok}"}, filepath=os.path.join(tempfile.gettempdir(), "dummy_r22.env"))
+        self.assertNotIn(new_tok, buf.getvalue())
+        self.assertIn("****", buf.getvalue())
+
 
 
 
