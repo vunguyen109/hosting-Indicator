@@ -1,34 +1,38 @@
-# REPORT (Executor — Round 23)
+# REPORT (Executor — Round 24)
 
 ## Đã làm
-Khắc phục toàn bộ **3 Major** trong `handoff/AUDIT.md` (Round 22 — 0 Blocker, 0 Minor):
+Khắc phục toàn bộ **2 Major** và **2 Minor** trong `handoff/AUDIT.md` (Round 23 — 0 Blocker):
 
 ### Khắc phục Major
-1. **WP-2 / D1–D3 — Thống nhất quy tắc giao phiên XAU theo khoảng mở–đóng `[open_ts, close_ts)` cho cả 4h và 1h (`engine.py`: `_xau_interval_intersects_session`, `_is_xau_weekend_closed_close_ts`, `TwelveDataFetcher._is_synthetic_weekend_candle`, `fetch_candles`, `_count_session_bars_between`, `IndicatorOrchestrator._expected_next_session_close_ts`, `_expected_co_closing_tfs`, `_next_asset_schedule`, `_process_asset_close`, `_asset_scheduler_loop`)**:
-   - Thêm `_xau_interval_intersects_session(open_ts_utc, close_ts_utc)` kiểm tra liệu nến `[open, close)` có giao với phiên giao dịch Spot Metals hay nằm trọn trong giờ nghỉ cuối tuần `[Fri 22:00, Sun 22:00] UTC`.
-   - Cập nhật `_is_xau_weekend_closed_close_ts(close_ts_utc, tf_sec=3600)` và `_is_synthetic_weekend_candle(..., tf_sec=3600)` dùng chung quy tắc theo `tf_sec`: nến XAU `4h` mở lúc `Fri 20:00 UTC` (đóng `Sat 00:00 UTC`, có 2h giao dịch trước khi đóng cửa) không bị coi là nến cuối tuần, trong khi nến `1h` mở `Fri 23:00 UTC` vẫn bị đóng như cũ; bộ lọc nến synthetic phẳng nằm trọn trong giờ nghỉ vẫn giữ nguyên.
-   - Truyền `tf_sec` đồng bộ ở tất cả các điểm gọi: lịch poll (`_next_asset_schedule`), batch hết hạn (`_process_asset_close`, `_asset_scheduler_loop`), bước lưới liên tục (`_expected_next_session_close_ts`), kiểm tra co-closing (`_expected_co_closing_tfs`), và đếm backfill (`_count_session_bars_between`).
-   - Test mới: `TestRound23AuditFixes.test_round23_major1_xau_4h_weekend_boundary_bar_closes_sl_on_poll_and_restart` — xác minh nến XAU `4h` mở `Fri 20:00 UTC` (`close = Sat 00:00 UTC`, `low = 94.0`) đóng đúng track BUY (`SL = 95.0` -> `closed_sl`) ngay trong cả luồng poll lẫn luồng cold-restart backfill vào thứ Hai.
-2. **WP-DISCORD — Đánh thức tức thì lượt chờ ngắn bên trong `send()` khi đổi webhook URL (`engine.py`: `DiscordNotifier._url_change_waiters`, `_wake_url_change_waiters`, `update_config`, `_sleep_until_or_url_change`, `send`)**:
-   - `DiscordNotifier._sleep_until_or_url_change()` đăng ký `sleep_task` đang chờ `asyncio.sleep(wait_s)`; khi `update_config()` đổi webhook URL (`clean != prev_url`), `_wake_url_change_waiters()` hủy ngay giấc ngủ của `send()` để quay sang vòng thử tiếp theo trên URL mới ngay lập tức (không phải chờ hết `retry_after=45s` của URL cũ), đồng thời giữ nguyên giới hạn `_rate_limit_until_by_url[url_A]`.
-   - Test mới: `TestRound23AuditFixes.test_round23_major2_hot_switch_wakes_inflight_send_sleeping_on_short_429` — webhook A trả `429 (retry_after=45)` tại `t=1000`, `POST /api/config` đổi sang B tại `t=1001` đánh thức `send()` gửi ngay sang B tại `t=1001` (`204`), và khi đổi lại về A tại `t=1002` thì A vẫn giữ giới hạn tới `t=1045`.
-3. **WP-DISCORD — Luôn che token webhook hợp lệ kể cả có tiền tố `YOUR_` / `your_` (`engine.py`: `redact`)**:
-   - Token trích xuất qua `_RE_DISCORD_WEBHOOK` từ URL đã cấu hình hoặc đang lưu (`CONFIG`, `os.environ`, `extra_secrets`) và các chuỗi nhạy cảm `extra_secrets` truyền trực tiếp từ nhánh lưu `.env` luôn được đưa vào danh sách che của `redact()` bất kể có tiền tố `YOUR_` hay `your_`.
-   - Test mới: `TestRound23AuditFixes.test_round23_major3_redacts_valid_webhook_token_prefixed_with_YOUR_across_stdout_log_and_http` — dùng token `YOUR_valid_secret_token_abc123` trong `PermissionError`, kiểm tra đồng thời `stdout` của `_update_dotenv()`, `logger.error` và HTTP `500` JSON của `POST /api/config` đều không chứa token này.
+1. **D1/D2 — Poll không bỏ sót nến chạm SL trong buffer sau lỗi ghi SQLite lúc khởi động (`engine.py`: `IndicatorOrchestrator._process_asset_close`, `reload_asset_buffers`)**:
+   - Hợp nhất toàn bộ nến đã xác nhận trong `buf._buf` với danh sách `candles` vừa fetch theo timestamp (nến từ nguồn ghi đè khi trùng timestamp) trước khi gọi `_filter_contiguous_candles()`. Nhờ đó, nếu `_init_buffers()` đã nạp `T+2h` vào buffer nhưng ghi SQLite bị lỗi và poll kế tiếp nguồn trả thiếu `T+2h` (`[T+1h, T+3h, T+4h]`), `T+2h` vẫn có mặt trong lưới liên tục.
+   - Khi `_last_processed_close_ts` đang là `0` và stream đang có track `"clean"` trong `outcome_tracker._active_tracks`, neo `last_proc` bằng `min(buf.latest.ts, track_cp)` (thay vì nhảy theo `buf.latest.ts` vượt checkpoint thực của track), đồng thời giữ nguyên `last_proc = 0` cho track `"suspect_tz"` để luồng quarantine lịch sử lệch múi giờ vẫn hoạt động bình thường.
+   - Ở nhánh `if not new_closed:`, `backfill_active_tracks()` chỉ đánh giá `to_push` đã kiểm tra liên tục và kiểm tra `last_backfill_ok` trước khi coi bước xử lý hoàn tất.
+   - Test mới: `TestRound24AuditFixes.test_round24_major1_startup_backfill_sqlite_error_then_poll_missing_sl_candle_recovers_from_buffer` — tái hiện track BUY BTC `1h` tại `T`, fail SQLite tại `T+2h (low=94, SL=95)`, poll kế tiếp thiếu `T+2h` vẫn hợp nhất từ buffer và đóng đúng `closed_sl` tại `T+2h`.
+2. **Q1 — Chạy lại chính xác 4 hàng so sánh trên cùng fixture 6 nến `1h` và 2 lệnh BUY market (`engine.py`: `compare_tp_sl_geometries`; `test_engine.py`: `TestRound24AuditFixes.test_round24_major2_q1_four_rows_including_live_decide_match_exact_metrics`)**:
+   - Bổ sung hỗ trợ `"mode": "live_decide"` ngay trong `compare_tp_sl_geometries()` để chạy trực tiếp công thức TP/SL của `ConfluenceDecisionEngine.decide()` qua cùng `SignalOutcomeTracker` trên cùng fixture 6 nến (`1700000000 .. 1700018000`) và 2 lệnh BUY `entry_type="now"` (`entry[0]=100.0`, `entry[1]=101.0`, `ATR=2.0`):
+     - Lệnh 1 (`entry=100.0`): `SL=97.0`, `TP1=101.0 (40%) / TP2=101.5 (35%) / TP3=102.0 (25%)` -> nến index 2 (`high=109, low=94`) `ambiguous` (`raw=-0.47R`, `conservative=-1.00R`, `optimistic=+0.45R`).
+     - Lệnh 2 (`entry=101.0`): `SL=98.0`, `TP1=102.01 (40%) / TP2=102.515 (35%) / TP3=103.02 (25%)` -> nến fill index 4 (`high=102.0 < TP1 102.01`) chưa chạm TP1, sau đó gap-through-SL ở nến index 5 (`open=94.0, close=94.5`) -> `closed_sl` với `RealizedR=-2.33R`.
+   - Lệnh tự kiểm lại 4 hàng: `python -m pytest test_engine.py -k test_round24_major2_q1_four_rows_including_live_decide_match_exact_metrics -q` (hoặc gọi `compare_tp_sl_geometries(candles_q1, entries_q1, geometries=[..., {"name": "live_default_40_35_25", "mode": "live_decide"}])`).
 
-### Bảng số liệu Q1 (Fixture UTC 6 nến `1h`, 2 lệnh BUY market, `entry=100.0`, `ATR=2.0`)
+### Khắc phục Minor
+1. **WP-DISCORD — Tính cooldown/dedup và timestamp `alert_history` từ lúc gửi thành công (`engine.py`: `DiscordNotifier.dispatch_signal`)**:
+   - Cập nhật `sent_ts = time.time()` sau khi `await self.send(sig.message)` hoàn tất, dùng `sent_ts` cho `_last_sent_by_key`, `_last_sent_by_stream` và `alert_history["ts"]`.
+   - Test mới: `TestRound24AuditFixes.test_round24_minor1_cooldown_and_dedup_start_from_delivery_success_ts`.
+2. **WP-DISCORD — Tách Future đánh thức đổi URL khỏi `CancelledError` (`engine.py`: `DiscordNotifier._sleep_until_or_url_change`, `_wake_url_change_waiters`)**:
+   - `_sleep_until_or_url_change()` chờ `wake_fut` (`Future`) riêng được resolve bằng `set_result(True)` khi đổi URL thay vì cancel `sleep_task` qua cờ, nên việc gọi `send_task.cancel()` trong cùng lượt event loop luôn ném `CancelledError` đúng chuẩn và không POST nhầm sang URL mới.
+   - Test mới: `TestRound24AuditFixes.test_round24_minor2_url_switch_and_cancel_in_same_turn_propagates_cancellation`.
+
+### Bảng số liệu Q1 (Fixture UTC 6 nến `1h`, 2 lệnh BUY market: `entry[0]=100.0`, `entry[1]=101.0`, `ATR=2.0`, `leverage=5`)
 - Chính sách đóng cuối fixture đồng nhất: mark-to-market theo `close` của nến cuối với `status='expired'`.
-- **Nguồn cấu hình**:
-  - `baseline_1.5_2.0_3.0`: hình học baseline quy định trong `TASK.md` (2 TP chia 50/50).
-  - `tight_1.5_1.5_2.5` và `wide_2.0_2.5_4.0`: hai phương án thay thế do Executor chọn trong `compare_tp_sl_geometries()`.
-  - `live_default_40_35_25`: đối chứng cấu hình live mặc định của `decide()` (3 TP `101.0 / 101.5 / 102.0`, tỷ lệ `40/35/25`, `SL=97.0`).
+- Cả 4 hàng được tính bởi chính `compare_tp_sl_geometries()` với cùng tập clean chung `paired_clean_sample_count=1` (lệnh 2; lệnh 1 đều `ambiguous` ở cả 4 cấu hình).
 
   | Hình học | `closed_count` (`bounds`) | `raw_sample_count` (`paired_clean`) | `ambiguous_count` (`rate%`) | `raw_expectancy_r` | `paired_clean_expectancy_r` | `conservative_expectancy_r` | `optimistic_expectancy_r` | `conservative_win_rate` | `optimistic_win_rate` |
   | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-  | **`baseline_1.5_2.0_3.0`** (Baseline theo `TASK.md`) | 2 | 1 (1) | 1 (50.0%) | -2.33R | -2.33R | -1.67R | -0.33R | 0.0% | 50.0% |
-  | **`tight_1.5_1.5_2.5`** (Phương án thay thế của Executor) | 2 | 1 (1) | 1 (50.0%) | -2.33R | -2.33R | -1.67R | -0.50R | 0.0% | 50.0% |
-  | **`wide_2.0_2.5_4.0`** (Phương án thay thế của Executor) | 2 | 1 (1) | 1 (50.0%) | -1.75R | -1.75R | -1.38R | -0.06R | 0.0% | 50.0% |
-  | **`live_default_40_35_25`** (Đối chứng live `decide()`) | 2 | 1 (—) | 1 (50.0%) | -1.27R | — | -0.87R | -0.40R | 0.0% | 50.0% |
+  | **`baseline_1.5_2.0_3.0`** (Baseline theo `TASK.md`) | 2 (2) | 1 (1) | 1 (50.0%) | -2.33R | -2.33R | -1.67R | -0.33R | 0.0% | 50.0% |
+  | **`tight_1.5_1.5_2.5`** (Phương án thay thế của Executor) | 2 (2) | 1 (1) | 1 (50.0%) | -2.33R | -2.33R | -1.67R | -0.50R | 0.0% | 50.0% |
+  | **`wide_2.0_2.5_4.0`** (Phương án thay thế của Executor) | 2 (2) | 1 (1) | 1 (50.0%) | -1.75R | -1.75R | -1.38R | -0.06R | 0.0% | 50.0% |
+  | **`live_default_40_35_25`** (Đối chứng live `decide()`) | 2 (2) | 1 (1) | 1 (50.0%) | -2.33R | -2.33R | -1.40R | -0.93R | 0.0% | 50.0% |
 
 ## File đã thay đổi
 - `engine.py`
@@ -38,9 +42,10 @@ Khắc phục toàn bộ **3 Major** trong `handoff/AUDIT.md` (Round 22 — 0 Bl
 *(Các file `PROJECT_ARCHITECTURE.md`, `handoff/TASK.md`, `scripts/run_loop.sh` có thay đổi cục bộ sẵn trong working tree trước Round 1; Executor không chạm và không stage các file này).*
 
 ## Cách kiểm tra / lệnh đã chạy và kết quả
-1. **`python -m pytest test_engine.py -k "TestRound19AuditFixes or TestRound23AuditFixes" -q`**: **`6 passed, 170 deselected in 1.03s`**.
-2. **`python -m pytest -q`**: **`184 passed in 50.79s`** (0 failed, 0 skipped, gồm `TestRound2AuditFixes` .. `TestRound23AuditFixes`).
-3. **`git diff --check -- engine.py test_engine.py`**: thoát mã `0`.
+1. **`python -m pytest test_engine.py -k "TestRound24AuditFixes or TestRound19AuditFixes or TestRound23AuditFixes" -q`**: **`10 passed, 170 deselected in 1.42s`**.
+2. **`python -m pytest test_engine.py -k "TestRound9AuditFixes or TestRound24AuditFixes" -q`**: **`8 passed, 172 deselected in 2.14s`**.
+3. **`python -m pytest -q`**: **`188 passed in 50.11s`** (0 failed, 0 skipped, gồm `TestRound2AuditFixes` .. `TestRound24AuditFixes`).
+4. **`git diff --check -- engine.py test_engine.py`**: thoát mã `0`.
 
 ## Chưa làm / hạn chế / chưa test
 - Chưa gọi live tới Discord Webhook thật hoặc API TwelveData/Binance production (đã kiểm thử bằng mock async, đồng hồ giả, HTTP giả lập và SQLite thực).

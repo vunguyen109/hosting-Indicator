@@ -7920,6 +7920,264 @@ class TestRound23AuditFixes(unittest.TestCase):
         asyncio.run(_run())
 
 
+class TestRound24AuditFixes(unittest.TestCase):
+    """Regression suite for Round 23 Audit findings (2 Majors + 2 Minors)."""
+
+    def test_round24_major1_startup_backfill_sqlite_error_then_poll_missing_sl_candle_recovers_from_buffer(self):
+        """Major 1: Startup SQLite write failure at T+2h (SL hit) keeps checkpoint at T+1h; next poll returning [T+1h, T+3h, T+4h] merges T+2h from buffer and closes SL."""
+        import sqlite3 as _sqlite3
+        from engine import IndicatorOrchestrator, SignalOutcomeTracker, TradeAdvice, CONFIG
+
+        t_base = 1700006400
+        hist_base = [
+            Candle(ts=t_base - (59 - i) * 3600, open=100.0, high=102.0, low=98.0, close=100.0)
+            for i in range(60)
+        ]
+        # Track opened at T = t_base
+        c_p1 = Candle(ts=t_base + 3600, open=100.0, high=101.0, low=99.0, close=100.5)   # fill @ 100
+        c_p2 = Candle(ts=t_base + 7200, open=100.5, high=101.0, low=94.0, close=94.5)   # SL hit (low=94 <= 95)!
+        c_p3 = Candle(ts=t_base + 10800, open=95.0, high=103.0, low=95.0, close=102.0)
+        c_p4 = Candle(ts=t_base + 14400, open=102.0, high=106.0, low=101.0, close=105.0)
+
+        async def _run():
+            orig_assets = CONFIG["assets"]
+            orig_sleep = asyncio.sleep
+            with tempfile.TemporaryDirectory() as tmp_dir:
+                try:
+                    CONFIG["assets"] = {"BTC": {**orig_assets["BTC"], "timeframes": ["1h"]}}
+
+                    async def _no_sleep(_):
+                        return None
+
+                    asyncio.sleep = _no_sleep
+
+                    db_path = os.path.join(tmp_dir, "r24_m1.db")
+                    adv = TradeAdvice(
+                        action="BUY", confidence="Cao", confidence_score=4, entry_type="now",
+                        entry_price=100.0, stop_loss=95.0, take_profit_1=105.0, take_profit_2=108.0,
+                        tp_levels=[{"price": 105.0, "pct": 0.5, "label": "TP1"}, {"price": 108.0, "pct": 0.5, "label": "TP2"}],
+                    )
+                    seed_tr = SignalOutcomeTracker(db_path=db_path)
+                    seed_tr.maybe_create_track("BTC", "1h", adv, candle_ts=t_base)
+
+                    orch = IndicatorOrchestrator()
+                    orch.outcome_tracker = SignalOutcomeTracker(db_path=db_path)
+                    self.assertIn("BTC_1h", orch.outcome_tracker._active_tracks)
+
+                    # Fail SQLite write once specifically when backfill reaches T+2h (c_p2)
+                    orig_finish = orch.outcome_tracker._finish_track
+                    fail_once = {"flag": True}
+
+                    def _flaky_finish(track):
+                        if fail_once["flag"] and int(track.closed_at_ts or 0) == t_base + 7200:
+                            fail_once["flag"] = False
+                            return False
+                        return orig_finish(track)
+
+                    orch.outcome_tracker._finish_track = _flaky_finish
+
+                    feed = {"bars": hist_base + [c_p1, c_p2, c_p3], "obs": t_base + 10860}
+
+                    async def _fetch(asset, cfg, tf, limit=300, observed_at_utc=None, start_ts_utc=None):
+                        return feed["bars"][-limit:]
+
+                    orch._fetch = _fetch
+                    orch._effective_observed_ts = lambda cfg, now_ts=None: feed["obs"]
+                    await orch._init_buffers()
+
+                    # Startup filled at T+1h, failed at T+2h -> track still open at T+1h, buffer has up to T+3h, _last_processed_close_ts unset
+                    self.assertIn("BTC_1h", orch.outcome_tracker._active_tracks)
+                    self.assertEqual(int(orch.outcome_tracker._active_tracks["BTC_1h"].last_evaluated_candle_ts), t_base + 3600)
+                    self.assertEqual(int(orch._bufs["BTC"]["1h"].latest.ts), t_base + 10800)
+                    self.assertNotIn(("BTC", "1h"), orch._last_processed_close_ts)
+
+                    # Next poll omits T+2h ([..., T+1h, T+3h, T+4h]); T+2h IS in buffer -> must merge and close SL!
+                    feed["bars"] = hist_base + [c_p1, c_p3, c_p4]
+                    feed["obs"] = t_base + 14460
+                    await orch._process("BTC", "1h")
+
+                    self.assertNotIn("BTC_1h", orch.outcome_tracker._active_tracks)
+                    conn = _sqlite3.connect(db_path)
+                    try:
+                        rows = conn.execute("SELECT status, closed_at_ts FROM signal_tracks").fetchall()
+                    finally:
+                        conn.close()
+                    self.assertEqual(rows, [("closed_sl", t_base + 7200)])
+                finally:
+                    CONFIG["assets"] = orig_assets
+                    asyncio.sleep = orig_sleep
+
+        asyncio.run(_run())
+
+    def test_round24_major2_q1_four_rows_including_live_decide_match_exact_metrics(self):
+        """Major 2: Compute all 4 Q1 comparison rows (including live_default_40_35_25 via decide()) on the identical 6-candle fixture."""
+        from engine import compare_tp_sl_geometries
+
+        candles_q1 = [
+            Candle(ts=1700000000, open=100.0, high=101.0, low=99.0, close=100.0),
+            Candle(ts=1700003600, open=100.0, high=101.0, low=99.5, close=100.5),
+            Candle(ts=1700007200, open=100.5, high=109.0, low=94.0, close=101.0),
+            Candle(ts=1700010800, open=101.0, high=102.0, low=100.0, close=101.0),
+            Candle(ts=1700014400, open=101.0, high=102.0, low=100.5, close=101.0),
+            Candle(ts=1700018000, open=94.0, high=95.0, low=93.0, close=94.5),
+        ]
+        entries_q1 = [
+            {"candle_index": 0, "direction": "BUY", "entry_type": "now", "planned_entry": 100.0, "atr": 2.0},
+            {"candle_index": 3, "direction": "BUY", "entry_type": "now", "planned_entry": 101.0, "atr": 2.0},
+        ]
+        geoms = [
+            {"name": "baseline_1.5_2.0_3.0", "sl_atr": 1.5, "tp1_atr": 2.0, "tp2_atr": 3.0, "tp1_close_pct": 0.5, "tp2_close_pct": 0.5},
+            {"name": "tight_1.5_1.5_2.5",    "sl_atr": 1.5, "tp1_atr": 1.5, "tp2_atr": 2.5, "tp1_close_pct": 0.5, "tp2_close_pct": 0.5},
+            {"name": "wide_2.0_2.5_4.0",     "sl_atr": 2.0, "tp1_atr": 2.5, "tp2_atr": 4.0, "tp1_close_pct": 0.5, "tp2_close_pct": 0.5},
+            {"name": "live_default_40_35_25", "mode": "live_decide"},
+        ]
+        res = compare_tp_sl_geometries(candles_q1, entries_q1, geometries=geoms)
+        self.assertEqual({res[g["name"]]["closed_count"] for g in geoms}, {2})
+        self.assertEqual(res["baseline_1.5_2.0_3.0"]["raw_expectancy_r"], -2.33)
+        self.assertEqual(res["tight_1.5_1.5_2.5"]["optimistic_expectancy_r"], -0.5)
+        self.assertEqual(res["wide_2.0_2.5_4.0"]["raw_expectancy_r"], -1.75)
+
+        live = res["live_default_40_35_25"]
+        self.assertEqual(live["raw_sample_count"], 1)
+        self.assertEqual(live["paired_clean_sample_count"], 1)
+        self.assertEqual(live["ambiguous_count"], 1)
+        self.assertAlmostEqual(live["raw_expectancy_r"], -2.33, places=2)
+        self.assertAlmostEqual(live["paired_clean_expectancy_r"], -2.33, places=2)
+        self.assertAlmostEqual(live["conservative_expectancy_r"], -1.40, places=2)
+        self.assertAlmostEqual(live["optimistic_expectancy_r"], -0.93, places=2)
+        self.assertEqual(live["conservative_win_rate"], 0.0)
+        self.assertEqual(live["optimistic_win_rate"], 50.0)
+
+    def test_round24_minor1_cooldown_and_dedup_start_from_delivery_success_ts(self):
+        """Minor 1: Cooldown/dedup and alert_history timestamp start from actual completion ts after retries, not attempt-start ts."""
+        from unittest.mock import patch
+        from engine import DiscordNotifier, Signal
+
+        class _Resp:
+            def __init__(self, status, body):
+                self.status = status
+                self._body = body
+                self.headers = {}
+
+            async def json(self, content_type=None):
+                return self._body
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+        class _Sess:
+            closed = False
+
+            def __init__(self, resps):
+                self._resps = list(resps)
+                self.calls = 0
+
+            def post(self, *a, **kw):
+                self.calls += 1
+                return self._resps.pop(0)
+
+        async def _run():
+            orig_sleep = asyncio.sleep
+            now_box = [1000.0]
+
+            async def _adv_sleep(delay):
+                now_box[0] += float(delay)
+                await orig_sleep(0)
+
+            sess = _Sess([_Resp(429, {"retry_after": 45.0}), _Resp(204, {}), _Resp(204, {})])
+            notifier = DiscordNotifier(
+                "https://discord.com/api/webhooks/123456789/valid_token_abc",
+                alert_cooldown_minutes=1.0,  # 60s
+                dedup_window_seconds=60.0,
+            )
+            notifier._session = sess
+
+            s1 = Signal(asset="BTC", timeframe="1h", signal_type="EMA_CROSS_UP", message="s1", price=100.0, ts=1700006400)
+            s2 = Signal(asset="BTC", timeframe="1h", signal_type="ATR_SPIKE", message="s2", price=100.0, ts=1700006400)
+
+            with patch("engine.time.time", side_effect=lambda: now_box[0]), \
+                 patch("engine.asyncio.sleep", side_effect=_adv_sleep):
+                # Starts at 1000, sleeps 45s on 429, succeeds at 1045 -> cooldown/dedup/history ts must be 1045!
+                self.assertTrue(await notifier.dispatch_signal(s1))
+                self.assertEqual(notifier.alert_history[0]["ts"], 1045)
+
+                # At t=1061 (only 16s after delivery at 1045 < 60s cooldown): MUST suppress s2!
+                now_box[0] = 1061.0
+                self.assertFalse(await notifier.dispatch_signal(s2))
+                self.assertEqual(notifier.get_last_outcome(s2), "suppressed")
+                self.assertEqual(sess.calls, 2)
+
+                # At t=1106 (61s after 1045): s2 sends cleanly
+                now_box[0] = 1106.0
+                self.assertTrue(await notifier.dispatch_signal(s2))
+                self.assertEqual(sess.calls, 3)
+
+        asyncio.run(_run())
+
+    def test_round24_minor2_url_switch_and_cancel_in_same_turn_propagates_cancellation(self):
+        """Minor 2: Switching webhook URL and cancelling send_task in the same turn cancels cleanly without POSTing to new URL."""
+        from unittest.mock import patch
+        from engine import DiscordNotifier
+
+        url_a = "https://discord.com/api/webhooks/111111111111/webhook_a_cancel"
+        url_b = "https://discord.com/api/webhooks/222222222222/webhook_b_cancel"
+
+        class _Resp:
+            def __init__(self, status, body):
+                self.status = status
+                self._body = body
+                self.headers = {}
+
+            async def json(self, content_type=None):
+                return self._body
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+        class _Sess:
+            closed = False
+
+            def __init__(self):
+                self.posted = []
+
+            def post(self, url, *a, **kw):
+                self.posted.append(url)
+                return _Resp(429, {"retry_after": 45.0})
+
+        async def _run():
+            orig_sleep = asyncio.sleep
+            entered_sleep = asyncio.Event()
+
+            async def _slow_sleep(_delay):
+                entered_sleep.set()
+                await orig_sleep(30.0)
+
+            sess = _Sess()
+            notifier = DiscordNotifier(url_a)
+            notifier._session = sess
+
+            with patch("engine.asyncio.sleep", side_effect=_slow_sleep):
+                send_task = asyncio.create_task(notifier.send("hello", retries=3))
+                await asyncio.wait_for(entered_sleep.wait(), timeout=2.0)
+
+                # Same turn: switch URL A -> B AND cancel send_task (simulating shutdown mid-reload)
+                notifier.update_config(url_b)
+                send_task.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await send_task
+
+                self.assertEqual(sess.posted, [url_a])
+
+        asyncio.run(_run())
+
+
+
 
 
 

@@ -3949,7 +3949,7 @@ class DiscordNotifier:
         self.last_rate_limit_scope: Optional[str] = None
         self.last_rate_limit_url: Optional[str] = None
         self._on_config_changed = None
-        self._url_change_waiters: dict[asyncio.Task, dict[str, bool]] = {}
+        self._url_change_futures: set[asyncio.Future] = set()
         self.update_config(webhook_url)
 
     def get_rate_limit_until(self) -> float:
@@ -3975,10 +3975,9 @@ class DiscordNotifier:
         return self._is_enabled
 
     def _wake_url_change_waiters(self) -> None:
-        for sleep_t, st in list(self._url_change_waiters.items()):
-            st["changed"] = True
-            if not sleep_t.done():
-                sleep_t.cancel()
+        for fut in list(self._url_change_futures):
+            if not fut.done():
+                fut.set_result(True)
 
     def update_config(self, webhook_url: str) -> None:
         prev_url = self._webhook_url
@@ -4008,22 +4007,30 @@ class DiscordNotifier:
             cb()
 
     async def _sleep_until_or_url_change(self, wait_s: float) -> bool:
-        """Sleep `wait_s` seconds unless webhook URL changes mid-wait. Returns True if woken by URL change."""
+        """Sleep `wait_s` unless webhook URL changes; resolves separate Future so external task cancellation is never swallowed."""
+        loop = asyncio.get_running_loop()
+        wake_fut = loop.create_future()
+        self._url_change_futures.add(wake_fut)
         sleep_task = asyncio.create_task(asyncio.sleep(wait_s))
-        wake_state = {"changed": False}
-        self._url_change_waiters[sleep_task] = wake_state
+
+        def _on_sleep_done(t: asyncio.Task) -> None:
+            if wake_fut.done():
+                return
+            if t.cancelled():
+                wake_fut.cancel()
+            elif t.exception() is not None:
+                wake_fut.set_exception(t.exception())
+            else:
+                wake_fut.set_result(False)
+
+        sleep_task.add_done_callback(_on_sleep_done)
         try:
-            await sleep_task
-            return False
-        except asyncio.CancelledError:
-            if wake_state["changed"]:
-                return True
+            woken = await wake_fut
+            return bool(woken)
+        finally:
+            self._url_change_futures.discard(wake_fut)
             if not sleep_task.done():
                 sleep_task.cancel()
-                await asyncio.gather(sleep_task, return_exceptions=True)
-            raise
-        finally:
-            self._url_change_waiters.pop(sleep_task, None)
 
     async def _session_get(self) -> aiohttp.ClientSession:
         if self._session is None or self._session.closed:
@@ -4208,16 +4215,17 @@ class DiscordNotifier:
         self._inflight_streams.add(stream_key)
         try:
             ok = await self.send(sig.message)
+            sent_ts = time.time() if now_ts is None else float(now_ts)
             if ok:
-                self._last_sent_by_key[dedup_key] = ts_now
-                self._last_sent_by_stream[stream_key] = ts_now
+                self._last_sent_by_key[dedup_key] = sent_ts
+                self._last_sent_by_stream[stream_key] = sent_ts
             self._record_outcome(sig, "delivered" if ok else "failed")
             self.alert_history.appendleft({
                 "asset": sig.asset,
                 "timeframe": sig.timeframe,
                 "signal_type": sig.signal_type,
                 "price": sig.price,
-                "ts": int(ts_now),
+                "ts": int(sent_ts),
                 "delivered": ok,
                 "channel": "discord",
             })
@@ -4264,9 +4272,10 @@ def compare_tp_sl_geometries(
     per_signal_records: dict[str, dict[int, tuple[str, float]]] = {}
     for geom in geometries:
         name = geom["name"]
-        sl_mult = float(geom["sl_atr"])
-        tp1_mult = float(geom["tp1_atr"])
-        tp2_mult = float(geom["tp2_atr"])
+        mode = geom.get("mode", "fixed_atr")
+        sl_mult = float(geom.get("sl_atr", 1.5))
+        tp1_mult = float(geom.get("tp1_atr", 2.0))
+        tp2_mult = float(geom.get("tp2_atr", 3.0))
         pct1 = float(geom.get("tp1_close_pct", 0.5))
         pct2 = float(geom.get("tp2_close_pct", 1.0 - pct1))
         per_signal_records[name] = {}
@@ -4276,6 +4285,7 @@ def compare_tp_sl_geometries(
             cfg = dict(CONFIG)
             cfg["TRACKER_DEFAULT_LEVERAGE"] = leverage
             tracker = SignalOutcomeTracker(db_path=db_path, config=cfg)
+            cde_live = ConfluenceDecisionEngine(cfg) if mode == "live_decide" else None
 
             for idx, spec in enumerate(entries):
                 c_idx = int(spec["candle_index"])
@@ -4285,32 +4295,54 @@ def compare_tp_sl_geometries(
                 direction = spec["direction"]
                 planned = float(spec["planned_entry"])
                 atr_val = float(spec["atr"])
-                if direction == "BUY":
-                    sl_p = planned - sl_mult * atr_val
-                    tp1_p = planned + tp1_mult * atr_val
-                    tp2_p = planned + tp2_mult * atr_val
-                else:
-                    sl_p = planned + sl_mult * atr_val
-                    tp1_p = planned - tp1_mult * atr_val
-                    tp2_p = planned - tp2_mult * atr_val
-
-                adv = TradeAdvice(
-                    action=direction,
-                    confidence="Cao",
-                    confidence_score=4,
-                    entry_type=spec.get("entry_type", "now"),
-                    entry_price=planned if spec.get("entry_type", "now") == "now" else None,
-                    entry_zone=planned if spec.get("entry_type", "now") == "wait_pullback" else None,
-                    stop_loss=sl_p,
-                    take_profit_1=tp1_p,
-                    take_profit_2=tp2_p,
-                    tp_levels=[
-                        {"label": "TP1", "price": tp1_p, "close_pct": pct1, "margin_profit_pct": 5.0},
-                        {"label": "TP2", "price": tp2_p, "close_pct": pct2, "margin_profit_pct": 10.0},
-                    ],
-                )
-                # Use unique synthetic asset tag per signal so overlapping entries evaluate independently
                 sim_asset = f"SIM_{idx}"
+                if cde_live is not None:
+                    snap = {
+                        "asset": sim_asset,
+                        "timeframe": timeframe,
+                        "ts": int(sig_candle.ts),
+                        "close": planned,
+                        "ema_fast": planned + 2.0 if direction == "BUY" else planned - 2.0,
+                        "ema_slow": planned - 1.0 if direction == "BUY" else planned + 1.0,
+                        "rsi": 55.0 if direction == "BUY" else 45.0,
+                        "atr": atr_val,
+                        "atr_ma": atr_val,
+                        "bb_upper": planned + 3.0 * atr_val,
+                        "bb_lower": planned - 2.0 * atr_val if direction == "BUY" else planned - 3.0 * atr_val,
+                        "recent_candles": candles_utc[: c_idx + 1],
+                    }
+                    other_snap = {
+                        "ema_fast": snap["ema_fast"],
+                        "ema_slow": snap["ema_slow"],
+                        "atr": atr_val,
+                    }
+                    adv = cde_live.decide(sim_asset, timeframe, snap, other_tf_snapshot=other_snap, recent_signals=[])
+                else:
+                    if direction == "BUY":
+                        sl_p = planned - sl_mult * atr_val
+                        tp1_p = planned + tp1_mult * atr_val
+                        tp2_p = planned + tp2_mult * atr_val
+                    else:
+                        sl_p = planned + sl_mult * atr_val
+                        tp1_p = planned - tp1_mult * atr_val
+                        tp2_p = planned - tp2_mult * atr_val
+
+                    adv = TradeAdvice(
+                        action=direction,
+                        confidence="Cao",
+                        confidence_score=4,
+                        entry_type=spec.get("entry_type", "now"),
+                        entry_price=planned if spec.get("entry_type", "now") == "now" else None,
+                        entry_zone=planned if spec.get("entry_type", "now") == "wait_pullback" else None,
+                        stop_loss=sl_p,
+                        take_profit_1=tp1_p,
+                        take_profit_2=tp2_p,
+                        tp_levels=[
+                            {"label": "TP1", "price": tp1_p, "close_pct": pct1, "margin_profit_pct": 5.0},
+                            {"label": "TP2", "price": tp2_p, "close_pct": pct2, "margin_profit_pct": 10.0},
+                        ],
+                    )
+                # Use unique synthetic asset tag per signal so overlapping entries evaluate independently
                 tr = tracker.maybe_create_track(sim_asset, timeframe, adv, candle_ts=int(sig_candle.ts))
                 if not tr:
                     continue
@@ -8410,9 +8442,29 @@ class IndicatorOrchestrator:
                 self._startup_history_cutoff_ts[(asset, tf)] = max(
                     self._startup_history_cutoff_ts.get((asset, tf), 0), int(obs_ts)
                 )
-                last_proc = self._last_processed_close_ts.get((asset, tf), int(buf.latest.ts) if buf.latest else 0)
+                last_proc = self._last_processed_close_ts.get((asset, tf), 0)
+                if last_proc == 0:
+                    active_tr = self.outcome_tracker._active_tracks.get(f"{asset}_{tf}") if self.outcome_tracker else None
+                    if active_tr is not None:
+                        if getattr(active_tr, "data_quality", "clean") != "suspect_tz":
+                            track_cp = int(
+                                active_tr.last_evaluated_candle_ts
+                                if active_tr.last_evaluated_candle_ts is not None
+                                else active_tr.created_at_ts
+                            )
+                            last_proc = min(int(buf.latest.ts), track_cp) if buf.latest else track_cp
+                    elif buf.latest:
+                        last_proc = int(buf.latest.ts)
                 candles = await self._fetch_from_checkpoint(asset, cfg, tf, obs_ts=obs_ts, min_limit=300)
-                to_push, _ = self._filter_contiguous_candles(asset, tf, candles, last_proc=last_proc, obs_ts=obs_ts)
+                merged_by_ts: dict[int, Candle] = {}
+                if len(buf) > 0:
+                    for bc in buf._buf:
+                        merged_by_ts[int(bc.ts)] = bc
+                for sc in (candles or []):
+                    if int(sc.ts) <= int(obs_ts):
+                        merged_by_ts[int(sc.ts)] = sc
+                combined_candles = [merged_by_ts[k] for k in sorted(merged_by_ts)]
+                to_push, _ = self._filter_contiguous_candles(asset, tf, combined_candles, last_proc=last_proc, obs_ts=obs_ts)
                 staged_to_push[tf] = to_push
                 await asyncio.sleep(1)
 
@@ -9080,16 +9132,35 @@ class IndicatorOrchestrator:
                 self._bufs[asset][tf] = buf
 
             last_proc = self._last_processed_close_ts.get((asset, tf), 0)
-            if last_proc == 0 and buf.latest:
-                last_proc = int(buf.latest.ts)
+            if last_proc == 0:
+                active_tr = self.outcome_tracker._active_tracks.get(f"{asset}_{tf}") if self.outcome_tracker else None
+                if active_tr is not None:
+                    if getattr(active_tr, "data_quality", "clean") != "suspect_tz":
+                        track_cp = int(
+                            active_tr.last_evaluated_candle_ts
+                            if active_tr.last_evaluated_candle_ts is not None
+                            else active_tr.created_at_ts
+                        )
+                        last_proc = min(int(buf.latest.ts), track_cp) if buf.latest else track_cp
+                elif buf.latest:
+                    last_proc = int(buf.latest.ts)
             prev_last_proc_map[tf] = last_proc
 
-            if not candles:
+            merged_by_ts: dict[int, Candle] = {}
+            if len(buf) > 0:
+                for bc in buf._buf:
+                    merged_by_ts[int(bc.ts)] = bc
+            for sc in (candles or []):
+                if int(sc.ts) <= int(obs_ts):
+                    merged_by_ts[int(sc.ts)] = sc
+            combined_candles = [merged_by_ts[k] for k in sorted(merged_by_ts)]
+
+            if not combined_candles:
                 logger.warning(f"No candles: {asset} {tf}")
                 staged[tf] = (buf, last_proc, [], [])
                 continue
 
-            to_push, new_closed = self._filter_contiguous_candles(asset, tf, candles, last_proc=last_proc, obs_ts=obs_ts)
+            to_push, new_closed = self._filter_contiguous_candles(asset, tf, combined_candles, last_proc=last_proc, obs_ts=obs_ts)
             staged[tf] = (buf, last_proc, to_push, new_closed)
 
         # WP-3: For single-TF delayed polls that cross a shared close boundary (e.g. 1h poll delayed past T+4h)
@@ -9221,9 +9292,10 @@ class IndicatorOrchestrator:
                     self._pending_advice_inserts.pop((asset, tf), None)
 
             if not new_closed:
-                if self.outcome_tracker and len(buf) > 0 and f"{asset}_{tf}" in self.outcome_tracker._active_tracks:
-                    full_bars = to_push if to_push else list(buf._buf)
-                    self.outcome_tracker.backfill_active_tracks(asset, tf, full_bars)
+                if self.outcome_tracker and to_push and f"{asset}_{tf}" in self.outcome_tracker._active_tracks:
+                    self.outcome_tracker.backfill_active_tracks(asset, tf, to_push)
+                    if not self.outcome_tracker.last_backfill_ok:
+                        halted_tfs.add(tf)
                 continue
 
             # Backfill any active track on historical bars <= last_proc before stepping into new_closed
