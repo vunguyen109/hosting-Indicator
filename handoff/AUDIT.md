@@ -3,7 +3,7 @@ VERDICT: CHANGES_REQUESTED
 
 ## Tóm tắt
 
-Đã đối chiếu `handoff/TASK.md`, `handoff/REPORT.md` vòng 17 và `git diff 09f0ab8..HEAD` tại `ea3adad`. Ba ca hồi quy vòng 17 đạt. Hai phép thử độc lập qua luồng poll phát hiện 2 Major ảnh hưởng đến advice công bố và retry cảnh báo Discord.
+Đã đối chiếu `handoff/TASK.md`, `handoff/REPORT.md` vòng 18 và `git diff 09f0ab8..HEAD` tại `c566a75`. Ca hồi quy sửa OHLCV cùng timestamp xác nhận advice được tính lại và khớp với hot reload trên các trường được kiểm tra. Còn 2 Major trong cơ chế retry Discord.
 
 ## Blocker (bắt buộc sửa)
 
@@ -11,16 +11,17 @@ VERDICT: CHANGES_REQUESTED
 
 ## Major
 
-- [engine.py:8722–8727, 8743–8747, 8808–8817, 7372–7419; test_engine.py:6296–6348] **WP-3 — Poll sửa nến đã đóng nhưng vẫn công bố advice cũ.** Khi nguồn trả OHLCV đã sửa tại timestamp bằng checkpoint, `_process_asset_close()` cập nhật buffer, snapshot chỉ báo và lịch sử RuleEngine. Nhánh `not new_closed` sau đó thoát khỏi luồng tính advice. `/api/snapshot` lấy advice từ cache cũ và dùng giá mới để tính trường `validity`. Trong phép thử BTC `1h`, nguồn sửa giá close từ `129.5` thành `95.0` tại cùng timestamp. Sau poll, snapshot có close `95.0` nhưng advice vẫn là `BUY` với điểm `1`. Hot reload với đúng dữ liệu đó tính ra `WAIT` với điểm `2`. Test vòng 17 kiểm tra close trong buffer và snapshot, nên vẫn đạt. Hãy tính lại advice công bố sau khi hợp nhất các snapshot đã sửa, kể cả advice của khung tham chiếu phần lịch sử vừa đổi nếu nằm trong cửa sổ as-of. Giữ nguyên checkpoint tracker và trạng thái giao cảnh báo trong lượt tính lại. Thêm ca đối chiếu payload advice qua poll và hot reload khi timestamp giữ nguyên.
-- [engine.py:3999–4017, 8449–8456, 8494–8500, 8538–8547, 8833–8834; test_engine.py:4653–4715, 6423–6485] **WP-DISCORD — Cảnh báo HTTP 429 vượt ngưỡng chờ bị xóa khi checkpoint tiến.** Khi `retry_after` vượt 60 giây, `send()` kết thúc lượt HTTP và orchestrator xếp mục vào hàng chờ theo timestamp nến. Hàng chờ chỉ được đọc khi RuleEngine đánh giá lại đúng timestamp đó. Poll đã chốt checkpoint sẽ bỏ qua nến cũ, rồi xóa mục khi xử lý nến mới. Với HTTP mock trả `429` và `retry_after=65`, phép thử gọi `_process_asset_close()` ba lần. Lượt đầu xếp mục vào hàng chờ với một request. Poll lại cùng nến vẫn có một request. Sau khi đồng hồ tiến một giờ, poll nến kế tiếp xóa mục và tổng request vẫn là một. Test vòng 17 gọi trực tiếp `_dispatch_signal_once()` để thử lại nên bỏ qua checkpoint. Hãy lưu thời điểm retry từ `retry_after` và sử dụng hàng chờ có giới hạn, được xử lý độc lập với checkpoint nến. Thêm test qua luồng poll hoặc scheduler để kiểm tra không gửi sớm và gửi lại khi đã hết hạn chờ.
+- [engine.py:3985–4019, 8495–8508, 8532–8547, 8574–8588] **WP-DISCORD — Hai đường gửi lại có thể vi phạm `retry_after`.** Probe qua `_process_asset_close()` với HTTP giả lập trả `429` và `retry_after=65` cho thấy sau một lần ghi tracker thất bại, checkpoint giữ nguyên và cùng cảnh báo được gửi lại ở giây 30. Đường replay theo nến bỏ qua hạn đã lưu trong `_deferred_retries`. Ở ca khác, ba phản hồi `429` với `retry_after=20` đến ở giây 0, 20 và 40. Lần gửi kế tiếp diễn ra ở giây 45 vì `send()` bỏ mất hạn của phản hồi cuối khi hết lượt thử nội bộ. Hãy giữ thời điểm gửi sớm nhất cho mọi phản hồi `429` kết thúc lượt gửi và kiểm tra hạn tại điểm gửi chung cho cả replay theo nến và hàng chờ. Thêm hai ca hồi quy qua luồng poll để kiểm tra số request trước và sau hạn.
+
+- [engine.py:8465–8475, 8642, 8745, 8933–8964, 9044–9058; test_engine.py:6544–6604] **WP-DISCORD — Cảnh báo đến hạn vẫn chờ poll nến tiếp theo.** Luồng chạy thật chỉ xả hàng chờ sau khi hoàn thành fetch nến. Với cấu hình mặc định và đồng hồ tại thứ Bảy 21/11/2026 lúc 12:00:35 UTC, lịch của các tài sản đang bật cho thấy lần poll sớm nhất còn 3.570 giây. Cảnh báo có `retry_after=65` vì thế có thể bị trễ thêm ít nhất 3.505 giây sau hạn chờ. Test vòng 18 gọi trực tiếp `_flush_deferred_retries()` ở giây 70 nên không đi qua lịch chạy này. Hãy cho tác vụ retry của notifier tự thức theo mốc đến hạn, độc lập với fetch nến, và quản lý tác vụ đó trong vòng đời `run()`. Thêm ca kiểm thử có đồng hồ giả chạy qua tác vụ retry khi toàn bộ scheduler nến đang ngủ.
 
 ## Minor
 
-0 mục.
+- [engine.py:7754, 8744–8771] `_advice_refresh_streams` được khởi tạo nhưng không có nơi đọc hoặc ghi sau đó. Hãy xóa trường này vì `refresh_tfs` đã quản lý việc tính lại advice trong mỗi lượt poll.
 
 ## Đã xác minh (lệnh đã chạy, kết quả)
 
-- `git diff 09f0ab8..HEAD --check` thoát mã 0. `git status --porcelain` trước khi ghi audit cho thấy ba thay đổi cục bộ có sẵn ở `PROJECT_ARCHITECTURE.md`, `handoff/TASK.md` và `scripts/run_loop.sh`. Ba tệp này nằm ngoài diff commit.
-- Chạy `python -B` với `pytest -q -p no:cacheprovider` trên hai nhóm đã chọn. Nhóm chạy trực tiếp có **16 passed**. Nhóm dùng SQLite trong RAM có **11 passed**, gồm cả 3 ca vòng 17 và các ca MTF, fill/SL/expiry, Discord HTTP giả lập và so sánh Q1. Môi trường dùng Python 3.12.9, aiohttp 3.13.3 và pytest 8.2.2. Chưa xác minh độc lập kết quả **165 passed** trong REPORT vì bộ đầy đủ ghi fixture SQLite và tệp cấu hình thử nghiệm ra đĩa.
-- Hai probe qua `_process_asset_close()` xác nhận kết quả ở mục Major với nến UTC và HTTP mock. Các phép thử chạy từ thư mục con không có `.env` và không gọi API production.
-- `compile()` trong bộ nhớ đạt cho cả 8 tệp Python được Git theo dõi. Không có Ruff hoặc Flake8 trong môi trường. Repo chạy Python trực tiếp và không có bước build riêng.
+- `git diff --check 09f0ab8..HEAD` thoát mã 0. `git status --porcelain` trước khi ghi audit ghi nhận các thay đổi cục bộ có sẵn tại `PROJECT_ARCHITECTURE.md`, `handoff/TASK.md` và `scripts/run_loop.sh`. Các file này nằm ngoài diff commit. Lịch sử Git xác nhận các thay đổi của `handoff/AUDIT.md` trong phạm vi review thuộc các commit Auditor.
+- Chạy hai tệp test bằng `python -B` và `pytest -q` với cache tắt, SQLite trong RAM và bộ lọc bỏ qua các ca cần ghi file. Kết quả **153 passed, 14 deselected in 22.80s**, gồm cả hai ca vòng 18. Kết quả **167 passed** của REPORT chưa được xác minh độc lập vì 14 ca còn lại dùng file fixture hoặc log trên đĩa.
+- Hai probe HTTP giả lập qua `_process_asset_close()` xác nhận các mốc gửi sớm. Probe lịch UTC qua `_next_asset_schedule()` xác nhận lần poll sớm nhất sau 3.570 giây. Các probe chạy với dữ liệu giả lập, không gọi API production hoặc đọc `.env`.
+- `compile()` trong bộ nhớ đạt cho cả 8 tệp Python được Git theo dõi. Môi trường không có Ruff hoặc Flake8. Repo không có bước build riêng.
