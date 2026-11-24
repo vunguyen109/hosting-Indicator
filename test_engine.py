@@ -8382,6 +8382,128 @@ class TestRound25AuditFixes(unittest.TestCase):
             )
 
 
+class TestRound26AuditFixes(unittest.TestCase):
+    """Regression suite for Round 25 Audit finding (1 Major)."""
+
+    def test_round26_major_partial_reload_then_empty_poll_then_recovery_closes_bar3_sl(self):
+        """Partial history up to bar #2 during reload advances checkpoint only to #2 (not #351), waits across empty poll, then closes bar #3 SL upon recovery."""
+        import sqlite3 as _sqlite3
+        from engine import IndicatorOrchestrator, SignalOutcomeTracker, TradeAdvice, CONFIG, _is_xau_weekend_closed_close_ts
+
+        # Build 60 warmup + 351 XAU 1h session-valid candles; bar #2 hits SL temporarily (DB fail), bar #3 ALSO hits SL=95 (low=94)
+        t_start = 1700006400
+        xau_bars = []
+        cur = t_start
+        while len(xau_bars) < 411:
+            if not _is_xau_weekend_closed_close_ts(cur, tf_sec=3600):
+                idx_post = len(xau_bars) - 59
+                if idx_post == 2:
+                    # Bar #2 has SQLite write failure at init, low=94
+                    xau_bars.append(Candle(ts=cur, open=100.5, high=101.0, low=94.0, close=94.5))
+                elif idx_post == 3:
+                    # Bar #3 (SL=95, low=94) should close SL if bar #2 were recovered or stays open if bar #2 saved open track
+                    xau_bars.append(Candle(ts=cur, open=99.0, high=101.0, low=94.0, close=94.5))
+                elif idx_post >= 1:
+                    xau_bars.append(Candle(ts=cur, open=100.0, high=102.0, low=96.0, close=101.0))
+                else:
+                    xau_bars.append(Candle(ts=cur, open=100.0, high=101.0, low=99.0, close=100.0))
+            cur += 3600
+
+        t_signal = int(xau_bars[59].ts)
+        t_bar2 = int(xau_bars[61].ts)
+        t_bar3 = int(xau_bars[62].ts)
+        t_last = int(xau_bars[-1].ts)
+        # Make bar #2 NOT close SL on reload (simulate non-SL save error at #2 or bar #2 safe with low=96 after init fail)
+        bars_recovery = list(xau_bars)
+        bars_recovery[61] = Candle(ts=t_bar2, open=100.5, high=101.0, low=96.0, close=99.0)
+
+        async def _run():
+            orig_assets = CONFIG["assets"]
+            orig_sleep = asyncio.sleep
+            with tempfile.TemporaryDirectory() as tmp_dir:
+                try:
+                    CONFIG["assets"] = {"XAU": {**orig_assets["XAU"], "timeframes": ["1h"]}}
+
+                    async def _no_sleep(_):
+                        return None
+
+                    asyncio.sleep = _no_sleep
+
+                    db_path = os.path.join(tmp_dir, "r26_m1.db")
+                    adv = TradeAdvice(
+                        action="BUY", confidence="Cao", confidence_score=4, entry_type="now",
+                        entry_price=100.0, stop_loss=95.0, take_profit_1=110.0, take_profit_2=115.0,
+                        tp_levels=[{"price": 110.0, "pct": 0.5, "label": "TP1"}, {"price": 115.0, "pct": 0.5, "label": "TP2"}],
+                    )
+                    seed_tr = SignalOutcomeTracker(db_path=db_path)
+                    seed_tr.maybe_create_track("XAU", "1h", adv, candle_ts=t_signal)
+
+                    orch = IndicatorOrchestrator()
+                    orch.outcome_tracker = SignalOutcomeTracker(db_path=db_path)
+                    orig_finish = orch.outcome_tracker._finish_track
+                    fail_once = {"flag": True}
+
+                    def _flaky_finish(track):
+                        if fail_once["flag"] and int(track.closed_at_ts or 0) == t_bar2:
+                            fail_once["flag"] = False
+                            return False
+                        return orig_finish(track)
+
+                    orch.outcome_tracker._finish_track = _flaky_finish
+
+                    # Mode 1 ("init"): full history -> init fills bar #1, fails SQLite at bar #2 (low=94), buffer has #52..#351
+                    mode = {"val": "init"}
+
+                    async def _fetch(asset, cfg, tf, limit=300, observed_at_utc=None, start_ts_utc=None):
+                        if mode["val"] == "init":
+                            return xau_bars if start_ts_utc is not None else xau_bars[-limit:]
+                        if mode["val"] == "partial_to_bar2":
+                            # Partial history stops at bar #2 (non-SL bar #2 in recovery) -> processed up to #2!
+                            return [c for c in bars_recovery if int(c.ts) <= t_bar2]
+                        if mode["val"] == "empty":
+                            return []
+                        # Full recovery -> includes bar #3..#351
+                        return [c for c in bars_recovery if start_ts_utc is None or int(c.ts) >= int(start_ts_utc)]
+
+                    orch._fetch = _fetch
+                    orch._effective_observed_ts = lambda cfg, now_ts=None: t_last + 60
+                    await orch._init_buffers()
+
+                    self.assertIn("XAU_1h", orch.outcome_tracker._active_tracks)
+                    self.assertEqual(int(orch.outcome_tracker._active_tracks["XAU_1h"].last_evaluated_candle_ts), t_signal + 3600)
+
+                    # Step 2: Partial reload up to bar #2 -> processes bar #2 (stays open), checkpoint MUST stop at t_bar2 (NOT t_last #351!)
+                    mode["val"] = "partial_to_bar2"
+                    await orch.reload_asset_buffers(["XAU"])
+                    self.assertEqual(orch._last_processed_close_ts.get(("XAU", "1h")), t_bar2)
+                    self.assertIn("XAU_1h", orch.outcome_tracker._active_tracks)
+
+                    # Step 3: Empty poll -> must NOT advance past gap or expire at bar #122!
+                    mode["val"] = "empty"
+                    await orch._process("XAU", "1h")
+                    self.assertEqual(orch._last_processed_close_ts.get(("XAU", "1h")), t_bar2)
+                    self.assertIn("XAU_1h", orch.outcome_tracker._active_tracks)
+
+                    # Step 4: Full recovery -> processes bar #3 (low=94 <= SL=95) and closes closed_sl at exact t_bar3!
+                    mode["val"] = "full"
+                    await orch._process("XAU", "1h")
+                    self.assertNotIn("XAU_1h", orch.outcome_tracker._active_tracks)
+                    self.assertEqual(orch._last_processed_close_ts.get(("XAU", "1h")), t_last)
+
+                    conn = _sqlite3.connect(db_path)
+                    try:
+                        rows = conn.execute("SELECT status, closed_at_ts FROM signal_tracks").fetchall()
+                    finally:
+                        conn.close()
+                    self.assertEqual(rows, [("closed_sl", t_bar3)])
+                finally:
+                    CONFIG["assets"] = orig_assets
+                    asyncio.sleep = orig_sleep
+
+        asyncio.run(_run())
+
+
+
 
 
 

@@ -8409,25 +8409,50 @@ class IndicatorOrchestrator:
 
                 ind_snap = self._latest_indicators.get(a, {}).get(t)
                 create_err = False
-                if ind_snap and not has_empty_peer:
-                    last_c = buf_init.latest if buf_init else None
-                    dec_ts = int(last_c.ts) if last_c else None
+                last_confirmed_ts = int(full_bars[-1].ts) if full_bars else 0
+                buf_latest_ts = int(buf_init.latest.ts) if (buf_init and buf_init.latest) else 0
+                synced_to_tail = bool(full_bars and buf_init and buf_init.latest and last_confirmed_ts >= buf_latest_ts)
+                if ind_snap and not has_empty_peer and synced_to_tail:
+                    last_c = buf_init.latest
+                    dec_ts = int(last_c.ts)
                     self._compute_advice_for_asset(a, t, ind_snap, decision_ts_utc=dec_ts)
-                    if self.outcome_tracker and t in enabled_tfs and backfill_ok and full_bars:
+                    if self.outcome_tracker and t in enabled_tfs and backfill_ok:
                         init_adv = self._latest_advice.get(a, {}).get(t)
-                        if init_adv and last_c:
+                        if init_adv:
                             logger.info(f"[Tracker] Initial advice track evaluated for [{a} {t}]: {init_adv.action} ({init_adv.confidence})")
                             self.outcome_tracker.maybe_create_track(
                                 asset=a,
                                 timeframe=t,
                                 advice=init_adv,
-                                candle_ts=int(last_c.ts),
+                                candle_ts=dec_ts,
                             )
                             create_err = self.outcome_tracker._stream_create_status.get((a, t)) == "error"
                             if create_err:
-                                self._pending_advice_inserts[(a, t)] = (int(last_c.ts), init_adv)
+                                self._pending_advice_inserts[(a, t)] = (dec_ts, init_adv)
                 if buf_init and buf_init.latest and full_bars and backfill_ok and not create_err:
-                    self._last_processed_close_ts[(a, t)] = int(buf_init.latest.ts)
+                    self._last_processed_close_ts[(a, t)] = min(buf_latest_ts, last_confirmed_ts)
+
+    def _effective_stream_checkpoint(self, asset: str, tf: str, buf: Optional[CircularBuffer]) -> int:
+        """
+        Compute contiguous checkpoint anchor for (asset, tf), capping against active clean track's
+        SQLite checkpoint so stream checkpoint never skips past un-evaluated track bars.
+        """
+        stream_cp = int(self._last_processed_close_ts.get((asset, tf), 0))
+        active_tr = self.outcome_tracker._active_tracks.get(f"{asset}_{tf}") if self.outcome_tracker else None
+        if active_tr is not None:
+            if getattr(active_tr, "data_quality", "clean") == "suspect_tz":
+                return stream_cp
+            track_cp = int(
+                active_tr.last_evaluated_candle_ts
+                if active_tr.last_evaluated_candle_ts is not None
+                else active_tr.created_at_ts
+            )
+            if stream_cp == 0:
+                return min(int(buf.latest.ts), track_cp) if (buf and buf.latest) else track_cp
+            return min(stream_cp, track_cp)
+        if stream_cp == 0 and buf and buf.latest:
+            return int(buf.latest.ts)
+        return stream_cp
 
     async def reload_asset_buffers(self, asset_names: list[str]) -> None:
         """Fetch historical candles and compute indicators for specific assets in background."""
@@ -8448,19 +8473,7 @@ class IndicatorOrchestrator:
                 self._startup_history_cutoff_ts[(asset, tf)] = max(
                     self._startup_history_cutoff_ts.get((asset, tf), 0), int(obs_ts)
                 )
-                last_proc = self._last_processed_close_ts.get((asset, tf), 0)
-                if last_proc == 0:
-                    active_tr = self.outcome_tracker._active_tracks.get(f"{asset}_{tf}") if self.outcome_tracker else None
-                    if active_tr is not None:
-                        if getattr(active_tr, "data_quality", "clean") != "suspect_tz":
-                            track_cp = int(
-                                active_tr.last_evaluated_candle_ts
-                                if active_tr.last_evaluated_candle_ts is not None
-                                else active_tr.created_at_ts
-                            )
-                            last_proc = min(int(buf.latest.ts), track_cp) if buf.latest else track_cp
-                    elif buf.latest:
-                        last_proc = int(buf.latest.ts)
+                last_proc = self._effective_stream_checkpoint(asset, tf, buf)
                 candles = await self._fetch_from_checkpoint(asset, cfg, tf, obs_ts=obs_ts, min_limit=300)
                 merged_by_ts: dict[int, Candle] = {}
                 if len(buf) > 0:
@@ -8485,38 +8498,44 @@ class IndicatorOrchestrator:
                     self._latest_indicators.setdefault(asset, {})[tf] = ind
                     self._seed_rules_from_buffer(asset, tf, buf)
 
-            # Backfill active tracks & recompute advice for reloaded assets; only advance checkpoint on DB success
+            # Backfill active tracks & recompute advice for reloaded assets; checkpoint only up to confirmed contiguous tail
             enabled_tfs = CONFIG.get("TRACKER_ENABLED_TIMEFRAMES", ["1h", "4h"])
             asset_tfs = cfg["timeframes"]
             has_empty_peer = len(asset_tfs) > 1 and any(len(self._bufs.get(asset, {}).get(ptf, [])) == 0 for ptf in asset_tfs)
             for tf in asset_tfs:
                 rel_buf = self._bufs.get(asset, {}).get(tf)
-                full_bars = staged_to_push.get(tf, [])
+                full_bars = synced_staged.get(tf, [])
                 backfill_ok = True
                 if self.outcome_tracker and tf in enabled_tfs and full_bars:
                     self.outcome_tracker.backfill_active_tracks(asset, tf, full_bars)
                     backfill_ok = self.outcome_tracker.last_backfill_ok
                 ind_snap = self._latest_indicators.get(asset, {}).get(tf)
                 create_err = False
-                if ind_snap and not has_empty_peer and full_bars:
-                    rel_last = rel_buf.latest if rel_buf else None
-                    dec_ts = int(rel_last.ts) if rel_last else None
+                last_confirmed_ts = int(full_bars[-1].ts) if full_bars else 0
+                buf_latest_ts = int(rel_buf.latest.ts) if (rel_buf and rel_buf.latest) else 0
+                synced_to_tail = bool(full_bars and rel_buf and rel_buf.latest and last_confirmed_ts >= buf_latest_ts)
+                if ind_snap and not has_empty_peer and synced_to_tail:
+                    rel_last = rel_buf.latest
+                    dec_ts = int(rel_last.ts)
                     self._compute_advice_for_asset(asset, tf, ind_snap, decision_ts_utc=dec_ts)
                     if self.outcome_tracker and tf in enabled_tfs and backfill_ok:
                         rel_adv = self._latest_advice.get(asset, {}).get(tf)
-                        if rel_adv and rel_last:
+                        if rel_adv:
                             logger.info(f"[Tracker] Reload advice track evaluated for [{asset} {tf}]: {rel_adv.action} ({rel_adv.confidence})")
                             self.outcome_tracker.maybe_create_track(
                                 asset=asset,
                                 timeframe=tf,
                                 advice=rel_adv,
-                                candle_ts=int(rel_last.ts),
+                                candle_ts=dec_ts,
                             )
                             create_err = self.outcome_tracker._stream_create_status.get((asset, tf)) == "error"
                             if create_err:
-                                self._pending_advice_inserts[(asset, tf)] = (int(rel_last.ts), rel_adv)
+                                self._pending_advice_inserts[(asset, tf)] = (dec_ts, rel_adv)
                 if rel_buf and rel_buf.latest and full_bars and backfill_ok and not create_err:
-                    self._last_processed_close_ts[(asset, tf)] = int(rel_buf.latest.ts)
+                    prev_cp = int(self._last_processed_close_ts.get((asset, tf), 0))
+                    confirmed_cp = min(buf_latest_ts, last_confirmed_ts)
+                    if confirmed_cp > prev_cp:
+                        self._last_processed_close_ts[(asset, tf)] = confirmed_cp
 
     # --------------------------------------------------------------- fetching
     async def _fetch(
@@ -9137,19 +9156,7 @@ class IndicatorOrchestrator:
                 buf = CircularBuffer(CONFIG["buffer_size"], asset, tf)
                 self._bufs[asset][tf] = buf
 
-            last_proc = self._last_processed_close_ts.get((asset, tf), 0)
-            if last_proc == 0:
-                active_tr = self.outcome_tracker._active_tracks.get(f"{asset}_{tf}") if self.outcome_tracker else None
-                if active_tr is not None:
-                    if getattr(active_tr, "data_quality", "clean") != "suspect_tz":
-                        track_cp = int(
-                            active_tr.last_evaluated_candle_ts
-                            if active_tr.last_evaluated_candle_ts is not None
-                            else active_tr.created_at_ts
-                        )
-                        last_proc = min(int(buf.latest.ts), track_cp) if buf.latest else track_cp
-                elif buf.latest:
-                    last_proc = int(buf.latest.ts)
+            last_proc = self._effective_stream_checkpoint(asset, tf, buf)
             prev_last_proc_map[tf] = last_proc
 
             merged_by_ts: dict[int, Candle] = {}
