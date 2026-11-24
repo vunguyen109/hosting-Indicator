@@ -3,7 +3,7 @@ VERDICT: CHANGES_REQUESTED
 
 ## Tóm tắt
 
-Đã đối chiếu TASK và REPORT vòng 25 với diff `09f0ab8..1039768`. Ba ca hồi quy vòng 25 đều đạt trong lượt kiểm tra chỉ đọc. Còn một lỗi D1/D2 khi nguồn trả về một phần lịch sử trong lúc nạp lại cấu hình. Lỗi làm tracker ghi sai kết quả lệnh vào SQLite.
+Đã đối chiếu TASK và REPORT vòng 26 với diff `09f0ab8..22dbd3b`. Ca hồi quy của vòng 26 xác nhận checkpoint dừng ở nến #2 khi nguồn chỉ trả đến nến đó, giữ track qua lượt poll rỗng và đóng SL đúng ở nến #3 khi dữ liệu phục hồi. Còn hai lỗi khiến cùng dữ liệu nến cho kết quả tracker khác nhau giữa xử lý đang chạy và khôi phục sau restart.
 
 ## Blocker (bắt buộc sửa)
 
@@ -11,7 +11,9 @@ VERDICT: CHANGES_REQUESTED
 
 ## Major
 
-- [engine.py:8473–8519, 9140–9167, 9300–9303] **D1/D2 — Reload có thể đẩy checkpoint qua khoảng trống và bỏ sót nến chạm SL.** Với BUY XAU `1h` và 351 nến sau tín hiệu, lỗi ghi SQLite một lần ở nến #2 để lại checkpoint track ở #1 trong khi buffer giữ #52–#351. Reload khi nguồn chỉ trả được lịch sử đến #2 sẽ phát lại thành công nến #2. Vì `full_bars` có dữ liệu và `backfill_ok` là true, `reload_asset_buffers()` lấy `rel_buf.latest.ts` làm checkpoint luồng và nhảy thẳng đến #351 dù nến #3–#51 chưa được đánh giá. Khi nguồn trả rỗng ở poll kế tiếp, bộ lọc dùng #351 làm mốc và đưa các nến #52–#351 vào nhánh backfill. Tracker ghi `expired` ở nến #122 và giữ kết quả đó ngay cả khi nguồn phục hồi. Trong ca đối chứng với nguồn trả đủ ngay sau lần lỗi ghi, cùng track đóng `closed_sl` ở #3 (low 94, SL 95). → Giới hạn checkpoint luồng và việc tạo track theo nến cuối của đoạn liên tục đã xác minh và xử lý thành công. Khi backfill một track có checkpoint cũ hơn luồng, kiểm tra tính liên tục từ checkpoint riêng của track. Bổ sung hồi quy theo chuỗi tải một phần → poll rỗng → nguồn phục hồi và xác nhận track chờ nến #3 rồi đóng `closed_sl` đúng tại nến đó.
+- [engine.py:8382–8408, 8490–8512, 9214–9252, 9321–9324, 9376–9385] **D1/D2 — Reload và poll trì hoãn đóng SL của track đang mở vì thiếu nến khung kia.** Tái hiện với BUY XAU `1h` đã khớp ở 100, SL 95. Nến `1h` đóng tại `1700020800` có low 94 và đã qua thời gian settle. Nguồn `4h` chưa trả nến cùng mốc. `reload_asset_buffers()` lấy `synced_staged` để backfill nên nến `1h` đã bị cắt. Lượt poll đồng đóng tiếp theo cũng bỏ qua đánh giá nến đó và SQLite giữ track `open` với checkpoint `1700017200`. Khởi động lại với cùng SQLite và dữ liệu nguồn ghi `closed_sl` ngay tại `1700020800` vì `_init_buffers()` backfill từ lịch sử liên tục của riêng `1h` trong `staged_to_push` dù nến đó đã bị cắt khỏi buffer dùng cho MTF. → Áp dụng cùng trình tự đánh giá SL/TP/expiry theo nến của từng khung cho track đã khớp trên cả ba luồng. Giữ điều kiện chờ hai khung cho advice, tạo track mới và checkpoint quyết định. Thêm ca hồi quy đối chiếu trạng thái SQLite sau reload, poll và restart khi `4h` đến muộn.
+
+- [engine.py:2983–3016, 2901–2915, 9371–9382] **D4 — Tracker có thể dùng advice lúc đóng nến để hủy lệnh limit đã khớp ở giá mở cửa.** Khi gọi trực tiếp `process_closed_candle()` cho BUY limit ở 100, SL 95, với nến mở 99, low 94, đóng 94.5 và advice có trạng thái `invalidated` tính từ giá đóng, SQLite ghi `invalidated` với `actual_entry=NULL`. Backfill cùng nến sau restart ghi `closed_sl` với `actual_entry=99`. Nhánh hủy chạy trước điều kiện khớp theo OHLC, khiến lệnh đã khớp bị loại khỏi mẫu thống kê đóng lệnh. Ca này đã xác minh ở giao diện tracker khi truyền rõ advice `invalidated`. → Áp dụng khớp và xử lý SL/TP của nến trước khi dùng advice tại close để hủy phần lệnh vẫn chờ. Bổ sung hồi quy cho limit BUY/SELL khớp tại open và ca advice `invalidated` khi nến chưa chạm entry.
 
 ## Minor
 
@@ -19,7 +21,6 @@ VERDICT: CHANGES_REQUESTED
 
 ## Đã xác minh (lệnh đã chạy, kết quả)
 
-- `git diff 09f0ab8..HEAD`, `git diff HEAD~1..HEAD -- engine.py` và `git diff --check 09f0ab8..HEAD`. Kiểm tra whitespace đạt. Các thay đổi cục bộ có sẵn ở `PROJECT_ARCHITECTURE.md`, `handoff/TASK.md` và `scripts/run_loop.sh` nằm ngoài phạm vi diff commit.
-- Chạy `pytest -q --capture=sys -p no:cacheprovider -p no:logging test_engine.py test_x5dca_simulation.py` qua `python -B` với SQLite trong RAM, chặn ghi tệp và chặn đọc `.env` của dự án. Kết quả **175 passed, 16 skipped in 20.55s**. Các ca bỏ qua cần ghi đĩa. Lượt lọc `TestRound24AuditFixes or TestRound25AuditFixes` đạt **7 passed, 176 deselected in 0.33s**. Chưa xác minh đủ 191 ca trên cấu hình lưu đĩa như REPORT. Môi trường audit dùng `aiohttp 3.13.3`, còn `requirements.txt` ghim `3.9.5`.
-- Tái hiện Major và chạy ca đối chứng bằng SQLite trong RAM và nguồn nến giả lập. Chạy lại fixture Q1 độc lập và xác nhận số liệu cả bốn hàng khớp REPORT.
-- Biên dịch cú pháp trong bộ nhớ thành công cho cả 8 tệp Python Git theo dõi.
+- `git diff 09f0ab8..HEAD`, `git show HEAD -- engine.py` và `git diff --check 09f0ab8..HEAD`. Kiểm tra whitespace đạt. Ba thay đổi cục bộ có sẵn ở `PROJECT_ARCHITECTURE.md`, `handoff/TASK.md` và `scripts/run_loop.sh` nằm ngoài diff commit.
+- Chạy `pytest -q --capture=sys -p no:cacheprovider -p no:logging test_engine.py test_x5dca_simulation.py` qua `python -B` với SQLite trong RAM, và chặn các thao tác ghi đĩa, đọc `.env` dự án, kết nối ra ngoài. Kết quả **175 passed, 17 skipped in 21.42s**. Các ca bỏ qua cần I/O tệp. Lượt lọc hồi quy vòng 24–26 và hai ca fill/invalidation đạt **10 passed, 182 deselected in 0.51s**. Môi trường audit có `aiohttp 3.13.3`, trong khi `requirements.txt` ghim `3.9.5`. Kết quả `192 passed` trong REPORT chưa được xác minh trên cấu hình lưu đĩa.
+- Chạy hai ca tái hiện độc lập với SQLite trong RAM và nguồn nến giả lập. Chạy lại fixture Q1 sáu nến và đối chiếu số liệu cả bốn hàng với REPORT. Biên dịch cú pháp trong bộ nhớ đạt cho cả tám tệp Python Git theo dõi.
