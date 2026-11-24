@@ -2952,6 +2952,30 @@ class SignalOutcomeTracker:
             else track.created_at_ts
         )
         if int(candle.ts) <= int(last_eval):
+            # If an unfilled limit track was already OHLC-evaluated without MTF advice while waiting
+            # for a delayed peer timeframe (backfill_active_tracks), apply close-bar advice invalidation
+            # once the synchronized poll arrives at that exact candle without double-counting bars.
+            signal_ts = int(track.signal_candle_ts if track.signal_candle_ts is not None else track.created_at_ts)
+            if (
+                int(candle.ts) == int(last_eval)
+                and int(candle.ts) > signal_ts
+                and track.status == TrackStatus.PENDING_ENTRY.value
+                and track.entry_type != "now"
+                and latest_advice is not None
+            ):
+                val = getattr(latest_advice, "validity", {})
+                val_status = val.get("status") if isinstance(val, dict) else str(val)
+                if val_status == AdviceValidityStatus.INVALIDATED.value:
+                    prev_state = dict(track.__dict__)
+                    track.status = TrackStatus.INVALIDATED.value
+                    track.closed_at_ts = int(candle.ts)
+                    track.result_note = "Khuyến nghị bị vô hiệu hóa trước khi giá khớp Entry."
+                    if not self._finish_track(track):
+                        track.__dict__.update(prev_state)
+                        self._last_write_failed = True
+                        self._stream_write_failed[(asset, timeframe)] = True
+                        return None
+                    return track
             return track
 
         # Snapshot pre-bar state so SQLite write failure rolls back cleanly without advancing checkpoint
@@ -8510,19 +8534,9 @@ class IndicatorOrchestrator:
                 raw_bars = staged_to_push.get(tf, [])
                 synced_bars = synced_staged.get(tf, [])
                 backfill_ok = True
-                if self.outcome_tracker and tf in enabled_tfs:
-                    if synced_bars:
-                        self.outcome_tracker.backfill_active_tracks(asset, tf, synced_bars)
-                        backfill_ok = self.outcome_tracker.last_backfill_ok
-                    active_tr = self.outcome_tracker._active_tracks.get(f"{asset}_{tf}")
-                    if (
-                        backfill_ok
-                        and active_tr is not None
-                        and active_tr.status in (TrackStatus.OPEN.value, TrackStatus.PARTIAL_TP1.value, TrackStatus.PARTIAL_TP2.value)
-                        and raw_bars
-                    ):
-                        self.outcome_tracker.backfill_active_tracks(asset, tf, raw_bars)
-                        backfill_ok = self.outcome_tracker.last_backfill_ok
+                if self.outcome_tracker and tf in enabled_tfs and raw_bars:
+                    self.outcome_tracker.backfill_active_tracks(asset, tf, raw_bars)
+                    backfill_ok = self.outcome_tracker.last_backfill_ok
                 ind_snap = self._latest_indicators.get(asset, {}).get(tf)
                 create_err = False
                 last_confirmed_ts = int(synced_bars[-1].ts) if synced_bars else 0
@@ -9421,19 +9435,16 @@ class IndicatorOrchestrator:
                 self._prune_retry_queue_for_stream(asset, tf, ts_step)
 
         # D1/D2: Even when a shared close bar is deferred waiting for a peer timeframe (blocked_ts / target_deferred / missing_co),
-        # evaluate SL/TP/expiry for any already-filled active track using its own verified contiguous candles without advancing
-        # the stream decision checkpoint (_last_processed_close_ts).
+        # apply the same single-timeframe OHLC replay/backfill to ALL saved active tracks (including PENDING_ENTRY, OPEN, PARTIAL_TP1/2)
+        # without advancing the MTF decision checkpoint (_last_processed_close_ts).
         if self.outcome_tracker:
             for tf in due_tfs:
                 if tf not in enabled_tfs or tf in db_halted_tfs:
                     continue
-                active_tr = self.outcome_tracker._active_tracks.get(f"{asset}_{tf}")
-                if (
-                    active_tr is not None
-                    and active_tr.status in (TrackStatus.OPEN.value, TrackStatus.PARTIAL_TP1.value, TrackStatus.PARTIAL_TP2.value)
-                    and raw_to_push_by_tf.get(tf)
-                ):
+                if f"{asset}_{tf}" in self.outcome_tracker._active_tracks and raw_to_push_by_tf.get(tf):
                     self.outcome_tracker.backfill_active_tracks(asset, tf, raw_to_push_by_tf[tf])
+                    if not self.outcome_tracker.last_backfill_ok:
+                        db_halted_tfs.add(tf)
 
         if refresh_tfs:
             # Corrected history on already-processed bars: republish advice for the changed streams AND their MTF peers
