@@ -1,31 +1,30 @@
-# REPORT (Executor — Round 24)
+# REPORT (Executor — Round 25)
 
 ## Đã làm
-Khắc phục toàn bộ **2 Major** và **2 Minor** trong `handoff/AUDIT.md` (Round 23 — 0 Blocker):
+Khắc phục toàn bộ **2 Major** và **2 Minor** trong `handoff/AUDIT.md` (Round 24 — 0 Blocker):
 
 ### Khắc phục Major
-1. **D1/D2 — Poll không bỏ sót nến chạm SL trong buffer sau lỗi ghi SQLite lúc khởi động (`engine.py`: `IndicatorOrchestrator._process_asset_close`, `reload_asset_buffers`)**:
-   - Hợp nhất toàn bộ nến đã xác nhận trong `buf._buf` với danh sách `candles` vừa fetch theo timestamp (nến từ nguồn ghi đè khi trùng timestamp) trước khi gọi `_filter_contiguous_candles()`. Nhờ đó, nếu `_init_buffers()` đã nạp `T+2h` vào buffer nhưng ghi SQLite bị lỗi và poll kế tiếp nguồn trả thiếu `T+2h` (`[T+1h, T+3h, T+4h]`), `T+2h` vẫn có mặt trong lưới liên tục.
-   - Khi `_last_processed_close_ts` đang là `0` và stream đang có track `"clean"` trong `outcome_tracker._active_tracks`, neo `last_proc` bằng `min(buf.latest.ts, track_cp)` (thay vì nhảy theo `buf.latest.ts` vượt checkpoint thực của track), đồng thời giữ nguyên `last_proc = 0` cho track `"suspect_tz"` để luồng quarantine lịch sử lệch múi giờ vẫn hoạt động bình thường.
-   - Ở nhánh `if not new_closed:`, `backfill_active_tracks()` chỉ đánh giá `to_push` đã kiểm tra liên tục và kiểm tra `last_backfill_ok` trước khi coi bước xử lý hoàn tất.
-   - Test mới: `TestRound24AuditFixes.test_round24_major1_startup_backfill_sqlite_error_then_poll_missing_sl_candle_recovers_from_buffer` — tái hiện track BUY BTC `1h` tại `T`, fail SQLite tại `T+2h (low=94, SL=95)`, poll kế tiếp thiếu `T+2h` vẫn hợp nhất từ buffer và đóng đúng `closed_sl` tại `T+2h`.
-2. **Q1 — Chạy lại chính xác 4 hàng so sánh trên cùng fixture 6 nến `1h` và 2 lệnh BUY market (`engine.py`: `compare_tp_sl_geometries`; `test_engine.py`: `TestRound24AuditFixes.test_round24_major2_q1_four_rows_including_live_decide_match_exact_metrics`)**:
-   - Bổ sung hỗ trợ `"mode": "live_decide"` ngay trong `compare_tp_sl_geometries()` để chạy trực tiếp công thức TP/SL của `ConfluenceDecisionEngine.decide()` qua cùng `SignalOutcomeTracker` trên cùng fixture 6 nến (`1700000000 .. 1700018000`) và 2 lệnh BUY `entry_type="now"` (`entry[0]=100.0`, `entry[1]=101.0`, `ATR=2.0`):
-     - Lệnh 1 (`entry=100.0`): `SL=97.0`, `TP1=101.0 (40%) / TP2=101.5 (35%) / TP3=102.0 (25%)` -> nến index 2 (`high=109, low=94`) `ambiguous` (`raw=-0.47R`, `conservative=-1.00R`, `optimistic=+0.45R`).
-     - Lệnh 2 (`entry=101.0`): `SL=98.0`, `TP1=102.01 (40%) / TP2=102.515 (35%) / TP3=103.02 (25%)` -> nến fill index 4 (`high=102.0 < TP1 102.01`) chưa chạm TP1, sau đó gap-through-SL ở nến index 5 (`open=94.0, close=94.5`) -> `closed_sl` với `RealizedR=-2.33R`.
-   - Lệnh tự kiểm lại 4 hàng: `python -m pytest test_engine.py -k test_round24_major2_q1_four_rows_including_live_decide_match_exact_metrics -q` (hoặc gọi `compare_tp_sl_geometries(candles_q1, entries_q1, geometries=[..., {"name": "live_default_40_35_25", "mode": "live_decide"}])`).
+1. **D1/D2 — Poll không kẹt vô hạn khi nến lịch sử cần đánh giá đã rơi khỏi cửa sổ buffer 300 nến (`engine.py`: `IndicatorOrchestrator._process_asset_close`)**:
+   - Trong Step 2 của `_process_asset_close()`, khi `ind_next is None` (ví dụ nến backfill #2..#51 cũ hơn nến đầu tiên của `CircularBuffer(300)` tại #52), vòng lặp không còn `halted_tfs.add(tf); continue` bỏ qua tracker.
+   - Thay vào đó, vẫn chạy `outcome_tracker.process_closed_candle(..., latest_advice=adv_next)` (`adv_next=None`) tuần tự theo `ts_step`, kiểm tra `_stream_write_failed` để đảm bảo rollback an toàn nếu DB lỗi, và tiến `_last_processed_close_ts` sau khi SQLite lưu thành công; chỉ bỏ qua tạo track mới (`maybe_create_track`) khi `adv_next is None`.
+   - Test mới: `TestRound25AuditFixes.test_round25_major1_351_bars_beyond_buffer_recovers_sl_at_bar2_after_startup_sqlite_error` — mô phỏng track BUY BTC `1h` với `351` nến sau tín hiệu (`buf` giữ `#52..#351`), làm lỗi ghi SQLite tại nến `#2 (low=94, SL=95)` khi khởi động, xác nhận poll kế tiếp đánh giá tuần tự qua `#2..#351` và đóng `closed_sl` tại đúng nến `#2`.
+2. **D1/D2 — Nạp lại cấu hình không fallback sang buffer thô vượt kiểm tra liên tục khi nguồn tạm trả rỗng (`engine.py`: `IndicatorOrchestrator._init_buffers`, `reload_asset_buffers`)**:
+   - Dùng trực tiếp `staged_to_push.get((a, t), [])` trong `_init_buffers()` và `staged_to_push.get(tf, [])` trong `reload_asset_buffers()` (bỏ nhánh fallback `or list(buf._buf)` khi `_filter_contiguous_candles` cố tình trả `[]` do thiếu nến kế tiếp từ checkpoint).
+   - Chỉ chạy tạo track mới và chỉ tiến `_last_processed_close_ts` khi `bool(full_bars)` là `True`, `backfill_ok` là `True` và `not create_err`.
+   - Test mới: `TestRound25AuditFixes.test_round25_major2_xau_reload_empty_fetch_does_not_skip_bar2_sl_with_351_bars` — XAU `1h` với `351` nến sau tín hiệu, lỗi ghi SQLite tại nến `#2 (low=94, SL=95)`, `reload_asset_buffers(["XAU"])` khi nguồn trả `[]` giữ nguyên checkpoint và track; khi nguồn phục hồi, reload tiếp theo đóng đúng `closed_sl` tại nến `#2`.
 
 ### Khắc phục Minor
-1. **WP-DISCORD — Tính cooldown/dedup và timestamp `alert_history` từ lúc gửi thành công (`engine.py`: `DiscordNotifier.dispatch_signal`)**:
-   - Cập nhật `sent_ts = time.time()` sau khi `await self.send(sig.message)` hoàn tất, dùng `sent_ts` cho `_last_sent_by_key`, `_last_sent_by_stream` và `alert_history["ts"]`.
-   - Test mới: `TestRound24AuditFixes.test_round24_minor1_cooldown_and_dedup_start_from_delivery_success_ts`.
-2. **WP-DISCORD — Tách Future đánh thức đổi URL khỏi `CancelledError` (`engine.py`: `DiscordNotifier._sleep_until_or_url_change`, `_wake_url_change_waiters`)**:
-   - `_sleep_until_or_url_change()` chờ `wake_fut` (`Future`) riêng được resolve bằng `set_result(True)` khi đổi URL thay vì cancel `sleep_task` qua cờ, nên việc gọi `send_task.cancel()` trong cùng lượt event loop luôn ném `CancelledError` đúng chuẩn và không POST nhầm sang URL mới.
-   - Test mới: `TestRound24AuditFixes.test_round24_minor2_url_switch_and_cancel_in_same_turn_propagates_cancellation`.
+1. **Q1 — Đảm bảo cùng mô hình `entry_type='now'` trên tất cả các hàng trong `compare_tp_sl_geometries()` (`engine.py`: `compare_tp_sl_geometries`)**:
+   - Ghi rõ trong docstring rằng `mode='live_decide'` chỉ hỗ trợ `entry_type='now'` và raise `ValueError` nếu fixture có `entry_type != 'now'` (như `wait_pullback`).
+   - Test mới: `TestRound25AuditFixes.test_round25_minor1_live_decide_rejects_pullback_fixture_to_enforce_identical_entry_model`.
+2. **Q1 — Diễn giải chính xác kết quả từng lệnh của hàng đối chứng live (`handoff/REPORT.md`, `test_engine.py`)**:
+   - Hàng `live_default_40_35_25` chạy 2 lệnh BUY market (`entry[0]=100.0`, `entry[1]=101.0`, `ATR=2.0`) trên fixture 6 nến `1h`:
+     - Lệnh 1 (`entry=100.0`): `SL=97.0`, `TP1=101.0 (40%) / TP2=101.5 (35%) / TP3=102.0 (25%)` -> chốt 40% tại `TP1=101.0` ở nến fill index 1 (`high=101.0`), sau đó nến index 2 (`high=109.0, low=94.0`) chạm đồng thời `SL` và `TP2/TP3` -> `status='ambiguous'` (`realized_r = conservative_r = -0.4667R`, `optimistic_r = +0.475R`; bị loại khỏi mẫu `raw`).
+     - Lệnh 2 (`entry=101.0`): `SL=98.0`, `TP1=102.01 (40%) / TP2=102.515 (35%) / TP3=103.02 (25%)` -> nến fill index 4 (`high=102.0 < 102.01`) chưa chạm TP1, sau đó gap-through-SL ở nến index 5 (`open=94.0, close=94.5`) -> `status='closed_sl'` (`RealizedR=-2.33R`).
 
 ### Bảng số liệu Q1 (Fixture UTC 6 nến `1h`, 2 lệnh BUY market: `entry[0]=100.0`, `entry[1]=101.0`, `ATR=2.0`, `leverage=5`)
 - Chính sách đóng cuối fixture đồng nhất: mark-to-market theo `close` của nến cuối với `status='expired'`.
-- Cả 4 hàng được tính bởi chính `compare_tp_sl_geometries()` với cùng tập clean chung `paired_clean_sample_count=1` (lệnh 2; lệnh 1 đều `ambiguous` ở cả 4 cấu hình).
+- Cả 4 hàng được tính bởi `compare_tp_sl_geometries()` với cùng tập clean chung `paired_clean_sample_count=1` (lệnh 2; lệnh 1 đều `ambiguous` ở cả 4 cấu hình).
 
   | Hình học | `closed_count` (`bounds`) | `raw_sample_count` (`paired_clean`) | `ambiguous_count` (`rate%`) | `raw_expectancy_r` | `paired_clean_expectancy_r` | `conservative_expectancy_r` | `optimistic_expectancy_r` | `conservative_win_rate` | `optimistic_win_rate` |
   | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
@@ -42,10 +41,9 @@ Khắc phục toàn bộ **2 Major** và **2 Minor** trong `handoff/AUDIT.md` (R
 *(Các file `PROJECT_ARCHITECTURE.md`, `handoff/TASK.md`, `scripts/run_loop.sh` có thay đổi cục bộ sẵn trong working tree trước Round 1; Executor không chạm và không stage các file này).*
 
 ## Cách kiểm tra / lệnh đã chạy và kết quả
-1. **`python -m pytest test_engine.py -k "TestRound24AuditFixes or TestRound19AuditFixes or TestRound23AuditFixes" -q`**: **`10 passed, 170 deselected in 1.42s`**.
-2. **`python -m pytest test_engine.py -k "TestRound9AuditFixes or TestRound24AuditFixes" -q`**: **`8 passed, 172 deselected in 2.14s`**.
-3. **`python -m pytest -q`**: **`188 passed in 50.11s`** (0 failed, 0 skipped, gồm `TestRound2AuditFixes` .. `TestRound24AuditFixes`).
-4. **`git diff --check -- engine.py test_engine.py`**: thoát mã `0`.
+1. **`python -m pytest test_engine.py -k TestRound25AuditFixes -q`**: **`3 passed, 180 deselected in 1.16s`**.
+2. **`python -m pytest -q`**: **`191 passed in 53.65s`** (0 failed, 0 skipped, gồm `TestRound2AuditFixes` .. `TestRound25AuditFixes`).
+3. **`git diff --check -- engine.py test_engine.py`**: thoát mã `0`.
 
 ## Chưa làm / hạn chế / chưa test
 - Chưa gọi live tới Discord Webhook thật hoặc API TwelveData/Binance production (đã kiểm thử bằng mock async, đồng hồ giả, HTTP giả lập và SQLite thực).

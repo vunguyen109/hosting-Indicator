@@ -4259,7 +4259,8 @@ def compare_tp_sl_geometries(
       - atr (float)
     Each geometry in `geometries` specifies:
       - name (str), sl_atr (float), tp1_atr (float), tp2_atr (float),
-        optional tp1_close_pct (float, default 0.5), tp2_close_pct (float, default 0.5)
+        optional tp1_close_pct (float, default 0.5), tp2_close_pct (float, default 0.5),
+        or mode='live_decide' (supports entry_type='now' only; raises ValueError for pullback fixtures).
     """
     if geometries is None:
         geometries = [
@@ -4297,6 +4298,11 @@ def compare_tp_sl_geometries(
                 atr_val = float(spec["atr"])
                 sim_asset = f"SIM_{idx}"
                 if cde_live is not None:
+                    req_entry_type = spec.get("entry_type", "now")
+                    if req_entry_type != "now":
+                        raise ValueError(
+                            f"compare_tp_sl_geometries mode='live_decide' only supports entry_type='now', got {req_entry_type!r}."
+                        )
                     snap = {
                         "asset": sim_asset,
                         "timeframe": timeframe,
@@ -8395,7 +8401,7 @@ class IndicatorOrchestrator:
             has_empty_peer = len(asset_tfs) > 1 and any(len(self._bufs.get(a, {}).get(ptf, [])) == 0 for ptf in asset_tfs)
             for t in asset_tfs:
                 buf_init = self._bufs.get(a, {}).get(t)
-                full_bars = staged_to_push.get((a, t)) or (list(buf_init._buf) if buf_init else [])
+                full_bars = staged_to_push.get((a, t), [])
                 backfill_ok = True
                 if self.outcome_tracker and t in enabled_tfs and full_bars:
                     self.outcome_tracker.backfill_active_tracks(a, t, full_bars)
@@ -8407,7 +8413,7 @@ class IndicatorOrchestrator:
                     last_c = buf_init.latest if buf_init else None
                     dec_ts = int(last_c.ts) if last_c else None
                     self._compute_advice_for_asset(a, t, ind_snap, decision_ts_utc=dec_ts)
-                    if self.outcome_tracker and t in enabled_tfs and backfill_ok:
+                    if self.outcome_tracker and t in enabled_tfs and backfill_ok and full_bars:
                         init_adv = self._latest_advice.get(a, {}).get(t)
                         if init_adv and last_c:
                             logger.info(f"[Tracker] Initial advice track evaluated for [{a} {t}]: {init_adv.action} ({init_adv.confidence})")
@@ -8420,7 +8426,7 @@ class IndicatorOrchestrator:
                             create_err = self.outcome_tracker._stream_create_status.get((a, t)) == "error"
                             if create_err:
                                 self._pending_advice_inserts[(a, t)] = (int(last_c.ts), init_adv)
-                if buf_init and buf_init.latest and backfill_ok and not create_err:
+                if buf_init and buf_init.latest and full_bars and backfill_ok and not create_err:
                     self._last_processed_close_ts[(a, t)] = int(buf_init.latest.ts)
 
     async def reload_asset_buffers(self, asset_names: list[str]) -> None:
@@ -8485,14 +8491,14 @@ class IndicatorOrchestrator:
             has_empty_peer = len(asset_tfs) > 1 and any(len(self._bufs.get(asset, {}).get(ptf, [])) == 0 for ptf in asset_tfs)
             for tf in asset_tfs:
                 rel_buf = self._bufs.get(asset, {}).get(tf)
-                full_bars = staged_to_push.get(tf) or (list(rel_buf._buf) if rel_buf else [])
+                full_bars = staged_to_push.get(tf, [])
                 backfill_ok = True
                 if self.outcome_tracker and tf in enabled_tfs and full_bars:
                     self.outcome_tracker.backfill_active_tracks(asset, tf, full_bars)
                     backfill_ok = self.outcome_tracker.last_backfill_ok
                 ind_snap = self._latest_indicators.get(asset, {}).get(tf)
                 create_err = False
-                if ind_snap and not has_empty_peer:
+                if ind_snap and not has_empty_peer and full_bars:
                     rel_last = rel_buf.latest if rel_buf else None
                     dec_ts = int(rel_last.ts) if rel_last else None
                     self._compute_advice_for_asset(asset, tf, ind_snap, decision_ts_utc=dec_ts)
@@ -8509,7 +8515,7 @@ class IndicatorOrchestrator:
                             create_err = self.outcome_tracker._stream_create_status.get((asset, tf)) == "error"
                             if create_err:
                                 self._pending_advice_inserts[(asset, tf)] = (int(rel_last.ts), rel_adv)
-                if rel_buf and rel_buf.latest and backfill_ok and not create_err:
+                if rel_buf and rel_buf.latest and full_bars and backfill_ok and not create_err:
                     self._last_processed_close_ts[(asset, tf)] = int(rel_buf.latest.ts)
 
     # --------------------------------------------------------------- fetching
@@ -9354,13 +9360,12 @@ class IndicatorOrchestrator:
             # Step 2: Evaluate MTF advice, update tracker, and advance checkpoint for every co-closing timeframe at ts_step
             for tf, next_c in step_items:
                 ind_next = step_inds.get(tf)
-                if ind_next is None:
-                    halted_tfs.add(tf)
-                    continue
-                adv_next = self._compute_advice_for_asset(asset, tf, ind_next, decision_ts_utc=ts_step)
-                results[tf] = adv_next
-                if is_simul_batch and target_close_ts is not None and ts_step == int(target_close_ts):
-                    target_results[tf] = adv_next
+                adv_next: Optional[TradeAdvice] = None
+                if ind_next is not None:
+                    adv_next = self._compute_advice_for_asset(asset, tf, ind_next, decision_ts_utc=ts_step)
+                    results[tf] = adv_next
+                    if is_simul_batch and target_close_ts is not None and ts_step == int(target_close_ts):
+                        target_results[tf] = adv_next
                 if self.outcome_tracker and tf in enabled_tfs:
                     self.outcome_tracker.process_closed_candle(
                         asset=asset,

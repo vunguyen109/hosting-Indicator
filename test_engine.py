@@ -8177,6 +8177,212 @@ class TestRound24AuditFixes(unittest.TestCase):
         asyncio.run(_run())
 
 
+class TestRound25AuditFixes(unittest.TestCase):
+    """Regression suite for Round 24 Audit findings (2 Majors + Minor 1)."""
+
+    def test_round25_major1_351_bars_beyond_buffer_recovers_sl_at_bar2_after_startup_sqlite_error(self):
+        """Major 1: With >300 bars (351 bars) after signal, transient SQLite write error at bar #2 during startup recovers on next poll and closes SL at bar #2."""
+        import sqlite3 as _sqlite3
+        from engine import IndicatorOrchestrator, SignalOutcomeTracker, TradeAdvice, CONFIG
+
+        t0 = 1700000000
+        # 59 warmup bars <= t0, plus 351 bars after t0; bar #2 hits SL=95 (low=94)
+        hist = [Candle(ts=t0 - (59 - i) * 3600, open=100.0, high=101.0, low=99.0, close=100.0) for i in range(60)]
+        post_bars = []
+        for idx in range(1, 352):
+            ts_i = t0 + idx * 3600
+            if idx == 1:
+                post_bars.append(Candle(ts=ts_i, open=100.0, high=101.0, low=99.0, close=100.5))
+            elif idx == 2:
+                post_bars.append(Candle(ts=ts_i, open=100.5, high=101.0, low=94.0, close=94.5))
+            else:
+                post_bars.append(Candle(ts=ts_i, open=102.0, high=103.0, low=96.0, close=102.0))
+        all_bars = hist + post_bars
+
+        async def _run():
+            orig_assets = CONFIG["assets"]
+            orig_sleep = asyncio.sleep
+            with tempfile.TemporaryDirectory() as tmp_dir:
+                try:
+                    CONFIG["assets"] = {"BTC": {**orig_assets["BTC"], "timeframes": ["1h"]}}
+
+                    async def _no_sleep(_):
+                        return None
+
+                    asyncio.sleep = _no_sleep
+
+                    db_path = os.path.join(tmp_dir, "r25_m1.db")
+                    adv = TradeAdvice(
+                        action="BUY", confidence="Cao", confidence_score=4, entry_type="now",
+                        entry_price=100.0, stop_loss=95.0, take_profit_1=110.0, take_profit_2=115.0,
+                        tp_levels=[{"price": 110.0, "pct": 0.5, "label": "TP1"}, {"price": 115.0, "pct": 0.5, "label": "TP2"}],
+                    )
+                    seed_tr = SignalOutcomeTracker(db_path=db_path)
+                    seed_tr.maybe_create_track("BTC", "1h", adv, candle_ts=t0)
+
+                    orch = IndicatorOrchestrator()
+                    orch.outcome_tracker = SignalOutcomeTracker(db_path=db_path)
+                    orig_finish = orch.outcome_tracker._finish_track
+                    fail_once = {"flag": True}
+
+                    def _flaky_finish(track):
+                        if fail_once["flag"] and int(track.closed_at_ts or 0) == t0 + 2 * 3600:
+                            fail_once["flag"] = False
+                            return False
+                        return orig_finish(track)
+
+                    orch.outcome_tracker._finish_track = _flaky_finish
+
+                    async def _fetch(asset, cfg, tf, limit=300, observed_at_utc=None, start_ts_utc=None):
+                        if start_ts_utc is not None:
+                            return [c for c in all_bars if int(c.ts) >= int(start_ts_utc)]
+                        return all_bars[-limit:]
+
+                    orch._fetch = _fetch
+                    orch._effective_observed_ts = lambda cfg, now_ts=None: t0 + 351 * 3600 + 60
+                    await orch._init_buffers()
+
+                    # Buffer keeps last 300 bars (oldest is bar #52), track stopped at bar #1, _last_processed_close_ts unset
+                    self.assertIn("BTC_1h", orch.outcome_tracker._active_tracks)
+                    self.assertGreater(int(orch._bufs["BTC"]["1h"]._buf[0].ts), t0 + 2 * 3600)
+                    self.assertEqual(int(orch.outcome_tracker._active_tracks["BTC_1h"].last_evaluated_candle_ts), t0 + 3600)
+
+                    # Next poll MUST evaluate bars #2..#351 sequentially without halting on missing indicators for #2..#51
+                    res = await orch._process_asset_close("BTC", ["1h"], target_close_ts=t0 + 351 * 3600)
+                    self.assertTrue(bool(res))
+                    self.assertNotIn("BTC_1h", orch.outcome_tracker._active_tracks)
+                    self.assertEqual(orch._last_processed_close_ts[("BTC", "1h")], t0 + 351 * 3600)
+
+                    conn = _sqlite3.connect(db_path)
+                    try:
+                        rows = conn.execute("SELECT status, closed_at_ts FROM signal_tracks").fetchall()
+                    finally:
+                        conn.close()
+                    self.assertEqual(rows, [("closed_sl", t0 + 2 * 3600)])
+                finally:
+                    CONFIG["assets"] = orig_assets
+                    asyncio.sleep = orig_sleep
+
+        asyncio.run(_run())
+
+    def test_round25_major2_xau_reload_empty_fetch_does_not_skip_bar2_sl_with_351_bars(self):
+        """Major 2: Empty fetch during reload_asset_buffers(['XAU']) keeps checkpoint intact and avoids buffer-only backfill skipping bar #2 SL."""
+        import sqlite3 as _sqlite3
+        from engine import IndicatorOrchestrator, SignalOutcomeTracker, TradeAdvice, CONFIG, _is_xau_weekend_closed_close_ts
+
+        # Build 60 warmup + 351 XAU 1h session-valid candles ending on a weekday
+        t_start = 1700006400  # 2023-11-15 00:00 UTC
+        xau_bars = []
+        cur = t_start
+        while len(xau_bars) < 411:
+            if not _is_xau_weekend_closed_close_ts(cur, tf_sec=3600):
+                idx_post = len(xau_bars) - 59
+                if idx_post == 2:
+                    xau_bars.append(Candle(ts=cur, open=100.5, high=101.0, low=94.0, close=94.5))
+                elif idx_post >= 1:
+                    xau_bars.append(Candle(ts=cur, open=100.0, high=102.0, low=96.0, close=101.0))
+                else:
+                    xau_bars.append(Candle(ts=cur, open=100.0, high=101.0, low=99.0, close=100.0))
+            cur += 3600
+
+        t_signal = int(xau_bars[59].ts)
+        t_bar2 = int(xau_bars[61].ts)
+        t_last = int(xau_bars[-1].ts)
+
+        async def _run():
+            orig_assets = CONFIG["assets"]
+            orig_sleep = asyncio.sleep
+            with tempfile.TemporaryDirectory() as tmp_dir:
+                try:
+                    CONFIG["assets"] = {"XAU": {**orig_assets["XAU"], "timeframes": ["1h"]}}
+
+                    async def _no_sleep(_):
+                        return None
+
+                    asyncio.sleep = _no_sleep
+
+                    db_path = os.path.join(tmp_dir, "r25_m2.db")
+                    adv = TradeAdvice(
+                        action="BUY", confidence="Cao", confidence_score=4, entry_type="now",
+                        entry_price=100.0, stop_loss=95.0, take_profit_1=110.0, take_profit_2=115.0,
+                        tp_levels=[{"price": 110.0, "pct": 0.5, "label": "TP1"}, {"price": 115.0, "pct": 0.5, "label": "TP2"}],
+                    )
+                    seed_tr = SignalOutcomeTracker(db_path=db_path)
+                    seed_tr.maybe_create_track("XAU", "1h", adv, candle_ts=t_signal)
+
+                    orch = IndicatorOrchestrator()
+                    orch.outcome_tracker = SignalOutcomeTracker(db_path=db_path)
+                    orig_finish = orch.outcome_tracker._finish_track
+                    fail_once = {"flag": True}
+
+                    def _flaky_finish(track):
+                        if fail_once["flag"] and int(track.closed_at_ts or 0) == t_bar2:
+                            fail_once["flag"] = False
+                            return False
+                        return orig_finish(track)
+
+                    orch.outcome_tracker._finish_track = _flaky_finish
+
+                    fetch_mode = {"empty": False}
+
+                    async def _fetch(asset, cfg, tf, limit=300, observed_at_utc=None, start_ts_utc=None):
+                        if fetch_mode["empty"]:
+                            return []
+                        if start_ts_utc is not None:
+                            return [c for c in xau_bars if int(c.ts) >= int(start_ts_utc)]
+                        return xau_bars[-limit:]
+
+                    orch._fetch = _fetch
+                    orch._effective_observed_ts = lambda cfg, now_ts=None: t_last + 60
+                    await orch._init_buffers()
+
+                    self.assertIn("XAU_1h", orch.outcome_tracker._active_tracks)
+                    self.assertNotIn(("XAU", "1h"), orch._last_processed_close_ts)
+
+                    # Reload while source temporarily returns [] -> must keep checkpoint unset and NOT close expired via buffer fallback!
+                    fetch_mode["empty"] = True
+                    await orch.reload_asset_buffers(["XAU"])
+                    self.assertIn("XAU_1h", orch.outcome_tracker._active_tracks)
+                    self.assertNotIn(("XAU", "1h"), orch._last_processed_close_ts)
+
+                    # Source recovers -> subsequent reload closes SL at bar #2!
+                    fetch_mode["empty"] = False
+                    await orch.reload_asset_buffers(["XAU"])
+                    self.assertNotIn("XAU_1h", orch.outcome_tracker._active_tracks)
+                    self.assertEqual(orch._last_processed_close_ts[("XAU", "1h")], t_last)
+
+                    conn = _sqlite3.connect(db_path)
+                    try:
+                        rows = conn.execute("SELECT status, closed_at_ts FROM signal_tracks").fetchall()
+                    finally:
+                        conn.close()
+                    self.assertEqual(rows, [("closed_sl", t_bar2)])
+                finally:
+                    CONFIG["assets"] = orig_assets
+                    asyncio.sleep = orig_sleep
+
+        asyncio.run(_run())
+
+    def test_round25_minor1_live_decide_rejects_pullback_fixture_to_enforce_identical_entry_model(self):
+        """Minor 1: live_decide comparison rejects wait_pullback fixtures so all rows use an identical entry model."""
+        from engine import compare_tp_sl_geometries
+
+        candles = [
+            Candle(ts=1700000000 + i * 3600, open=100.0, high=101.0, low=99.0, close=100.0)
+            for i in range(6)
+        ]
+        pullback_entries = [
+            {"candle_index": 0, "direction": "BUY", "entry_type": "wait_pullback", "planned_entry": 95.0, "atr": 2.0},
+        ]
+        with self.assertRaises(ValueError):
+            compare_tp_sl_geometries(
+                candles,
+                pullback_entries,
+                geometries=[{"name": "live_default_40_35_25", "mode": "live_decide"}],
+            )
+
+
+
 
 
 
