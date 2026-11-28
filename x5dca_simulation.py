@@ -97,6 +97,7 @@ class SimConfig:
     # Cờ tính năng (Mặc định đều OFF)
     ENABLE_X5_DCA: bool = False
     ENABLE_TP1_BREAKEVEN_SL: bool = False
+    RESET_TP_LADDER_ON_DCA: bool = False
 
     # Vốn và đòn bẩy
     INITIAL_EQUITY: float = 100.0
@@ -272,6 +273,8 @@ class X5DCASimulator:
 
         # Cập nhật position
         pos.qty += q_dca
+        if self.config.RESET_TP_LADDER_ON_DCA:
+            pos.ladder_base_qty = pos.qty
         pos.current_notional += dca_notional
         pos.dca_count += 1
         pos.last_dca_candle_ts = candle_ts
@@ -335,16 +338,19 @@ class X5DCASimulator:
     # TAKE PROFIT & BREAKEVEN SL
     # -------------------------------------------------------------------------
     def close_partial_tp(self, pos: Position, tp_index: int, target_price: float) -> None:
-        if not pos.is_open or pos.tp_hit_flags[tp_index]:
+        if not pos.is_open or pos.tp_hit_flags[tp_index] or pos.qty <= 0:
             return
 
         # Lưu lại avg_entry TRƯỚC KHI đóng partial để gán sl_price nếu là TP1
         pre_tp_avg = pos.avg_entry
 
         pct = self.config.TP_PCTS[tp_index]
-        close_qty = pos.ladder_base_qty * pct
-        if close_qty > pos.qty:
+        if self.config.RESET_TP_LADDER_ON_DCA and tp_index == len(self.config.TP_PCTS) - 1:
             close_qty = pos.qty
+        else:
+            close_qty = pos.ladder_base_qty * pct
+            if close_qty > pos.qty:
+                close_qty = pos.qty
 
         # PnL gộp
         if pos.direction == Direction.BUY:
@@ -520,6 +526,9 @@ class X5DCASimulator:
                         if candle.high >= target_p:
                             self.close_partial_tp(pos, i, target_p)
 
+                if not pos.is_open:
+                    continue
+
                 # 3. Nhịp hồi quy sau TP1 (High -> Close)
                 if pos.sl_active and pos.sl_price is not None and candle.close < pos.sl_price:
                     self.close_stop_loss(pos, pos.sl_price, is_gap=False)
@@ -547,6 +556,9 @@ class X5DCASimulator:
                         if candle.low <= target_p:
                             self.close_partial_tp(pos, i, target_p)
 
+                if not pos.is_open:
+                    continue
+
                 # Short: Low -> Close
                 if pos.sl_active and pos.sl_price is not None and candle.close > pos.sl_price:
                     self.close_stop_loss(pos, pos.sl_price, is_gap=False)
@@ -554,10 +566,11 @@ class X5DCASimulator:
 
             # Hysteresis reset check cuối nến
             loss_ratio = 0.0
-            if pos.direction == Direction.BUY and pos.avg_entry > candle.close:
-                loss_ratio = (pos.qty * (pos.avg_entry - candle.close)) / pos.ledger.margin_balance
-            elif pos.direction == Direction.SELL and candle.close > pos.avg_entry:
-                loss_ratio = (pos.qty * (candle.close - pos.avg_entry)) / pos.ledger.margin_balance
+            if pos.ledger.margin_balance > 0:
+                if pos.direction == Direction.BUY and pos.avg_entry > candle.close:
+                    loss_ratio = (pos.qty * (pos.avg_entry - candle.close)) / pos.ledger.margin_balance
+                elif pos.direction == Direction.SELL and candle.close > pos.avg_entry:
+                    loss_ratio = (pos.qty * (candle.close - pos.avg_entry)) / pos.ledger.margin_balance
 
             if loss_ratio < self.config.DCA_MARGIN_LOSS_TRIGGER:
                 pos.dca_trigger_reset = True

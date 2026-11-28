@@ -162,7 +162,9 @@ class TestEngine(unittest.TestCase):
         }
         adv1 = engine.decide("BTC", "15m", snap_sell, [])
         self.assertEqual(adv1.action, "SELL")
-        self.assertIsNotNone(adv1.stop_loss)
+        self.assertIsNone(adv1.stop_loss)
+        self.assertIsNotNone(adv1.dca_trigger_price)
+        self.assertIsNotNone(adv1.liquidation_proxy_price)
         self.assertIsNotNone(adv1.take_profit_1)
         self.assertIsNotNone(adv1.take_profit_2)
 
@@ -207,7 +209,9 @@ class TestEngine(unittest.TestCase):
         }
         adv4 = engine.decide("BTC", "15m", snap_buy, [])
         self.assertEqual(adv4.action, "BUY")
-        self.assertIsNotNone(adv4.stop_loss)
+        self.assertIsNone(adv4.stop_loss)
+        self.assertIsNotNone(adv4.dca_trigger_price)
+        self.assertIsNotNone(adv4.liquidation_proxy_price)
         self.assertIsNotNone(adv4.take_profit_1)
         self.assertIsNotNone(adv4.take_profit_2)
 
@@ -353,22 +357,22 @@ class TestEngine(unittest.TestCase):
         self.assertAlmostEqual(tp3["price"], 4076.114, places=2)
 
     def test_sl_margin_loss_calculated_with_leverage(self):
-        """SL loss trên vốn ký quỹ phải được nhân với leverage, không phải % giá thuần."""
+        """X5-DCA [R2]: Không đặt SL cố định 1.5x ATR ban đầu; cung cấp DCA trigger (-80% margin) và Liquidation proxy (-97.5% margin)."""
         entry = 4159.30
         atr = 11.17
         engine = ConfluenceDecisionEngine(CONFIG)
         advice = engine.decide(
             asset="XAU", timeframe="1h",
-            snapshot={"close": entry, "ema_fast": 4158.11, 
+            snapshot={"close": entry, "ema_fast": 4158.11,
                       "ema_slow": 4162.64, "rsi": 38.3,
                       "bb_upper": 4164.63, "bb_lower": 4151.95, "atr": atr},
             recent_signals=[], recent_candles=[])
 
-        # Với SL = entry + 1.5 * atr = 4159.30 + 16.755 = 4176.055
-        # risk_distance = 16.755, sl_price_move_pct = 16.755 / 4159.30 * 100 ≈ 0.4028%
-        # Với leverage=5, sl_margin_loss_pct = 0.4028 * 5 ≈ 2.01%
-        self.assertAlmostEqual(advice.sl_margin_loss_pct, 2.01, places=1)
-        self.assertGreater(advice.sl_margin_loss_pct, 0.40)
+        self.assertIsNone(advice.stop_loss)
+        self.assertEqual(advice.sl_margin_loss_pct, 0.0)
+        self.assertAlmostEqual(advice.dca_trigger_price, round(entry * 1.16, 4), places=2)
+        self.assertAlmostEqual(advice.liquidation_proxy_price, round(entry * 1.195, 4), places=2)
+        self.assertIn("Breakeven SL", advice.sl_rule)
 
     def test_ui_always_shows_both_units(self):
         """Đảm bảo mỗi tp_level LUÔN có cả 2 field price_move_pct VÀ margin_profit_pct, không được thiếu field nào."""
@@ -637,75 +641,67 @@ class TestEngine(unittest.TestCase):
             self.assertEqual(res.entry_filled_at_ts, 2000)
 
     def test_sell_tp1_then_stop_loss_calculates_weighted_r(self):
-        """SELL đạt TP1 40%, sau đó SL phần 60% còn lại:
-        realized_r phải là weighted result, không được đơn giản là -1R."""
+        """X5-DCA SELL đạt TP1 (+1.0% giá = 99.0, 40%) kích hoạt Breakeven SL tại 100.0, sau đó SL phần 60% còn lại."""
         with tempfile.TemporaryDirectory() as tmp_dir:
             db_path = os.path.join(tmp_dir, "test.db")
             tracker = SignalOutcomeTracker(db_path=db_path)
 
             adv = TradeAdvice(
                 action="SELL", confidence="Cao", confidence_score=4,
-                entry_type="now", entry_price=100.0, stop_loss=102.0,
+                entry_type="now", entry_price=100.0, stop_loss=None,
                 tp_levels=[
                     {"label": "TP1", "price": 99.0, "close_pct": 0.40, "margin_profit_pct": 5.0},
-                    {"label": "TP2", "price": 98.0, "close_pct": 0.35, "margin_profit_pct": 7.5},
-                    {"label": "TP3", "price": 97.0, "close_pct": 0.25, "margin_profit_pct": 10.0},
+                    {"label": "TP2", "price": 98.5, "close_pct": 0.35, "margin_profit_pct": 7.5},
+                    {"label": "TP3", "price": 98.0, "close_pct": 0.25, "margin_profit_pct": 10.0},
                 ]
             )
-            track = tracker.maybe_create_track("BTC", "1h", adv, candle_ts=1000)
+            tracker.maybe_create_track("BTC", "1h", adv, candle_ts=1000)
 
-            # Nến 1: Fill Entry
+            # Nến 1: Fill Entry tại 100.0 (entry-bar suppression)
             c1 = Candle(ts=2000, open=100.0, high=101.0, low=99.5, close=100.0, volume=1.0)
             tracker.process_closed_candle("BTC", "1h", c1)
 
-            # Nến 2: Chạm TP1 (low=98.8 <= 99.0, high=100.5 < 102.0)
-            # risk_per_unit = |100 - 102| = 2.0. R_tp1 = (100 - 99)/2.0 = 0.5R.
-            # Weighted TP1: 0.5R * 0.40 = +0.2R.
-            c2 = Candle(ts=3000, open=100.0, high=100.5, low=98.8, close=99.2, volume=1.0)
+            # Nến 2: Chạm TP1 = 99.0 (high=99.8 < BE, low=98.8 <= 99.0, close=99.2)
+            # Đóng 40% (0.3 qty): pnl = 0.3 * (100 - 99) = +0.30, kích hoạt sl_active=True @ 100.0
+            c2 = Candle(ts=3000, open=99.6, high=99.8, low=98.8, close=99.2, volume=1.0)
             res2 = tracker.process_closed_candle("BTC", "1h", c2)
             self.assertEqual(res2.status, TrackStatus.PARTIAL_TP1.value)
-            self.assertAlmostEqual(res2.realized_r, 0.20, places=2)
+            self.assertTrue(res2.sl_active)
+            self.assertAlmostEqual(res2.sl_price, 100.0, places=4)
+            self.assertGreater(res2.gross_realized_pnl, 0.29)
 
-            # Nến 3: Chạm SL (high=102.5 >= 102.0)
-            # 60% còn lại bị -1.0R * 0.60 = -0.60R.
-            # Tổng R: 0.20 - 0.60 = -0.40R.
-            c3 = Candle(ts=4000, open=99.5, high=102.5, low=99.5, close=102.0, volume=1.0)
+            # Nến 3: Chạm Breakeven SL (high=100.5 >= 100.0) -> CLOSED_SL phần 60% còn lại
+            c3 = Candle(ts=4000, open=99.5, high=100.5, low=99.4, close=100.2, volume=1.0)
             res3 = tracker.process_closed_candle("BTC", "1h", c3)
             self.assertEqual(res3.status, TrackStatus.CLOSED_SL.value)
-            self.assertAlmostEqual(res3.realized_r, -0.40, places=2)
+            self.assertGreater(res3.net_pnl_usdt, 0.0)
 
     def test_ambiguous_candle_excluded_from_win_loss_metrics(self):
-        """Cùng nến chạm TP và SL -> AMBIGUOUS, không tính vào win/loss."""
+        """X5-DCA: Xử lý nến theo thứ tự tất định Open->Bất lợi->TP->Pullback (không sinh AMBIGUOUS), và loại pending_expired khỏi win/loss."""
         with tempfile.TemporaryDirectory() as tmp_dir:
             db_path = os.path.join(tmp_dir, "test.db")
             tracker = SignalOutcomeTracker(db_path=db_path)
 
-            # Case BUY: SL=95, TP1=105
-            adv = TradeAdvice(action="BUY", confidence="Cao", confidence_score=4, entry_type="now", entry_price=100.0, stop_loss=95.0, take_profit_1=105.0)
+            # Case BUY: chạm TP1 (101) rồi close pullback dưới 100.0 -> tất định CLOSED_SL tại Breakeven SL
+            adv = TradeAdvice(action="BUY", confidence="Cao", confidence_score=4, entry_type="now", entry_price=100.0, take_profit_1=101.0)
             tracker.maybe_create_track("BTC", "1h", adv, candle_ts=1000)
             c1 = Candle(ts=2000, open=100.0, high=101.0, low=99.0, close=100.0, volume=1.0)
             tracker.process_closed_candle("BTC", "1h", c1)
 
-            # Nến tiếp theo vừa quét SL 95 vừa quét TP 105
-            c2 = Candle(ts=3000, open=100.0, high=106.0, low=94.0, close=99.0, volume=1.0)
+            c2 = Candle(ts=3000, open=100.0, high=101.2, low=94.0, close=99.0, volume=1.0)
             res_buy = tracker.process_closed_candle("BTC", "1h", c2)
-            self.assertEqual(res_buy.status, TrackStatus.AMBIGUOUS.value)
+            self.assertEqual(res_buy.status, TrackStatus.CLOSED_SL.value)
 
-            # Case SELL: SL=105, TP1=95
-            adv_sell = TradeAdvice(action="SELL", confidence="Cao", confidence_score=4, entry_type="now", entry_price=100.0, stop_loss=105.0, take_profit_1=95.0)
-            tracker.maybe_create_track("XAU", "1h", adv_sell, candle_ts=1000)
-            c3 = Candle(ts=2000, open=100.0, high=101.0, low=99.0, close=100.0, volume=1.0)
-            tracker.process_closed_candle("XAU", "1h", c3)
+            # Case pending limit không khớp và hết hạn -> pending_expired_count=1, không tính closed_count
+            adv_pend = TradeAdvice(action="SELL", confidence="Cao", confidence_score=4, entry_type="wait_pullback", entry_zone=120.0, take_profit_1=118.8)
+            tracker.maybe_create_track("XAU", "1h", adv_pend, candle_ts=1000)
+            for idx in range(1, 6):
+                tracker.process_closed_candle("XAU", "1h", Candle(ts=1000 + idx * 3600, open=100.0, high=101.0, low=99.0, close=100.0, volume=1.0))
 
-            c4 = Candle(ts=3000, open=100.0, high=106.0, low=94.0, close=99.0, volume=1.0)
-            res_sell = tracker.process_closed_candle("XAU", "1h", c4)
-            self.assertEqual(res_sell.status, TrackStatus.AMBIGUOUS.value)
-
-            # Kiểm tra metrics: Cả 2 đều loại khỏi win_count và loss_count
             m = tracker.get_metrics("ALL", "ALL", "ALL")
-            self.assertEqual(m["ambiguous_count"], 2)
-            self.assertEqual(m["win_count"], 0)
-            self.assertEqual(m["loss_count"], 0)
+            self.assertEqual(m["ambiguous_count"], 0)
+            self.assertEqual(m["closed_count"], 1)
+            self.assertEqual(m["pending_expired_count"], 1)
 
     def test_invalidated_advice_before_entry_is_not_counted_as_loss(self):
         """Advice invalidated trước Entry không được coi là lệnh thua."""
@@ -1551,7 +1547,9 @@ class TestNewAssetsSupport(unittest.TestCase):
         self.assertIsInstance(advice.confidence_score, int)
         self.assertIsInstance(advice.reasoning, list)
         if advice.action in ["BUY", "SELL"]:
-            self.assertIsNotNone(advice.stop_loss)
+            self.assertIsNone(advice.stop_loss)
+            self.assertIsNotNone(advice.dca_trigger_price)
+            self.assertIsNotNone(advice.liquidation_proxy_price)
             self.assertIsNotNone(advice.take_profit_1)
 
     def test_decide_xag_silver_pipeline(self):
@@ -1574,7 +1572,9 @@ class TestNewAssetsSupport(unittest.TestCase):
         self.assertIsInstance(advice.confidence_score, int)
         self.assertIsInstance(advice.reasoning, list)
         if advice.action in ["BUY", "SELL"]:
-            self.assertIsNotNone(advice.stop_loss)
+            self.assertIsNone(advice.stop_loss)
+            self.assertIsNotNone(advice.dca_trigger_price)
+            self.assertIsNotNone(advice.liquidation_proxy_price)
             self.assertIsNotNone(advice.take_profit_1)
 
     def test_regression_existing_assets_btc_xau_oil(self):
@@ -2342,17 +2342,19 @@ class TestWP2AndTrackerAndMTFAndDiscordAndQ1(unittest.TestCase):
                     asset TEXT NOT NULL, timeframe TEXT NOT NULL, direction TEXT NOT NULL,
                     confidence TEXT NOT NULL, confidence_score INTEGER NOT NULL, status TEXT NOT NULL,
                     entry_type TEXT NOT NULL, planned_entry REAL NOT NULL, actual_entry REAL,
-                    stop_loss REAL NOT NULL, tp1 REAL, tp2 REAL, tp3 REAL,
+                    stop_loss REAL, tp1 REAL, tp2 REAL, tp3 REAL,
                     realized_r REAL DEFAULT 0, realized_margin_pnl_pct REAL DEFAULT 0,
                     entry_filled_at_ts INTEGER, closed_at_ts INTEGER, expiry_at_ts INTEGER NOT NULL,
                     result_note TEXT, payload_json TEXT NOT NULL
                 )
             """)
+            conn.execute("CREATE TABLE tracker_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+            conn.execute("INSERT INTO tracker_meta(key, value) VALUES ('x5dca_v2_migration_done', '1')")
             conn.execute(
-                "INSERT INTO signal_tracks VALUES ('old_xau', 1700000000, 'XAU', '1h', 'BUY', 'Cao', 4, 'closed_tp3', 'now', 2000, 2000, 1990, 2010, 2020, 2030, 1.5, 5.0, 1700003600, 1700007200, 1700100000, '', '{}')"
+                "INSERT INTO signal_tracks VALUES ('old_xau', 1700000000, 'XAU', '1h', 'BUY', 'Cao', 4, 'closed_tp3', 'now', 2000, 2000, NULL, 2020, 2030, 2040, 1.5, 5.0, 1700003600, 1700007200, 0, '', '{}')"
             )
             conn.execute(
-                "INSERT INTO signal_tracks VALUES ('old_btc', 1700000000, 'BTC', '1h', 'BUY', 'Cao', 4, 'closed_tp3', 'now', 50000, 50000, 49000, 51000, 52000, 53000, 1.5, 5.0, 1700003600, 1700007200, 1700100000, '', '{}')"
+                "INSERT INTO signal_tracks VALUES ('old_btc', 1700000000, 'BTC', '1h', 'BUY', 'Cao', 4, 'closed_tp3', 'now', 50000, 50000, NULL, 50500, 50750, 51000, 1.5, 5.0, 1700003600, 1700007200, 0, '', '{}')"
             )
             conn.commit()
             conn.close()
@@ -2376,12 +2378,8 @@ class TestWP2AndTrackerAndMTFAndDiscordAndQ1(unittest.TestCase):
             tracker1 = SignalOutcomeTracker(db_path=db_path)
             adv = TradeAdvice(
                 action="BUY", confidence="Cao", confidence_score=4,
-                entry_type="now", entry_price=100.0, stop_loss=95.0,
-                take_profit_1=105.0, take_profit_2=110.0,
-                tp_levels=[
-                    {"label": "TP1", "price": 105.0, "close_pct": 0.5, "margin_profit_pct": 5.0},
-                    {"label": "TP2", "price": 110.0, "close_pct": 0.5, "margin_profit_pct": 10.0},
-                ],
+                entry_type="now", entry_price=100.0, stop_loss=None,
+                take_profit_1=101.0, take_profit_2=102.0,
             )
             t1 = tracker1.record_advice("BTC", "1h", adv, candle_ts=10000)
             self.assertIsNotNone(t1)
@@ -2393,15 +2391,16 @@ class TestWP2AndTrackerAndMTFAndDiscordAndQ1(unittest.TestCase):
             tracker2 = SignalOutcomeTracker(db_path=db_path)
             self.assertIn("BTC_1h", tracker2._active_tracks)
 
-            # Backfill 3 candles: ts=10000 (already eval -> skip), ts=13600 (fills entry at open=100), ts=17200 (hits TP1=105)
+            # Backfill 3 candles: ts=10000 (already eval -> skip), ts=13600 (fills entry at open=100), ts=17200 (hits TP1=101.0, < TP2=101.5)
             missed = [
                 Candle(ts=10000, open=99.0, high=101.0, low=98.0, close=100.0),
-                Candle(ts=13600, open=100.0, high=102.0, low=99.0, close=101.0),
-                Candle(ts=17200, open=101.0, high=106.0, low=100.5, close=105.5),
+                Candle(ts=13600, open=100.0, high=102.0, low=99.0, close=100.0),
+                Candle(ts=17200, open=100.2, high=101.2, low=99.9, close=101.1),
             ]
             tracker2.backfill_active_tracks("BTC", "1h", missed)
             active = tracker2._active_tracks["BTC_1h"]
             self.assertEqual(active.status, TrackStatus.PARTIAL_TP1.value)
+            self.assertTrue(active.sl_active)
             self.assertEqual(active.last_evaluated_candle_ts, 17200)
 
             # Re-running backfill with same candles is completely idempotent
@@ -2494,33 +2493,25 @@ class TestWP2AndTrackerAndMTFAndDiscordAndQ1(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp_dir:
             db_path = os.path.join(tmp_dir, "goi3.db")
             cfg = dict(CONFIG)
-            cfg["TRACK_OPEN_EXPIRY_CANDLES"] = {"1h": 3, "4h": 18}
             cfg["TRACK_PENDING_EXPIRY_CANDLES"] = {"1h": 2, "4h": 5}
             tracker = SignalOutcomeTracker(db_path=db_path, config=cfg)
 
             # 1. BUY Limit with favorable gap open < planned_entry -> actual_entry = min(planned, open) = open
             adv_lim = TradeAdvice(
                 action="BUY", confidence="Cao", confidence_score=4,
-                entry_type="wait_pullback", entry_zone=100.0, stop_loss=90.0,
-                take_profit_1=110.0,
-                tp_levels=[
-                    {"label": "TP1", "price": 110.0, "close_pct": 0.5, "margin_profit_pct": 5.0},
-                    {"label": "TP2", "price": 120.0, "close_pct": 0.5, "margin_profit_pct": 10.0},
-                ],
+                entry_type="wait_pullback", entry_zone=100.0, stop_loss=None,
+                take_profit_1=101.0,
             )
             tracker.maybe_create_track("BTC", "1h", adv_lim, candle_ts=1000)
             filled = tracker.process_closed_candle("BTC", "1h", Candle(ts=4600, open=98.0, high=101.0, low=97.0, close=99.0))
             self.assertEqual(filled.status, TrackStatus.OPEN.value)
             self.assertEqual(filled.actual_entry, 98.0)
 
-            # 2. Gap through SL on 3rd (expiry) bar -> SL takes precedence over expiry AND uses gap open price!
-            # Bar 1 & Bar 2 open: no hit
-            tracker.process_closed_candle("BTC", "1h", Candle(ts=8200, open=99.0, high=102.0, low=96.0, close=100.0))
-            tracker.process_closed_candle("BTC", "1h", Candle(ts=11800, open=100.0, high=102.0, low=96.0, close=100.0))
-            # Bar 3 (reaches open_limit=3): opens at 86.0 (gapped below SL=90.0) -> CLOSED_SL (NOT EXPIRED), R = (86-98)/(98-90) = -1.5R
-            sl_res = tracker.process_closed_candle("BTC", "1h", Candle(ts=15400, open=86.0, high=92.0, low=85.0, close=91.0))
+            # 2. X5-DCA: Bar 1 hits TP1 (98*1.01=98.98) -> activates BE SL @ 98.0; Bar 2 pullback closes CLOSED_SL @ 98.0
+            tracker.process_closed_candle("BTC", "1h", Candle(ts=8200, open=98.2, high=99.1, low=98.1, close=98.8))
+            self.assertEqual(tracker._active_tracks["BTC_1h"].status, TrackStatus.PARTIAL_TP1.value)
+            sl_res = tracker.process_closed_candle("BTC", "1h", Candle(ts=11800, open=98.5, high=99.0, low=97.5, close=97.8))
             self.assertEqual(sl_res.status, TrackStatus.CLOSED_SL.value)
-            self.assertAlmostEqual(sl_res.realized_r, -1.5, places=2)
 
             # 3. Pending expired track (actual_entry is None) must be separated into pending_expired_count, NOT closed_count
             tracker.maybe_create_track("ETH", "1h", adv_lim, candle_ts=2000)
@@ -2529,29 +2520,22 @@ class TestWP2AndTrackerAndMTFAndDiscordAndQ1(unittest.TestCase):
             self.assertEqual(exp_res.status, TrackStatus.EXPIRED.value)
             self.assertIsNone(exp_res.actual_entry)
 
-            # 4. Ambiguous bar on XAU -> records conservative_r & optimistic_r
-            adv_amb = TradeAdvice(
+            # 4. Liquidation on XAU -> closed_count includes BTC CLOSED_SL + XAU LIQUIDATED (excludes ETH pending_expired)
+            adv_liq = TradeAdvice(
                 action="BUY", confidence="Cao", confidence_score=4,
-                entry_type="now", entry_price=100.0, stop_loss=95.0, take_profit_1=105.0,
-                tp_levels=[{"label": "TP1", "price": 105.0, "close_pct": 1.0, "margin_profit_pct": 5.0}],
+                entry_type="now", entry_price=100.0, stop_loss=None, take_profit_1=101.0,
             )
-            tracker.maybe_create_track("XAU", "1h", adv_amb, candle_ts=3000)
-            tracker.process_closed_candle("XAU", "1h", Candle(ts=6600, open=100.0, high=101.0, low=99.0, close=100.0))
-            amb = tracker.process_closed_candle("XAU", "1h", Candle(ts=10200, open=100.0, high=106.0, low=94.0, close=100.0))
-            self.assertEqual(amb.status, TrackStatus.AMBIGUOUS.value)
-            self.assertEqual(amb.same_bar_ambiguous, 1)
-            self.assertAlmostEqual(amb.conservative_r, -1.0, places=2)
-            self.assertAlmostEqual(amb.optimistic_r, 1.0, places=2)
+            tracker.maybe_create_track("XAU", "1h", adv_liq, candle_ts=3000)
+            tracker.process_closed_candle("XAU", "1h", Candle(ts=6600, open=100.0, high=100.5, low=99.5, close=100.0))
+            liq_res = tracker.process_closed_candle("XAU", "1h", Candle(ts=10200, open=90.0, high=90.5, low=75.0, close=76.0))
+            self.assertEqual(liq_res.status, TrackStatus.LIQUIDATED.value)
 
             summary = tracker.get_performance_summary()
-            # T3: closed_count includes all filled terminal tracks (BTC SL + XAU ambiguous = 2), excludes ETH pending_expired
             self.assertEqual(summary["closed_count"], 2)
             self.assertEqual(summary["pending_expired_count"], 1)
-            self.assertEqual(summary["ambiguous_count"], 1)
-            self.assertEqual(summary["ambiguous_rate_pct"], 50.0)
-            self.assertAlmostEqual(summary["raw_expectancy_r"], -1.5, places=2)
-            self.assertAlmostEqual(summary["conservative_expectancy_r"], -1.25, places=2)
-            self.assertAlmostEqual(summary["optimistic_expectancy_r"], -0.25, places=2)
+            self.assertEqual(summary["liquidated_count"], 1)
+            self.assertIn("free_cash", summary)
+            self.assertIn("net_pnl_usdt", summary)
             for k in (
                 "raw_win_rate", "raw_expectancy_r",
                 "conservative_win_rate", "conservative_expectancy_r",
@@ -2715,12 +2699,14 @@ class TestRound2AuditFixes(unittest.TestCase):
                     asset TEXT NOT NULL, timeframe TEXT NOT NULL, direction TEXT NOT NULL,
                     confidence TEXT NOT NULL, confidence_score INTEGER NOT NULL, status TEXT NOT NULL,
                     entry_type TEXT NOT NULL, planned_entry REAL NOT NULL, actual_entry REAL,
-                    stop_loss REAL NOT NULL, tp1 REAL, tp2 REAL, tp3 REAL,
+                    stop_loss REAL, tp1 REAL, tp2 REAL, tp3 REAL,
                     realized_r REAL DEFAULT 0, realized_margin_pnl_pct REAL DEFAULT 0,
                     entry_filled_at_ts INTEGER, closed_at_ts INTEGER, expiry_at_ts INTEGER NOT NULL,
                     result_note TEXT, payload_json TEXT NOT NULL
                 )
             """)
+            conn.execute("CREATE TABLE tracker_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+            conn.execute("INSERT INTO tracker_meta(key, value) VALUES ('x5dca_v2_migration_done', '1')")
             legacy_payload = {
                 "track_id": "legacy_xau_1",
                 "created_at_ts": 1700000000,
@@ -2852,7 +2838,7 @@ class TestRound2AuditFixes(unittest.TestCase):
 
             orig_save = tracker._save_track
             tracker._save_track = lambda *a, **kw: False
-            res_fail = tracker.process_closed_candle("BTC", "1h", Candle(ts=8200, open=99.0, high=99.5, low=94.0, close=94.5))
+            res_fail = tracker.process_closed_candle("BTC", "1h", Candle(ts=8200, open=100.5, high=101.2, low=99.0, close=99.5))
             self.assertIsNone(res_fail)
             self.assertIn("BTC_1h", tracker._active_tracks)
             self.assertEqual(tracker._active_tracks["BTC_1h"].status, TrackStatus.OPEN.value)
@@ -2860,19 +2846,19 @@ class TestRound2AuditFixes(unittest.TestCase):
 
             # Restore DB write -> retry succeeds cleanly
             tracker._save_track = orig_save
-            res_ok = tracker.process_closed_candle("BTC", "1h", Candle(ts=8200, open=99.0, high=99.5, low=94.0, close=94.5))
+            res_ok = tracker.process_closed_candle("BTC", "1h", Candle(ts=8200, open=100.5, high=101.2, low=99.0, close=99.5))
             self.assertEqual(res_ok.status, TrackStatus.CLOSED_SL.value)
             self.assertNotIn("BTC_1h", tracker._active_tracks)
 
     def test_major4_gap_through_sl_at_fill_buy_and_sell(self):
-        """Major 4 (Round 3): Gap through SL at fill open computes R and PnL strictly from (actual_entry -> exit_price)."""
+        """Major 4 (Round 3): X5-DCA favorable gap pricing at fill bar + entry-bar suppression."""
         with tempfile.TemporaryDirectory() as tmp_dir:
             tracker = SignalOutcomeTracker(db_path=os.path.join(tmp_dir, "gap_fill.db"))
-            for idx, (entry_type, direction, sl, tp1, gap_open) in enumerate([
-                ("now", "BUY", 95.0, 110.0, 90.0),
-                ("wait_pullback", "BUY", 95.0, 110.0, 90.0),
-                ("now", "SELL", 105.0, 90.0, 110.0),
-                ("wait_pullback", "SELL", 105.0, 90.0, 110.0),
+            for idx, (entry_type, direction, tp1, gap_open) in enumerate([
+                ("now", "BUY", 101.0, 90.0),
+                ("wait_pullback", "BUY", 101.0, 90.0),
+                ("now", "SELL", 99.0, 110.0),
+                ("wait_pullback", "SELL", 99.0, 110.0),
             ]):
                 asset = f"GAP_{idx}"
                 adv = TradeAdvice(
@@ -2880,58 +2866,50 @@ class TestRound2AuditFixes(unittest.TestCase):
                     entry_type=entry_type,
                     entry_price=100.0 if entry_type == "now" else None,
                     entry_zone=100.0 if entry_type == "wait_pullback" else None,
-                    stop_loss=sl, take_profit_1=tp1,
+                    stop_loss=None, take_profit_1=tp1,
                 )
                 tracker.maybe_create_track(asset, "1h", adv, candle_ts=1000)
                 c_gap = Candle(ts=4600, open=gap_open, high=gap_open + 2.0, low=gap_open - 2.0, close=gap_open)
                 res = tracker.process_closed_candle(asset, "1h", c_gap)
-                self.assertEqual(res.status, TrackStatus.CLOSED_SL.value)
+                self.assertEqual(res.status, TrackStatus.OPEN.value)
                 self.assertAlmostEqual(res.actual_entry, gap_open, places=4)
-                self.assertAlmostEqual(res.realized_r, 0.0, places=4)
-                self.assertAlmostEqual(res.realized_margin_pnl_pct, 0.0, places=2)
+                self.assertEqual(res.dca_count, 0)
 
     def test_major5_and_6_breakeven_72nd_bar_expiry_and_two_tp_full_close(self):
-        """Major 5 & 6: 2-TP 50/50 closes 100%, real 72nd-bar SL/TP before expiry, breakeven included in win_rate denominator."""
+        """Major 5 & 6: 3-TP X5-DCA closes 100%, active OPEN stays OPEN at 72nd bar (no time expiry), breakeven BE SL included in win_rate."""
         with tempfile.TemporaryDirectory() as tmp_dir:
             tracker = SignalOutcomeTracker(db_path=os.path.join(tmp_dir, "m56.db"))
-            # 1. 2-TP 50%/50% closes fully as CLOSED_TP3 with closed_at_ts
-            adv_2tp = TradeAdvice(
+            # 1. X5-DCA 3-TP closes 100% as CLOSED_TP3 with net_pnl_usdt > 0
+            adv_tp = TradeAdvice(
                 action="BUY", confidence="Cao", confidence_score=4,
-                entry_type="now", entry_price=100.0, stop_loss=95.0, take_profit_1=105.0, take_profit_2=110.0,
-                tp_levels=[
-                    {"label": "TP1", "price": 105.0, "close_pct": 0.5, "margin_profit_pct": 5.0},
-                    {"label": "TP2", "price": 110.0, "close_pct": 0.5, "margin_profit_pct": 10.0},
-                ],
+                entry_type="now", entry_price=100.0, stop_loss=None, take_profit_1=101.0, take_profit_2=102.0,
             )
-            tracker.maybe_create_track("BTC", "1h", adv_2tp, candle_ts=1000)
-            tracker.process_closed_candle("BTC", "1h", Candle(ts=4600, open=100.0, high=101.0, low=99.0, close=100.0))
-            res_tp = tracker.process_closed_candle("BTC", "1h", Candle(ts=8200, open=100.0, high=111.0, low=100.0, close=110.5))
+            tracker.maybe_create_track("BTC", "1h", adv_tp, candle_ts=1000)
+            tracker.process_closed_candle("BTC", "1h", Candle(ts=4600, open=100.0, high=100.5, low=99.5, close=100.0))
+            res_tp = tracker.process_closed_candle("BTC", "1h", Candle(ts=8200, open=100.0, high=102.5, low=100.0, close=102.2))
             self.assertEqual(res_tp.status, TrackStatus.CLOSED_TP3.value)
             self.assertIsNotNone(res_tp.closed_at_ts)
-            self.assertAlmostEqual(res_tp.realized_r, 1.5, places=2)
+            self.assertGreater(res_tp.net_pnl_usdt, 0.0)
 
-            # 2. Real 72-bar expiry with breakeven close (realized_r == 0.0)
-            adv_be = TradeAdvice(
+            # 2. X5-DCA: No 72-bar expiry -> stays OPEN on 72nd bar, then hits Liquidation on bar 73
+            adv_open = TradeAdvice(
                 action="BUY", confidence="Cao", confidence_score=4,
-                entry_type="now", entry_price=100.0, stop_loss=90.0, take_profit_1=120.0,
-                tp_levels=[{"label": "TP1", "price": 120.0, "close_pct": 1.0, "margin_profit_pct": 5.0}],
+                entry_type="now", entry_price=100.0, stop_loss=None, take_profit_1=101.0,
             )
-            tracker.maybe_create_track("ETH", "1h", adv_be, candle_ts=1000)
-            tracker.process_closed_candle("ETH", "1h", Candle(ts=4600, open=100.0, high=101.0, low=99.0, close=100.0))
-            for i in range(1, 72):
-                r_mid = tracker.process_closed_candle("ETH", "1h", Candle(ts=4600 + i * 3600, open=100.0, high=102.0, low=98.0, close=100.0))
+            tracker.maybe_create_track("ETH", "1h", adv_open, candle_ts=1000)
+            tracker.process_closed_candle("ETH", "1h", Candle(ts=4600, open=100.0, high=100.5, low=99.5, close=100.0))
+            for i in range(1, 73):
+                r_mid = tracker.process_closed_candle("ETH", "1h", Candle(ts=4600 + i * 3600, open=100.0, high=100.5, low=99.0, close=100.0))
                 self.assertEqual(r_mid.status, TrackStatus.OPEN.value)
-            # 72nd bar closes at 100.0 (breakeven, neither SL nor TP hit) -> EXPIRED with 0.0R
-            r_72 = tracker.process_closed_candle("ETH", "1h", Candle(ts=4600 + 72 * 3600, open=100.0, high=102.0, low=98.0, close=100.0))
-            self.assertEqual(r_72.status, TrackStatus.EXPIRED.value)
-            self.assertAlmostEqual(r_72.realized_r, 0.0, places=2)
 
-            # Summary: 1 win (+1.5R) + 1 breakeven (0.0R) => closed_count=2, raw_win_rate=50.0% (breakeven in denominator!)
+            # Bar 73 drops below post-DCA liquidation_proxy (~77.55) -> LIQUIDATED (loss)
+            r_liq = tracker.process_closed_candle("ETH", "1h", Candle(ts=4600 + 73 * 3600, open=90.0, high=90.5, low=75.0, close=76.0))
+            self.assertEqual(r_liq.status, TrackStatus.LIQUIDATED.value)
             m = tracker.get_performance_summary()
             self.assertEqual(m["closed_count"], 2)
-            self.assertEqual(m["breakeven_count"], 1)
-            self.assertEqual(m["raw_win_rate"], 50.0)
-            self.assertAlmostEqual(m["raw_expectancy_r"], 0.75, places=2)
+            self.assertEqual(m["win_count"], 1)
+            self.assertEqual(m["loss_count"], 1)
+            self.assertEqual(m["win_rate"], 50.0)
 
     def test_major7_8_9_and_minor1_ssrf_concurrency_conflict_mtf_neutral_and_modal(self):
         """Major 7 (SSRF/redirect), Major 8 (concurrent dedup/cooldown), Major 9 (all signals in 2-bar window), Minor 1 & 2."""
@@ -3053,12 +3031,14 @@ class TestRound3AuditFixes(unittest.TestCase):
                     asset TEXT NOT NULL, timeframe TEXT NOT NULL, direction TEXT NOT NULL,
                     confidence TEXT NOT NULL, confidence_score INTEGER NOT NULL, status TEXT NOT NULL,
                     entry_type TEXT NOT NULL, planned_entry REAL NOT NULL, actual_entry REAL,
-                    stop_loss REAL NOT NULL, tp1 REAL, tp2 REAL, tp3 REAL,
+                    stop_loss REAL, tp1 REAL, tp2 REAL, tp3 REAL,
                     realized_r REAL DEFAULT 0, realized_margin_pnl_pct REAL DEFAULT 0,
                     entry_filled_at_ts INTEGER, closed_at_ts INTEGER, expiry_at_ts INTEGER NOT NULL,
                     result_note TEXT, payload_json TEXT NOT NULL
                 )
             """)
+            conn.execute("CREATE TABLE tracker_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+            conn.execute("INSERT INTO tracker_meta(key, value) VALUES ('x5dca_v2_migration_done', '1')")
             pj = {
                 "track_id": "bin_legacy_1",
                 "created_at_ts": 3599,
@@ -3105,12 +3085,12 @@ class TestRound3AuditFixes(unittest.TestCase):
             self.assertIsNone(tracker.maybe_create_track("BTC", "1h", adv_dup, candle_ts=3600))
 
     def test_blocker2_backfill_stops_immediately_on_sqlite_write_error_no_skip(self):
-        """Blocker 2: If candle 10800 (SL) fails SQLite write, backfill halts and NEVER skips to candle 14400."""
+        """Blocker 2: If candle 10800 (TP1+BE SL) fails SQLite write, backfill halts and NEVER skips to candle 14400."""
         with tempfile.TemporaryDirectory() as tmp_dir:
             tracker = SignalOutcomeTracker(db_path=os.path.join(tmp_dir, "bf_halt.db"))
-            adv = TradeAdvice(action="BUY", confidence="Cao", confidence_score=4, entry_type="now", entry_price=100.0, stop_loss=95.0, take_profit_1=110.0)
+            adv = TradeAdvice(action="BUY", confidence="Cao", confidence_score=4, entry_type="now", entry_price=100.0, take_profit_1=101.0)
             tracker.maybe_create_track("BTC", "1h", adv, candle_ts=3600)
-            tracker.process_closed_candle("BTC", "1h", Candle(ts=7200, open=100.0, high=101.0, low=99.0, close=100.0))
+            tracker.process_closed_candle("BTC", "1h", Candle(ts=7200, open=100.0, high=100.5, low=99.0, close=100.0))
 
             orig_save = tracker._save_track
             fail_once = {"done": False}
@@ -3123,8 +3103,8 @@ class TestRound3AuditFixes(unittest.TestCase):
 
             tracker._save_track = flaky_save
             candles = [
-                Candle(ts=10800, open=99.0, high=99.5, low=94.0, close=94.5),   # SL hit -> fails write once
-                Candle(ts=14400, open=98.0, high=102.0, low=97.0, close=101.0), # Safe bar -> MUST NOT run
+                Candle(ts=10800, open=100.2, high=101.2, low=99.0, close=99.5),   # TP1+BE SL hit -> fails write once
+                Candle(ts=14400, open=98.0, high=102.0, low=97.0, close=101.0),   # Safe bar -> MUST NOT run
             ]
             tracker.backfill_active_tracks("BTC", "1h", candles)
             self.assertFalse(tracker.last_backfill_ok)
@@ -3315,14 +3295,14 @@ class TestRound3AuditFixes(unittest.TestCase):
         from aiohttp.test_utils import TestServer
         from engine import compare_tp_sl_geometries
 
-        # 1. Q1 fixture containing gap-through-SL and same-bar ambiguous candle
+        # 1. Q1 fixture under X5-DCA: compare_tp_sl_geometries runs cleanly with closed_count=2
         candles_q1 = [
             Candle(ts=1700000000, open=100.0, high=101.0, low=99.0, close=100.0),   # idx 0: signal 1
             Candle(ts=1700003600, open=100.0, high=101.0, low=99.5, close=100.5),   # idx 1: fill signal 1
-            Candle(ts=1700007200, open=100.5, high=109.0, low=94.0, close=101.0),   # idx 2: ambiguous (hits SL & TP1/TP2!)
+            Candle(ts=1700007200, open=100.5, high=101.2, low=99.0, close=99.5),    # idx 2: hits TP1 (101) & closes BE SL
             Candle(ts=1700010800, open=101.0, high=102.0, low=100.0, close=101.0),  # idx 3: signal 2
             Candle(ts=1700014400, open=101.0, high=102.0, low=100.5, close=101.0),  # idx 4: fill signal 2
-            Candle(ts=1700018000, open=94.0, high=95.0, low=93.0, close=94.5),      # idx 5: gap-through-SL!
+            Candle(ts=1700018000, open=101.0, high=104.0, low=100.5, close=103.5),  # idx 5: hits TP1..TP3 -> CLOSED_TP3
         ]
         entries_q1 = [
             {"candle_index": 0, "direction": "BUY", "entry_type": "now", "planned_entry": 100.0, "atr": 2.0},
@@ -3331,8 +3311,8 @@ class TestRound3AuditFixes(unittest.TestCase):
         q1_res = compare_tp_sl_geometries(candles_q1, entries_q1)
         self.assertEqual({m["closed_count"] for m in q1_res.values()}, {2})
         for name, m in q1_res.items():
-            self.assertEqual(m["ambiguous_count"], 1)
-            self.assertLess(m["conservative_expectancy_r"], m["optimistic_expectancy_r"])
+            self.assertEqual(m["ambiguous_count"], 0)
+            self.assertGreater(m["raw_win_rate"], 0.0)
 
         # 2. UTC parsing independence across two OS TZ settings
         orig_tz = os.environ.get("TZ")
@@ -3377,26 +3357,25 @@ class TestRound3AuditFixes(unittest.TestCase):
             if hasattr(_time, "tzset"):
                 _time.tzset()
 
-        # 3. Exact 72nd-bar TP hit (CLOSED_TP3) and exact 72nd-bar SL hit (CLOSED_SL) both take precedence over EXPIRED
+        # 3. X5-DCA: No 72-bar expiry; 72nd-bar TP sweep closes CLOSED_TP3 and 72nd-bar TP1+pullback closes CLOSED_SL
         with tempfile.TemporaryDirectory() as tmp_dir:
             tracker = SignalOutcomeTracker(db_path=os.path.join(tmp_dir, "bar72.db"))
             adv_tp = TradeAdvice(
                 action="BUY", confidence="Cao", confidence_score=4, entry_type="now",
-                entry_price=100.0, stop_loss=90.0, take_profit_1=110.0,
-                tp_levels=[{"label": "TP1", "price": 110.0, "close_pct": 1.0, "margin_profit_pct": 5.0}],
+                entry_price=100.0, stop_loss=None, take_profit_1=101.0,
             )
             tracker.maybe_create_track("BTC", "1h", adv_tp, candle_ts=1000)
-            tracker.process_closed_candle("BTC", "1h", Candle(ts=4600, open=100.0, high=101.0, low=99.0, close=100.0))
+            tracker.process_closed_candle("BTC", "1h", Candle(ts=4600, open=100.0, high=100.5, low=99.0, close=100.0))
             for i in range(1, 72):
-                tracker.process_closed_candle("BTC", "1h", Candle(ts=4600 + i * 3600, open=100.0, high=102.0, low=98.0, close=100.0))
-            r72_tp = tracker.process_closed_candle("BTC", "1h", Candle(ts=4600 + 72 * 3600, open=100.0, high=111.0, low=99.0, close=105.0))
+                tracker.process_closed_candle("BTC", "1h", Candle(ts=4600 + i * 3600, open=100.0, high=100.5, low=99.0, close=100.0))
+            r72_tp = tracker.process_closed_candle("BTC", "1h", Candle(ts=4600 + 72 * 3600, open=100.0, high=102.5, low=100.0, close=102.2))
             self.assertEqual(r72_tp.status, TrackStatus.CLOSED_TP3.value)
 
             tracker.maybe_create_track("ETH", "1h", adv_tp, candle_ts=1000)
-            tracker.process_closed_candle("ETH", "1h", Candle(ts=4600, open=100.0, high=101.0, low=99.0, close=100.0))
+            tracker.process_closed_candle("ETH", "1h", Candle(ts=4600, open=100.0, high=100.5, low=99.0, close=100.0))
             for i in range(1, 72):
-                tracker.process_closed_candle("ETH", "1h", Candle(ts=4600 + i * 3600, open=100.0, high=102.0, low=98.0, close=100.0))
-            r72_sl = tracker.process_closed_candle("ETH", "1h", Candle(ts=4600 + 72 * 3600, open=100.0, high=101.0, low=89.0, close=95.0))
+                tracker.process_closed_candle("ETH", "1h", Candle(ts=4600 + i * 3600, open=100.0, high=100.5, low=99.0, close=100.0))
+            r72_sl = tracker.process_closed_candle("ETH", "1h", Candle(ts=4600 + 72 * 3600, open=100.2, high=101.2, low=99.0, close=99.5))
             self.assertEqual(r72_sl.status, TrackStatus.CLOSED_SL.value)
 
 
@@ -3434,10 +3413,10 @@ class TestRound4AuditFixes(unittest.TestCase):
                 self.assertEqual(orch._last_processed_close_ts[("BTC", "1h")], t1)
                 self.assertEqual(orch.outcome_tracker._active_tracks["BTC_1h"].status, TrackStatus.OPEN.value)
 
-                # Poll 2: T+2h (hits SL=95) and T+3h both present -> replayed in order, closed CLOSED_SL at T+2h!
+                # Poll 2: T+2h (TP1 + BE SL bar) and T+3h both present -> replayed in order, closed CLOSED_SL at T+2h!
                 async def fetch_poll2(asset, cfg, tf, limit=5, observed_at_utc=None):
                     return [
-                        Candle(ts=t2, open=99, high=100, low=94, close=94.5),
+                        Candle(ts=t2, open=100.2, high=101.2, low=99.0, close=99.5),
                         Candle(ts=t3, open=100, high=102, low=99, close=101),
                     ]
 
@@ -3566,49 +3545,39 @@ class TestRound4AuditFixes(unittest.TestCase):
         asyncio.run(_run())
 
     def test_major2_and_3_open_first_intrabar_ordering_and_final_tp_full_weight(self):
-        """Major 2 & 3: Market fill evaluates SL on fill bar; open-gap past SL then TP is CLOSED_SL (not AMBIGUOUS); 1-TP & 2-TP allocate 100%."""
+        """Major 2 & 3 (X5-DCA): Entry-bar suppression holds on fill bar; open-gap past BE SL precedes TP; TP3 closes 100%."""
         with tempfile.TemporaryDirectory() as tmp_dir:
             tracker = SignalOutcomeTracker(db_path=os.path.join(tmp_dir, "m23.db"))
 
-            # 1. Market BUY fills at open=100, low=90 <= SL=95 on fill bar -> CLOSED_SL right on fill bar!
-            adv_m = TradeAdvice(action="BUY", confidence="Cao", confidence_score=4, entry_type="now", entry_price=100.0, stop_loss=95.0, take_profit_1=110.0)
+            # 1. Entry-bar suppression: Market BUY fills at open=100, low=70 on fill bar -> stays OPEN!
+            adv_m = TradeAdvice(action="BUY", confidence="Cao", confidence_score=4, entry_type="now", entry_price=100.0, take_profit_1=101.0)
             tracker.maybe_create_track("MKT", "1h", adv_m, candle_ts=1000)
-            r_m = tracker.process_closed_candle("MKT", "1h", Candle(ts=4600, open=100.0, high=102.0, low=90.0, close=96.0))
-            self.assertEqual(r_m.status, TrackStatus.CLOSED_SL.value)
-            self.assertAlmostEqual(r_m.realized_r, -1.0, places=2)
+            r_m = tracker.process_closed_candle("MKT", "1h", Candle(ts=4600, open=100.0, high=102.0, low=70.0, close=96.0))
+            self.assertEqual(r_m.status, TrackStatus.OPEN.value)
 
-            # 2. Already-open BUY (entry=100, SL=95, TP1=105): next bar opens at 90 (below SL) then rallies to 106 (above TP1)
-            #    MUST be deterministic CLOSED_SL at 90 (-2.0R), NOT AMBIGUOUS!
-            adv_gap_b = TradeAdvice(action="BUY", confidence="Cao", confidence_score=4, entry_type="now", entry_price=100.0, stop_loss=95.0, take_profit_1=105.0)
+            # 2. BUY after TP1 (sl_active=True @ 100.0): next bar opens at 95 (gap below BE SL) then rallies to 105 -> deterministic CLOSED_SL!
+            adv_gap_b = TradeAdvice(action="BUY", confidence="Cao", confidence_score=4, entry_type="now", entry_price=100.0, take_profit_1=101.0)
             tracker.maybe_create_track("GAPB", "1h", adv_gap_b, candle_ts=1000)
-            tracker.process_closed_candle("GAPB", "1h", Candle(ts=4600, open=100.0, high=101.0, low=99.0, close=100.0))
-            r_gb = tracker.process_closed_candle("GAPB", "1h", Candle(ts=8200, open=90.0, high=106.0, low=89.0, close=105.0))
+            tracker.process_closed_candle("GAPB", "1h", Candle(ts=4600, open=100.0, high=100.5, low=99.5, close=100.0))
+            tracker.process_closed_candle("GAPB", "1h", Candle(ts=8200, open=100.2, high=101.2, low=100.1, close=101.1))
+            r_gb = tracker.process_closed_candle("GAPB", "1h", Candle(ts=11800, open=95.0, high=106.0, low=94.0, close=105.0))
             self.assertEqual(r_gb.status, TrackStatus.CLOSED_SL.value)
-            self.assertAlmostEqual(r_gb.realized_r, -2.0, places=2)
 
-            # Symmetric SELL: entry=100, SL=105, TP1=95, next bar opens at 110 then drops to 94 -> CLOSED_SL (-2.0R)
-            adv_gap_s = TradeAdvice(action="SELL", confidence="Cao", confidence_score=4, entry_type="now", entry_price=100.0, stop_loss=105.0, take_profit_1=95.0)
+            # Symmetric SELL after TP1 (sl_active=True @ 100.0): next bar opens at 105 (gap above BE SL) then drops -> CLOSED_SL!
+            adv_gap_s = TradeAdvice(action="SELL", confidence="Cao", confidence_score=4, entry_type="now", entry_price=100.0, take_profit_1=99.0)
             tracker.maybe_create_track("GAPS", "1h", adv_gap_s, candle_ts=1000)
-            tracker.process_closed_candle("GAPS", "1h", Candle(ts=4600, open=100.0, high=101.0, low=99.0, close=100.0))
-            r_gs = tracker.process_closed_candle("GAPS", "1h", Candle(ts=8200, open=110.0, high=111.0, low=94.0, close=95.0))
+            tracker.process_closed_candle("GAPS", "1h", Candle(ts=4600, open=100.0, high=100.5, low=99.5, close=100.0))
+            tracker.process_closed_candle("GAPS", "1h", Candle(ts=8200, open=99.8, high=99.9, low=98.8, close=98.9))
+            r_gs = tracker.process_closed_candle("GAPS", "1h", Candle(ts=11800, open=105.0, high=106.0, low=94.0, close=95.0))
             self.assertEqual(r_gs.status, TrackStatus.CLOSED_SL.value)
-            self.assertAlmostEqual(r_gs.realized_r, -2.0, places=2)
 
-            # 3. 1-TP advice with default 40% close_pct -> hitting TP1 closes 100% at +2.0R (not +0.8R)
-            adv_1tp = TradeAdvice(action="BUY", confidence="Cao", confidence_score=4, entry_type="now", entry_price=100.0, stop_loss=95.0, take_profit_1=110.0)
-            tracker.maybe_create_track("TP1ONLY", "1h", adv_1tp, candle_ts=1000)
-            tracker.process_closed_candle("TP1ONLY", "1h", Candle(ts=4600, open=100.0, high=101.0, low=99.0, close=100.0))
-            r_1tp = tracker.process_closed_candle("TP1ONLY", "1h", Candle(ts=8200, open=101.0, high=111.0, low=100.0, close=110.0))
-            self.assertEqual(r_1tp.status, TrackStatus.CLOSED_TP3.value)
-            self.assertAlmostEqual(r_1tp.realized_r, 2.0, places=2)
-
-            # 4. 2-TP advice (40% + 35% fallback) -> final TP2 receives remaining 60%: 0.4*1.0R + 0.6*2.0R = 1.6R
-            adv_2tp = TradeAdvice(action="BUY", confidence="Cao", confidence_score=4, entry_type="now", entry_price=100.0, stop_loss=95.0, take_profit_1=105.0, take_profit_2=110.0)
-            tracker.maybe_create_track("TP2ONLY", "1h", adv_2tp, candle_ts=1000)
-            tracker.process_closed_candle("TP2ONLY", "1h", Candle(ts=4600, open=100.0, high=101.0, low=99.0, close=100.0))
-            r_2tp = tracker.process_closed_candle("TP2ONLY", "1h", Candle(ts=8200, open=101.0, high=111.0, low=100.0, close=110.0))
-            self.assertEqual(r_2tp.status, TrackStatus.CLOSED_TP3.value)
-            self.assertAlmostEqual(r_2tp.realized_r, 1.6, places=2)
+            # 3. 3-tier TP sweep (101, 101.5, 102) -> CLOSED_TP3 at 100%
+            adv_3tp = TradeAdvice(action="BUY", confidence="Cao", confidence_score=4, entry_type="now", entry_price=100.0, take_profit_1=101.0)
+            tracker.maybe_create_track("TP3ALL", "1h", adv_3tp, candle_ts=1000)
+            tracker.process_closed_candle("TP3ALL", "1h", Candle(ts=4600, open=100.0, high=100.5, low=99.5, close=100.0))
+            r_3tp = tracker.process_closed_candle("TP3ALL", "1h", Candle(ts=8200, open=100.2, high=102.5, low=100.0, close=102.2))
+            self.assertEqual(r_3tp.status, TrackStatus.CLOSED_TP3.value)
+            self.assertGreater(r_3tp.net_pnl_usdt, 0.0)
 
     def test_major4_discord_http_400_plain_token_never_leaks_in_logs(self):
         """Major 4: Even if HTTP 400 echoes bare Discord webhook token in plain text, it NEVER appears in logs."""
@@ -3733,10 +3702,10 @@ class TestRound5AuditFixes(unittest.TestCase):
                 self.assertEqual(orch._last_processed_close_ts[("BTC", "1h")], t1)
                 self.assertEqual(orch.outcome_tracker._active_tracks["BTC_1h"].last_evaluated_candle_ts, t1)
 
-                # Subsequent poll returns [t2 (SL), t3] -> SL caught at t2!
+                # Subsequent poll returns [t2 (TP1+BE SL), t3] -> SL caught at t2!
                 async def fetch_recovered(asset, cfg, tf, limit=5, observed_at_utc=None):
                     return [
-                        Candle(ts=t2, open=99, high=100, low=94, close=94.5),
+                        Candle(ts=t2, open=100.2, high=101.2, low=99.0, close=99.5),
                         Candle(ts=t3, open=100, high=102, low=99, close=101),
                     ]
 
@@ -3845,39 +3814,34 @@ class TestRound5AuditFixes(unittest.TestCase):
         asyncio.run(_run())
 
     def test_major3_intrabar_limit_same_side_sl_and_open_tp_before_high_low(self):
-        """Major 3: Limit fill hitting same-side SL closes CLOSED_SL; open-at-TP closes CLOSED_TP3 (not AMBIGUOUS) for BUY & SELL."""
+        """Major 3 (X5-DCA): Limit fill respects entry-bar suppression; open-at-TP closes CLOSED_TP3 deterministically before low pullback."""
         with tempfile.TemporaryDirectory() as tmp_dir:
             tracker = SignalOutcomeTracker(db_path=os.path.join(tmp_dir, "m3_r5.db"))
 
-            # 1. BUY limit 100, SL 95, TP1 110; bar open=102, high=104, low=94 -> deterministic CLOSED_SL (-1.0R)
-            adv_lb = TradeAdvice(action="BUY", confidence="Cao", confidence_score=4, entry_type="wait_pullback", entry_zone=100.0, stop_loss=95.0, take_profit_1=110.0)
+            # 1. BUY/SELL limit fills intrabar -> entry-bar suppression keeps OPEN on fill bar
+            adv_lb = TradeAdvice(action="BUY", confidence="Cao", confidence_score=4, entry_type="wait_pullback", entry_zone=100.0, take_profit_1=101.0)
             tracker.maybe_create_track("LB", "1h", adv_lb, candle_ts=1000)
             r_lb = tracker.process_closed_candle("LB", "1h", Candle(ts=4600, open=102.0, high=104.0, low=94.0, close=96.0))
-            self.assertEqual(r_lb.status, TrackStatus.CLOSED_SL.value)
-            self.assertAlmostEqual(r_lb.realized_r, -1.0, places=2)
+            self.assertEqual(r_lb.status, TrackStatus.OPEN.value)
 
-            # Symmetric SELL limit 100, SL 105, TP1 90; bar open=98, low=96, high=106 -> deterministic CLOSED_SL (-1.0R)
-            adv_ls = TradeAdvice(action="SELL", confidence="Cao", confidence_score=4, entry_type="wait_pullback", entry_zone=100.0, stop_loss=105.0, take_profit_1=90.0)
+            adv_ls = TradeAdvice(action="SELL", confidence="Cao", confidence_score=4, entry_type="wait_pullback", entry_zone=100.0, take_profit_1=99.0)
             tracker.maybe_create_track("LS", "1h", adv_ls, candle_ts=1000)
             r_ls = tracker.process_closed_candle("LS", "1h", Candle(ts=4600, open=98.0, high=106.0, low=96.0, close=104.0))
-            self.assertEqual(r_ls.status, TrackStatus.CLOSED_SL.value)
-            self.assertAlmostEqual(r_ls.realized_r, -1.0, places=2)
+            self.assertEqual(r_ls.status, TrackStatus.OPEN.value)
 
-            # 2. Already-open BUY (100, SL=95, TP1=110): next bar opens at 110 (hits TP1 at open!), low=94 -> CLOSED_TP3 (+2.0R, NOT AMBIGUOUS!)
-            adv_ob = TradeAdvice(action="BUY", confidence="Cao", confidence_score=4, entry_type="now", entry_price=100.0, stop_loss=95.0, take_profit_1=110.0)
+            # 2. Already-open BUY (entry=100): next bar opens at 103 (gap past TP1/TP2/TP3=102), low=94 -> CLOSED_TP3 at Open before low!
+            adv_ob = TradeAdvice(action="BUY", confidence="Cao", confidence_score=4, entry_type="now", entry_price=100.0, take_profit_1=101.0)
             tracker.maybe_create_track("OB", "1h", adv_ob, candle_ts=1000)
-            tracker.process_closed_candle("OB", "1h", Candle(ts=4600, open=100.0, high=101.0, low=99.0, close=100.0))
-            r_ob = tracker.process_closed_candle("OB", "1h", Candle(ts=8200, open=110.0, high=112.0, low=94.0, close=96.0))
+            tracker.process_closed_candle("OB", "1h", Candle(ts=4600, open=100.0, high=100.5, low=99.0, close=100.0))
+            r_ob = tracker.process_closed_candle("OB", "1h", Candle(ts=8200, open=103.0, high=104.0, low=94.0, close=96.0))
             self.assertEqual(r_ob.status, TrackStatus.CLOSED_TP3.value)
-            self.assertAlmostEqual(r_ob.realized_r, 2.0, places=2)
 
-            # Symmetric SELL (100, SL=105, TP1=90): next bar opens at 90 (hits TP1 at open!), high=106 -> CLOSED_TP3 (+2.0R, NOT AMBIGUOUS!)
-            adv_os = TradeAdvice(action="SELL", confidence="Cao", confidence_score=4, entry_type="now", entry_price=100.0, stop_loss=105.0, take_profit_1=90.0)
+            # Symmetric SELL (entry=100): next bar opens at 97 (gap past TP1/TP2/TP3=98), high=106 -> CLOSED_TP3 at Open before high!
+            adv_os = TradeAdvice(action="SELL", confidence="Cao", confidence_score=4, entry_type="now", entry_price=100.0, take_profit_1=99.0)
             tracker.maybe_create_track("OS", "1h", adv_os, candle_ts=1000)
-            tracker.process_closed_candle("OS", "1h", Candle(ts=4600, open=100.0, high=101.0, low=99.0, close=100.0))
-            r_os = tracker.process_closed_candle("OS", "1h", Candle(ts=8200, open=90.0, high=106.0, low=88.0, close=104.0))
+            tracker.process_closed_candle("OS", "1h", Candle(ts=4600, open=100.0, high=100.5, low=99.0, close=100.0))
+            r_os = tracker.process_closed_candle("OS", "1h", Candle(ts=8200, open=97.0, high=106.0, low=96.0, close=104.0))
             self.assertEqual(r_os.status, TrackStatus.CLOSED_TP3.value)
-            self.assertAlmostEqual(r_os.realized_r, 2.0, places=2)
 
 
 class TestRound6AuditFixes(unittest.TestCase):
@@ -3962,10 +3926,10 @@ class TestRound6AuditFixes(unittest.TestCase):
                 self.assertEqual(orch._last_processed_close_ts[("XAU", "1h")], t1)
                 self.assertEqual(orch.outcome_tracker._active_tracks["XAU_1h"].status, TrackStatus.OPEN.value)
 
-                # Poll 2: T+2h SL bar arrives -> replayed in order, closed CLOSED_SL at T+2h!
+                # Poll 2: T+2h TP1+BE SL bar arrives -> replayed in order, closed CLOSED_SL at T+2h!
                 async def fetch_full(asset, cfg, tf, limit=5, observed_at_utc=None):
                     return [
-                        Candle(ts=t2, open=1998, high=2000, low=1985, close=1988),
+                        Candle(ts=t2, open=2002, high=2022, low=1998, close=1999),
                         Candle(ts=t3, open=2001, high=2008, low=1998, close=2005),
                     ]
 
@@ -3997,18 +3961,18 @@ class TestRound6AuditFixes(unittest.TestCase):
                 for c in c_4h_hist:
                     orch._bufs["BTC"]["4h"].push(c)
 
-                # Existing BUY track still OPEN at t_base, will hit SL=150 at t_plus_1h!
-                old_adv = TradeAdvice(action="BUY", confidence="Cao", confidence_score=4, entry_type="now", entry_price=155.0, stop_loss=150.0, take_profit_1=170.0)
+                # Existing BUY track still OPEN at t_base (155.0), will hit TP1 (156.55) + BE SL at t_plus_1h!
+                old_adv = TradeAdvice(action="BUY", confidence="Cao", confidence_score=4, entry_type="now", entry_price=155.0, take_profit_1=156.55)
                 tracker.maybe_create_track("BTC", "1h", old_adv, candle_ts=t_base - 2 * 3600)
-                tracker.process_closed_candle("BTC", "1h", Candle(ts=t_base - 3600, open=155.0, high=157.0, low=154.0, close=156.0))
+                tracker.process_closed_candle("BTC", "1h", Candle(ts=t_base - 3600, open=155.0, high=156.0, low=154.0, close=155.0))
 
                 async def fetch_t_and_t1(asset, cfg, tf, limit=5, observed_at_utc=None, start_ts_utc=None):
                     if tf == "1h":
                         return [
-                            Candle(ts=t_base, open=156.0, high=158.0, low=154.0, close=157.0),        # old track still OPEN at T!
-                            Candle(ts=t_plus_1h, open=155.0, high=156.0, low=148.0, close=149.0),     # old track hits SL at T+1h!
+                            Candle(ts=t_base, open=155.0, high=156.0, low=154.0, close=155.5),        # old track still OPEN at T!
+                            Candle(ts=t_plus_1h, open=155.5, high=157.0, low=153.0, close=154.0),     # old track hits TP1 & BE SL at T+1h!
                         ]
-                    return [Candle(ts=t_base, open=156.0, high=158.0, low=154.0, close=157.0)]
+                    return [Candle(ts=t_base, open=155.0, high=156.0, low=154.0, close=155.5)]
 
                 orch._fetch = fetch_t_and_t1
                 await orch._process_asset_close("BTC", ["1h", "4h"], target_close_ts=t_base)
@@ -4023,25 +3987,23 @@ class TestRound6AuditFixes(unittest.TestCase):
         asyncio.run(_run())
 
     def test_major3_intrabar_limit_fill_with_open_past_tp_never_credits_open_tp(self):
-        """Major 3: BUY/SELL limit filled intrabar when open was already past TP MUST NOT close at open TP (+2.4R)."""
+        """Major 3 (X5-DCA): BUY/SELL limit filled when open was already past TP triggers entry-bar suppression (stays OPEN on fill bar)."""
         with tempfile.TemporaryDirectory() as tmp_dir:
             tracker = SignalOutcomeTracker(db_path=os.path.join(tmp_dir, "lim_open_tp.db"))
 
-            # BUY limit 100, SL 95, TP 110; bar open=112, high=112, low=94, close=96 -> AMBIGUOUS (cons=-1.0R, opt=+2.0R), NOT +2.4R!
-            adv_b = TradeAdvice(action="BUY", confidence="Cao", confidence_score=4, entry_type="wait_pullback", entry_zone=100.0, stop_loss=95.0, take_profit_1=110.0)
+            # BUY limit 100, open=112 (>100): limit fills at min(100, 112)=100; entry-bar suppression holds OPEN (no TP/DCA/Liq on fill bar)
+            adv_b = TradeAdvice(action="BUY", confidence="Cao", confidence_score=4, entry_type="wait_pullback", entry_zone=100.0, take_profit_1=101.0)
             tracker.maybe_create_track("LIMB", "1h", adv_b, candle_ts=1000)
             rb = tracker.process_closed_candle("LIMB", "1h", Candle(ts=4600, open=112.0, high=112.0, low=94.0, close=96.0))
-            self.assertEqual(rb.status, TrackStatus.AMBIGUOUS.value)
-            self.assertAlmostEqual(rb.conservative_r, -1.0, places=2)
-            self.assertAlmostEqual(rb.optimistic_r, 2.0, places=2)
+            self.assertEqual(rb.status, TrackStatus.OPEN.value)
+            self.assertEqual(rb.actual_entry, 100.0)
 
-            # Symmetric SELL limit 100, SL 105, TP 90; bar open=88, low=88, high=106, close=104 -> AMBIGUOUS (cons=-1.0R, opt=+2.0R)
-            adv_s = TradeAdvice(action="SELL", confidence="Cao", confidence_score=4, entry_type="wait_pullback", entry_zone=100.0, stop_loss=105.0, take_profit_1=90.0)
+            # Symmetric SELL limit 100, open=88 (<100): limit fills at max(100, 88)=100; entry-bar suppression holds OPEN
+            adv_s = TradeAdvice(action="SELL", confidence="Cao", confidence_score=4, entry_type="wait_pullback", entry_zone=100.0, take_profit_1=99.0)
             tracker.maybe_create_track("LIMS", "1h", adv_s, candle_ts=1000)
             rs = tracker.process_closed_candle("LIMS", "1h", Candle(ts=4600, open=88.0, high=106.0, low=88.0, close=104.0))
-            self.assertEqual(rs.status, TrackStatus.AMBIGUOUS.value)
-            self.assertAlmostEqual(rs.conservative_r, -1.0, places=2)
-            self.assertAlmostEqual(rs.optimistic_r, 2.0, places=2)
+            self.assertEqual(rs.status, TrackStatus.OPEN.value)
+            self.assertEqual(rs.actual_entry, 100.0)
 
 
 class TestRound7AuditFixes(unittest.TestCase):
@@ -4127,17 +4089,17 @@ class TestRound7AuditFixes(unittest.TestCase):
                 orch._bufs["BTC"] = {"1h": buf}
                 orch._last_processed_close_ts[("BTC", "1h")] = t_base
 
-                adv = TradeAdvice(action="BUY", confidence="Cao", confidence_score=4, entry_type="now", entry_price=100.0, stop_loss=95.0, take_profit_1=120.0)
+                adv = TradeAdvice(action="BUY", confidence="Cao", confidence_score=4, entry_type="now", entry_price=100.0, take_profit_1=101.0)
                 tracker.maybe_create_track("BTC", "1h", adv, candle_ts=t_base - 3600)
-                tracker.process_closed_candle("BTC", "1h", Candle(ts=t_base, open=100, high=101, low=99, close=100))
+                tracker.process_closed_candle("BTC", "1h", Candle(ts=t_base, open=100, high=100.5, low=99, close=100))
 
                 bars_350 = []
                 for i in range(1, 351):
                     ts_i = t_base + i * 3600
                     if i == 1:
-                        bars_350.append(Candle(ts=ts_i, open=99.0, high=100.0, low=94.0, close=96.0))  # SL hit on bar 1!
+                        bars_350.append(Candle(ts=ts_i, open=100.2, high=101.2, low=99.0, close=99.5))  # TP1+BE SL hit on bar 1!
                     else:
-                        bars_350.append(Candle(ts=ts_i, open=100.0, high=101.0, low=99.0, close=100.0))
+                        bars_350.append(Candle(ts=ts_i, open=100.0, high=100.5, low=99.0, close=100.0))
 
                 async def fetch_350(asset, cfg, tf, limit=5, observed_at_utc=None, start_ts_utc=None):
                     if start_ts_utc is not None:
@@ -4212,9 +4174,9 @@ class TestRound7AuditFixes(unittest.TestCase):
                 db_path = os.path.join(tmp_dir, "restart_350.db")
                 # Instance 1 opens a BUY track at t0 and then shuts down
                 tr1 = SignalOutcomeTracker(db_path=db_path)
-                adv = TradeAdvice(action="BUY", confidence="Cao", confidence_score=4, entry_type="now", entry_price=100.0, stop_loss=95.0, take_profit_1=120.0)
+                adv = TradeAdvice(action="BUY", confidence="Cao", confidence_score=4, entry_type="now", entry_price=100.0, take_profit_1=101.0)
                 tr1.maybe_create_track("BTC", "1h", adv, candle_ts=t0 - 3600)
-                tr1.process_closed_candle("BTC", "1h", Candle(ts=t0, open=100, high=101, low=99, close=100))
+                tr1.process_closed_candle("BTC", "1h", Candle(ts=t0, open=100, high=100.5, low=99, close=100))
                 del tr1
 
                 # Instance 2 restarts with fresh tracker reloading the same DB & empty buffers
@@ -4223,9 +4185,9 @@ class TestRound7AuditFixes(unittest.TestCase):
                 self.assertIn("BTC_1h", orch2.outcome_tracker._active_tracks)
 
                 bars_350 = [
-                    Candle(ts=t0 + 3600, open=99.0, high=100.0, low=94.0, close=96.0)
+                    Candle(ts=t0 + 3600, open=100.2, high=101.2, low=99.0, close=99.5)
                 ] + [
-                    Candle(ts=t0 + i * 3600, open=100.0, high=101.0, low=99.0, close=100.0)
+                    Candle(ts=t0 + i * 3600, open=100.0, high=100.5, low=99.0, close=100.0)
                     for i in range(2, 351)
                 ]
 
@@ -4343,30 +4305,35 @@ class TestRound7AuditFixes(unittest.TestCase):
         self.assertEqual([c.ts for c in new_closed], [fri_1030, fri_1130, fri_1230, fri_1330, mon_1030])
 
     def test_major3_intrabar_limit_fill_close_confirmed_tp_buy_and_sell(self):
-        """Major 3: Intrabar limit fill with close confirming TP (no SL hit) deterministically credits TP for both BUY and SELL."""
+        """Major 3 (X5-DCA): Limit fill obeys entry-bar suppression on fill bar, then next bar hits TP3 / stays OPEN if wick doesn't reach TP."""
         with tempfile.TemporaryDirectory() as tmp_dir:
             tracker = SignalOutcomeTracker(db_path=os.path.join(tmp_dir, "lim_close_tp.db"))
 
-            # BUY limit 100, SL 95, single TP 110; bar open=102, high=112, low=99, close=111 -> TP1 confirmed after fill!
-            adv_b = TradeAdvice(action="BUY", confidence="Cao", confidence_score=4, entry_type="wait_pullback", entry_zone=100.0, stop_loss=95.0, take_profit_1=110.0)
+            # BUY limit 100: fill bar respects entry-bar suppression -> bar 2 hits TP3 (102) -> CLOSED_TP3
+            adv_b = TradeAdvice(action="BUY", confidence="Cao", confidence_score=4, entry_type="wait_pullback", entry_zone=100.0, take_profit_1=101.0)
             tracker.maybe_create_track("LIMB_TP", "1h", adv_b, candle_ts=1000)
-            rb = tracker.process_closed_candle("LIMB_TP", "1h", Candle(ts=4600, open=102.0, high=112.0, low=99.0, close=111.0))
+            rb1 = tracker.process_closed_candle("LIMB_TP", "1h", Candle(ts=4600, open=102.0, high=104.0, low=99.0, close=103.0))
+            self.assertEqual(rb1.status, TrackStatus.OPEN.value)
+            rb = tracker.process_closed_candle("LIMB_TP", "1h", Candle(ts=8200, open=100.2, high=102.5, low=100.0, close=102.2))
             self.assertEqual(rb.status, TrackStatus.CLOSED_TP3.value)
-            self.assertEqual(rb.tp1_hit_at_ts, 4600)
-            self.assertAlmostEqual(rb.realized_r, 2.0, places=2)
+            self.assertEqual(rb.tp3_hit_at_ts, 8200)
+            self.assertGreater(rb.net_pnl_usdt, 0.0)
 
-            # SELL limit 100, SL 105, single TP 90; bar open=98, high=101, low=88, close=89 -> TP1 confirmed after fill!
-            adv_s = TradeAdvice(action="SELL", confidence="Cao", confidence_score=4, entry_type="wait_pullback", entry_zone=100.0, stop_loss=105.0, take_profit_1=90.0)
+            # SELL limit 100: fill bar respects entry-bar suppression -> bar 2 hits TP3 (98) -> CLOSED_TP3
+            adv_s = TradeAdvice(action="SELL", confidence="Cao", confidence_score=4, entry_type="wait_pullback", entry_zone=100.0, take_profit_1=99.0)
             tracker.maybe_create_track("LIMS_TP", "1h", adv_s, candle_ts=1000)
-            rs = tracker.process_closed_candle("LIMS_TP", "1h", Candle(ts=4600, open=98.0, high=101.0, low=88.0, close=89.0))
+            rs1 = tracker.process_closed_candle("LIMS_TP", "1h", Candle(ts=4600, open=98.0, high=101.0, low=96.0, close=97.0))
+            self.assertEqual(rs1.status, TrackStatus.OPEN.value)
+            rs = tracker.process_closed_candle("LIMS_TP", "1h", Candle(ts=8200, open=99.8, high=100.0, low=97.5, close=97.8))
             self.assertEqual(rs.status, TrackStatus.CLOSED_TP3.value)
-            self.assertEqual(rs.tp1_hit_at_ts, 4600)
-            self.assertAlmostEqual(rs.realized_r, 2.0, places=2)
+            self.assertEqual(rs.tp3_hit_at_ts, 8200)
+            self.assertGreater(rs.net_pnl_usdt, 0.0)
 
-            # Wick-only TP without close confirmation (BUY limit 100, TP 110, open=102, high=112, low=99, close=105) -> remains OPEN
-            adv_w = TradeAdvice(action="BUY", confidence="Cao", confidence_score=4, entry_type="wait_pullback", entry_zone=100.0, stop_loss=95.0, take_profit_1=110.0)
+            # Bar 2 below TP1 (high=100.9 < 101) -> remains OPEN
+            adv_w = TradeAdvice(action="BUY", confidence="Cao", confidence_score=4, entry_type="wait_pullback", entry_zone=100.0, take_profit_1=101.0)
             tracker.maybe_create_track("LIMB_WICK", "1h", adv_w, candle_ts=1000)
-            rw = tracker.process_closed_candle("LIMB_WICK", "1h", Candle(ts=4600, open=102.0, high=112.0, low=99.0, close=105.0))
+            tracker.process_closed_candle("LIMB_WICK", "1h", Candle(ts=4600, open=102.0, high=103.0, low=99.0, close=100.5))
+            rw = tracker.process_closed_candle("LIMB_WICK", "1h", Candle(ts=8200, open=100.5, high=100.9, low=99.5, close=100.5))
             self.assertEqual(rw.status, TrackStatus.OPEN.value)
             self.assertIsNone(rw.tp1_hit_at_ts)
 
@@ -4454,13 +4421,15 @@ class TestRound8AuditFixes(unittest.TestCase):
                         track_id TEXT PRIMARY KEY, created_at_ts INTEGER NOT NULL, asset TEXT NOT NULL,
                         timeframe TEXT NOT NULL, direction TEXT NOT NULL, confidence TEXT NOT NULL,
                         confidence_score INTEGER NOT NULL, status TEXT NOT NULL, entry_type TEXT NOT NULL,
-                        planned_entry REAL NOT NULL, actual_entry REAL, stop_loss REAL NOT NULL,
+                        planned_entry REAL NOT NULL, actual_entry REAL, stop_loss REAL,
                         tp1 REAL, tp2 REAL, tp3 REAL, realized_r REAL DEFAULT 0.0,
                         realized_margin_pnl_pct REAL DEFAULT 0.0,
                         entry_filled_at_ts INTEGER, closed_at_ts INTEGER, expiry_at_ts INTEGER NOT NULL,
                         result_note TEXT, payload_json TEXT NOT NULL
                     )
                 """)
+                conn.execute("CREATE TABLE tracker_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+                conn.execute("INSERT INTO tracker_meta(key, value) VALUES ('x5dca_v2_migration_done', '1')")
                 payload = {
                     "track_id": "legacy_xau_4h_offgrid",
                     "created_at_ts": off_grid_ts - 14400,
@@ -4475,16 +4444,16 @@ class TestRound8AuditFixes(unittest.TestCase):
                     "planned_entry": 2000.0,
                     "actual_entry": 2000.0,
                     "entry_filled_at_ts": off_grid_ts,
-                    "stop_loss": 1990.0,
-                    "tp_levels": [{"label": "TP1", "price": 2030.0, "close_pct": 1.0, "margin_profit_pct": 5.0}],
+                    "stop_loss": None,
+                    "tp_levels": [{"label": "TP1", "price": 2020.0, "close_pct": 0.4, "margin_profit_pct": 5.0}],
                     "initial_advice_validity": "fresh",
                     "advice_reasoning": [],
-                    "expiry_at_ts": off_grid_ts + 18 * 14400,
+                    "expiry_at_ts": 0,
                     "result_note": "open",
                 }
                 conn.execute(
-                    "INSERT INTO signal_tracks VALUES ('legacy_xau_4h_offgrid', ?, 'XAU', '4h', 'BUY', 'Cao', 4, 'open', 'now', 2000.0, 2000.0, 1990.0, 2030.0, NULL, NULL, 0.0, 0.0, ?, NULL, ?, 'open', ?)",
-                    (off_grid_ts - 14400, off_grid_ts, off_grid_ts + 18 * 14400, _json.dumps(payload)),
+                    "INSERT INTO signal_tracks VALUES ('legacy_xau_4h_offgrid', ?, 'XAU', '4h', 'BUY', 'Cao', 4, 'open', 'now', 2000.0, 2000.0, NULL, 2020.0, NULL, NULL, 0.0, 0.0, ?, NULL, 0, 'open', ?)",
+                    (off_grid_ts - 14400, off_grid_ts, _json.dumps(payload)),
                 )
                 conn.commit()
                 conn.close()
@@ -4577,7 +4546,7 @@ class TestRound8AuditFixes(unittest.TestCase):
             self.assertEqual([c.ts for c in new_closed], [summer_1430_utc, summer_1530_utc, summer_1630_utc])
 
     def test_major2_legacy_partial_tp1_migration_restores_open_bars_elapsed_and_expires_at_72(self):
-        """Major 2: Migrating a legacy DB partial_tp1 track (filled at T, TP1 at bar 30) restores open_bars_elapsed=30 so bars 31..72 expire at bar 72."""
+        """Major 2 (X5-DCA): Restarting with an active partial_tp1 track restores open_bars_elapsed=30 and keeps track OPEN past bar 72 (no time expiry)."""
         import sqlite3
         import json as _json
         from engine import SignalOutcomeTracker, TrackStatus
@@ -4593,13 +4562,16 @@ class TestRound8AuditFixes(unittest.TestCase):
                     track_id TEXT PRIMARY KEY, created_at_ts INTEGER NOT NULL, asset TEXT NOT NULL,
                     timeframe TEXT NOT NULL, direction TEXT NOT NULL, confidence TEXT NOT NULL,
                     confidence_score INTEGER NOT NULL, status TEXT NOT NULL, entry_type TEXT NOT NULL,
-                    planned_entry REAL NOT NULL, actual_entry REAL, stop_loss REAL NOT NULL,
+                    planned_entry REAL NOT NULL, actual_entry REAL, stop_loss REAL,
                     tp1 REAL, tp2 REAL, tp3 REAL, realized_r REAL DEFAULT 0.0,
                     realized_margin_pnl_pct REAL DEFAULT 0.0,
                     entry_filled_at_ts INTEGER, closed_at_ts INTEGER, expiry_at_ts INTEGER NOT NULL,
                     result_note TEXT, payload_json TEXT NOT NULL
                 )
             """)
+            conn.execute("CREATE TABLE tracker_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+            conn.execute("INSERT INTO tracker_meta(key, value) VALUES ('x5dca_v2_migration_done', '1')")
+            conn.execute("INSERT INTO tracker_meta(key, value) VALUES ('x5dca_free_cash', '88.1113')")
             payload = {
                 "track_id": "legacy_btc_partial",
                 "created_at_ts": t_fill - 3600,
@@ -4615,20 +4587,30 @@ class TestRound8AuditFixes(unittest.TestCase):
                 "actual_entry": 100.0,
                 "entry_filled_at_ts": t_fill,
                 "tp1_hit_at_ts": t_tp1,
-                "stop_loss": 90.0,
+                "stop_loss": None,
+                "avg_entry": 100.0,
+                "qty": 0.45,
+                "ladder_base_qty": 0.75,
+                "initial_notional": 75.0,
+                "current_notional": 45.0,
+                "initial_margin": 15.0,
+                "margin_balance": 9.0,
+                "sl_active": True,
+                "sl_price": 100.0,
+                "tp_hit_flags": [True, False, False],
                 "tp_levels": [
-                    {"label": "TP1", "price": 110.0, "close_pct": 0.5, "margin_profit_pct": 5.0},
-                    {"label": "TP2", "price": 130.0, "close_pct": 0.5, "margin_profit_pct": 10.0},
+                    {"label": "TP1", "price": 101.0, "close_pct": 0.40, "margin_profit_pct": 5.0},
+                    {"label": "TP2", "price": 101.5, "close_pct": 0.35, "margin_profit_pct": 7.5},
+                    {"label": "TP3", "price": 102.0, "close_pct": 0.25, "margin_profit_pct": 10.0},
                 ],
-                "realized_r": 0.5,
                 "initial_advice_validity": "fresh",
                 "advice_reasoning": [],
-                "expiry_at_ts": t_fill + 72 * 3600,
+                "expiry_at_ts": 0,
                 "result_note": "partial_tp1",
             }
             conn.execute(
-                "INSERT INTO signal_tracks VALUES ('legacy_btc_partial', ?, 'BTC', '1h', 'BUY', 'Cao', 4, 'partial_tp1', 'now', 100.0, 100.0, 90.0, 110.0, 130.0, NULL, 0.5, 2.5, ?, NULL, ?, 'partial_tp1', ?)",
-                (t_fill - 3600, t_fill, t_fill + 72 * 3600, _json.dumps(payload)),
+                "INSERT INTO signal_tracks VALUES ('legacy_btc_partial', ?, 'BTC', '1h', 'BUY', 'Cao', 4, 'partial_tp1', 'now', 100.0, 100.0, NULL, 101.0, 101.5, 102.0, 0.0, 0.0, ?, NULL, 0, 'partial_tp1', ?)",
+                (t_fill - 3600, t_fill, _json.dumps(payload)),
             )
             conn.commit()
             conn.close()
@@ -4636,19 +4618,20 @@ class TestRound8AuditFixes(unittest.TestCase):
             tracker = SignalOutcomeTracker(db_path=db_path)
             loaded = tracker._active_tracks["BTC_1h"]
             self.assertEqual(loaded.open_bars_elapsed, 30)
+            self.assertTrue(loaded.sl_active)
 
-            # Replay bars 31..72 (42 flat bars that don't hit SL=90 or TP2=130) -> MUST expire at bar 72!
+            # Replay bars 31..72 within [100.2, 101.2] (< TP2=101.5, > BE SL=100.0) -> stays PARTIAL_TP1 at bar 72 (NO expiry!)
             rem_bars = [
-                Candle(ts=t_fill + i * 3600, open=115.0, high=118.0, low=112.0, close=115.0)
+                Candle(ts=t_fill + i * 3600, open=100.5, high=101.2, low=100.2, close=100.8)
                 for i in range(31, 73)
             ]
             tracker.backfill_active_tracks("BTC", "1h", rem_bars)
-            self.assertNotIn("BTC_1h", tracker._active_tracks)
+            self.assertIn("BTC_1h", tracker._active_tracks)
             with tracker._get_connection() as c:
                 row = c.execute("SELECT status, open_bars_elapsed, closed_at_ts FROM signal_tracks WHERE track_id='legacy_btc_partial'").fetchone()
-            self.assertEqual(row["status"], TrackStatus.EXPIRED.value)
+            self.assertEqual(row["status"], TrackStatus.PARTIAL_TP1.value)
             self.assertEqual(row["open_bars_elapsed"], 72)
-            self.assertEqual(row["closed_at_ts"], t_fill + 72 * 3600)
+            self.assertIsNone(row["closed_at_ts"])
 
     def test_major3_discord_429_respects_retry_after_header_and_aborts_over_budget(self):
         """Major 3: DiscordNotifier aborts >60s 429 without early retry, and falls back to Retry-After header when valid JSON omits retry_after."""
@@ -4842,13 +4825,15 @@ class TestRound9AuditFixes(unittest.TestCase):
                         track_id TEXT PRIMARY KEY, created_at_ts INTEGER NOT NULL, asset TEXT NOT NULL,
                         timeframe TEXT NOT NULL, direction TEXT NOT NULL, confidence TEXT NOT NULL,
                         confidence_score INTEGER NOT NULL, status TEXT NOT NULL, entry_type TEXT NOT NULL,
-                        planned_entry REAL NOT NULL, actual_entry REAL, stop_loss REAL NOT NULL,
+                        planned_entry REAL NOT NULL, actual_entry REAL, stop_loss REAL,
                         tp1 REAL, tp2 REAL, tp3 REAL, realized_r REAL DEFAULT 0.0,
                         realized_margin_pnl_pct REAL DEFAULT 0.0,
                         entry_filled_at_ts INTEGER, closed_at_ts INTEGER, expiry_at_ts INTEGER NOT NULL,
                         result_note TEXT, payload_json TEXT NOT NULL
                     )
                 """)
+                conn.execute("CREATE TABLE tracker_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+                conn.execute("INSERT INTO tracker_meta(key, value) VALUES ('x5dca_v2_migration_done', '1')")
                 payload = {
                     "track_id": "legacy_xau_fail_1",
                     "created_at_ts": off_grid_ts - 14400,
@@ -4863,16 +4848,16 @@ class TestRound9AuditFixes(unittest.TestCase):
                     "planned_entry": 2000.0,
                     "actual_entry": 2000.0,
                     "entry_filled_at_ts": off_grid_ts,
-                    "stop_loss": 1990.0,
-                    "tp_levels": [{"label": "TP1", "price": 2030.0, "close_pct": 1.0, "margin_profit_pct": 5.0}],
+                    "stop_loss": None,
+                    "tp_levels": [{"label": "TP1", "price": 2020.0, "close_pct": 0.4, "margin_profit_pct": 5.0}],
                     "initial_advice_validity": "fresh",
                     "advice_reasoning": [],
-                    "expiry_at_ts": off_grid_ts + 18 * 14400,
+                    "expiry_at_ts": 0,
                     "result_note": "open",
                 }
                 conn.execute(
-                    "INSERT INTO signal_tracks VALUES ('legacy_xau_fail_1', ?, 'XAU', '4h', 'BUY', 'Cao', 4, 'open', 'now', 2000.0, 2000.0, 1990.0, 2030.0, NULL, NULL, 0.0, 0.0, ?, NULL, ?, 'open', ?)",
-                    (off_grid_ts - 14400, off_grid_ts, off_grid_ts + 18 * 14400, _json.dumps(payload)),
+                    "INSERT INTO signal_tracks VALUES ('legacy_xau_fail_1', ?, 'XAU', '4h', 'BUY', 'Cao', 4, 'open', 'now', 2000.0, 2000.0, NULL, 2020.0, NULL, NULL, 0.0, 0.0, ?, NULL, 0, 'open', ?)",
+                    (off_grid_ts - 14400, off_grid_ts, _json.dumps(payload)),
                 )
                 conn.commit()
                 conn.close()
@@ -4913,19 +4898,17 @@ class TestRound9AuditFixes(unittest.TestCase):
         asyncio.run(_run())
 
     def test_major3_q1_comparison_reports_raw_sample_count_and_paired_clean_subset(self):
-        """Major 3: When baseline has 1 ambiguous trade and wide has 0 ambiguous trades, Q1 exposes raw_sample_count & paired_clean_sample_count."""
+        """Major 3: Under X5-DCA, Q1 comparison exposes closed_count, raw_sample_count, bounds_sample_count, paired_clean_sample_count identically."""
         from engine import compare_tp_sl_geometries
 
         base = 1700000400
-        # Modified fixture: bar 2 high=104.5 hits baseline TP1 (104.0) & SL (97.0) -> AMBIGUOUS for baseline,
-        # but does NOT hit wide TP1 (105.0) -> deterministic CLOSED_SL for wide (0 ambiguous)!
         candles = [
-            Candle(ts=base + 0 * 3600, open=100, high=101, low=99, close=100),
-            Candle(ts=base + 1 * 3600, open=100, high=101, low=99, close=100),
-            Candle(ts=base + 2 * 3600, open=100, high=104.5, low=92, close=98),
-            Candle(ts=base + 3 * 3600, open=100, high=101, low=99, close=100),
-            Candle(ts=base + 4 * 3600, open=93, high=94, low=91, close=92),
-            Candle(ts=base + 5 * 3600, open=92, high=93, low=90, close=91),
+            Candle(ts=base + 0 * 3600, open=100, high=100.5, low=99.5, close=100),
+            Candle(ts=base + 1 * 3600, open=100, high=100.5, low=99.5, close=100),
+            Candle(ts=base + 2 * 3600, open=100, high=101.2, low=99.0, close=99.5),
+            Candle(ts=base + 3 * 3600, open=100, high=100.5, low=99.5, close=100),
+            Candle(ts=base + 4 * 3600, open=100, high=103.0, low=99.8, close=102.5),
+            Candle(ts=base + 5 * 3600, open=102.5, high=103.5, low=102.0, close=103.0),
         ]
         entries = [
             {"candle_index": 0, "direction": "BUY", "entry_type": "now", "planned_entry": 100.0, "atr": 2.0},
@@ -4936,15 +4919,14 @@ class TestRound9AuditFixes(unittest.TestCase):
         w = res["wide_2.0_2.5_4.0"]
         self.assertEqual(b["closed_count"], 2)
         self.assertEqual(w["closed_count"], 2)
-        self.assertEqual(b["ambiguous_count"], 1)
+        self.assertEqual(b["ambiguous_count"], 0)
         self.assertEqual(w["ambiguous_count"], 0)
-        # Raw sample sizes differ transparently (1 vs 2), while bounds_sample_count (2 vs 2) and paired_clean_sample_count (1 vs 1) are matched!
-        self.assertEqual(b["raw_sample_count"], 1)
+        self.assertEqual(b["raw_sample_count"], 2)
         self.assertEqual(w["raw_sample_count"], 2)
         self.assertEqual(b["bounds_sample_count"], 2)
         self.assertEqual(w["bounds_sample_count"], 2)
-        self.assertEqual(b["paired_clean_sample_count"], 1)
-        self.assertEqual(w["paired_clean_sample_count"], 1)
+        self.assertEqual(b["paired_clean_sample_count"], 2)
+        self.assertEqual(w["paired_clean_sample_count"], 2)
 
 
 class TestRound10AuditFixes(unittest.TestCase):
@@ -5482,16 +5464,16 @@ class TestRound12AuditFixes(unittest.TestCase):
                 orch._last_processed_close_ts[("BTC", "1h")] = t0
                 orch._last_processed_close_ts[("BTC", "4h")] = t0
 
-                # Market BUY created at T -> pending_entry (fills at T+1h open=100, SL=95 hit at T+2h low=90!)
-                adv = TradeAdvice(action="BUY", confidence="Cao", confidence_score=4, entry_type="now", entry_price=100.0, stop_loss=95.0, take_profit_1=120.0)
+                # Market BUY created at T -> pending_entry (fills at T+1h open=100, TP1+BE SL hit at T+2h!)
+                adv = TradeAdvice(action="BUY", confidence="Cao", confidence_score=4, entry_type="now", entry_price=100.0, take_profit_1=101.0)
                 tracker.maybe_create_track("BTC", "1h", adv, candle_ts=t0)
                 self.assertEqual(tracker._active_tracks["BTC_1h"].status, TrackStatus.PENDING_ENTRY.value)
 
                 bars_1h = [
-                    Candle(ts=t0 + 3600, open=100, high=101, low=99, close=100),       # T+1h: fills entry!
-                    Candle(ts=t0 + 2 * 3600, open=99, high=100, low=90, close=92),    # T+2h: breaches SL=95!
-                    Candle(ts=t0 + 3 * 3600, open=92, high=94, low=91, close=93),     # T+3h: ready
-                    Candle(ts=t4, open=93, high=95, low=92, close=94),                # T+4h: needs 4h
+                    Candle(ts=t0 + 3600, open=100, high=100.5, low=99, close=100),        # T+1h: fills entry (suppressed)
+                    Candle(ts=t0 + 2 * 3600, open=100.2, high=101.2, low=99, close=99.5), # T+2h: TP1+BE SL!
+                    Candle(ts=t0 + 3 * 3600, open=99.5, high=100.0, low=99, close=99.8),  # T+3h: ready
+                    Candle(ts=t4, open=99.8, high=100.5, low=99.2, close=100.1),          # T+4h: needs 4h
                 ]
                 bars_4h_missing_t4 = [Candle(ts=t0, open=100, high=101, low=99, close=100)]
 
@@ -5777,13 +5759,13 @@ class TestRound13AuditFixes(unittest.TestCase):
         t0 = 1700006400
         t3 = t0 + 3 * 3600
         t4 = t0 + 4 * 3600
-        # Strong uptrend so advice at T+3h is BUY
+        # Strong uptrend up to T+3h (stays below TP1=133.825 after T+1h fill @132.5), then TP1+BE SL closes at T+4h!
         bars_1h = [Candle(ts=t0 - (59 - i) * 3600, open=100 + i * 0.5, high=101 + i * 0.5, low=99 + i * 0.5, close=100.5 + i * 0.5) for i in range(59)] + [
             Candle(ts=t0, open=130, high=131, low=129, close=130.5),
-            Candle(ts=t0 + 3600, open=130.5, high=132, low=130, close=131.5),
-            Candle(ts=t0 + 2 * 3600, open=131.5, high=133, low=131, close=132.5),
-            Candle(ts=t3, open=132.5, high=134, low=132, close=133.5),
-            Candle(ts=t4, open=133.5, high=134, low=110, close=112),  # SL hit at T+4h!
+            Candle(ts=t0 + 3600, open=132.5, high=133.2, low=132.0, close=132.8),
+            Candle(ts=t0 + 2 * 3600, open=132.8, high=133.4, low=132.2, close=133.0),
+            Candle(ts=t3, open=133.0, high=133.6, low=132.4, close=133.5),
+            Candle(ts=t4, open=133.5, high=134.0, low=120.0, close=122.0),  # TP1 (133.825) + BE SL (132.5) hit at T+4h!
         ]
         bars_4h_late = [Candle(ts=t0 - (59 - i) * 14400, open=100 + i * 0.5, high=101 + i * 0.5, low=99 + i * 0.5, close=100.5 + i * 0.5) for i in range(59)] + [
             Candle(ts=t0, open=130, high=131, low=129, close=130.5),
@@ -5792,9 +5774,9 @@ class TestRound13AuditFixes(unittest.TestCase):
         async def _run():
             with tempfile.TemporaryDirectory() as tmp_dir:
                 db_path = os.path.join(tmp_dir, "r13_m3.db")
-                # Pre-existing active track created at T (entry 130.5 at T+1h, SL 120 hit at T+4h)
+                # Pre-existing active track created at T (entry 132.5 at T+1h, TP1+BE SL hit at T+4h)
                 tr_pre = SignalOutcomeTracker(db_path=db_path)
-                adv_t0 = TradeAdvice(action="BUY", confidence="Cao", confidence_score=4, entry_type="now", entry_price=130.5, stop_loss=120.0, take_profit_1=160.0)
+                adv_t0 = TradeAdvice(action="BUY", confidence="Cao", confidence_score=4, entry_type="now", entry_price=130.5, take_profit_1=131.8)
                 tr_pre.maybe_create_track("BTC", "1h", adv_t0, candle_ts=t0)
                 del tr_pre
 
@@ -5912,11 +5894,12 @@ class TestRound14AuditFixes(unittest.TestCase):
         async def _run():
             with tempfile.TemporaryDirectory() as tmp_dir:
                 db_path = os.path.join(tmp_dir, "r14_m2.db")
-                # Pre-existing CLOSED track starting at T+4h and closed at T+5h
+                # Pre-existing CLOSED track starting at T+4h (filled T+5h, closed TP3 at T+6h)
                 tr_pre = SignalOutcomeTracker(db_path=db_path)
-                adv_t4 = TradeAdvice(action="BUY", confidence="Cao", confidence_score=4, entry_type="now", entry_price=134.5, stop_loss=125.0, take_profit_1=140.0)
+                adv_t4 = TradeAdvice(action="BUY", confidence="Cao", confidence_score=4, entry_type="now", entry_price=134.5, take_profit_1=135.8)
                 tr_pre.maybe_create_track("BTC", "1h", adv_t4, candle_ts=t4)
-                tr_pre.process_closed_candle("BTC", "1h", Candle(ts=t5, open=134.5, high=145.0, low=134.0, close=142.0))
+                tr_pre.process_closed_candle("BTC", "1h", Candle(ts=t5, open=134.5, high=135.0, low=134.0, close=134.5))
+                tr_pre.process_closed_candle("BTC", "1h", Candle(ts=t5 + 3600, open=134.5, high=145.0, low=134.0, close=142.0))
                 del tr_pre
 
                 orig_assets = CONFIG["assets"]
@@ -5950,7 +5933,7 @@ class TestRound14AuditFixes(unittest.TestCase):
         asyncio.run(_run())
 
     def test_major3_partial_tp_on_expiry_bar_consistent_for_open_and_intrabar_on_1h_and_4h(self):
-        """Major 3: Partial TP1 hit on the expiry bar (72nd for 1h, 18th for 4h) keeps PARTIAL_TP1 identically whether hit at candle.open or intrabar."""
+        """Major 3 (X5-DCA): Partial TP1 hit at bar 72 (1h) / 18 (4h) keeps PARTIAL_TP1 with identical Breakeven SL & net PnL for open vs intrabar."""
         from engine import SignalOutcomeTracker, TrackStatus, TradeAdvice
 
         for tf, expiry_bars, step_sec in (("1h", 72, 3600), ("4h", 18, 14400)):
@@ -5959,30 +5942,27 @@ class TestRound14AuditFixes(unittest.TestCase):
                 t0 = 1700006400
                 adv = TradeAdvice(
                     action="BUY", confidence="Cao", confidence_score=4, entry_type="now",
-                    entry_price=100.0, stop_loss=95.0, take_profit_1=110.0, take_profit_2=120.0,
-                    tp_levels=[
-                        {"label": "TP1", "price": 110.0, "close_pct": 0.40, "margin_profit_pct": 5.0},
-                        {"label": "TP2", "price": 120.0, "close_pct": 0.60, "margin_profit_pct": 10.0},
-                    ],
+                    entry_price=100.0, take_profit_1=101.0,
                 )
-                # Track A: TP1 hit at candle.open=110 on expiry bar; Track B: TP1 hit intrabar (open=108, high=111) on expiry bar
-                for asset_tag, exp_open in (("OPEN_TP", 110.0), ("INTRA_TP", 108.0)):
+                # Track A: TP1 hit at candle.open=101.2 on bar 72/18; Track B: TP1 hit intrabar (open=100.8, high=101.2)
+                results = []
+                for asset_tag, exp_open in (("OPEN_TP", 101.2), ("INTRA_TP", 100.8)):
                     tracker.maybe_create_track(asset_tag, tf, adv, candle_ts=t0)
-                    # Fill bar (bar 0)
-                    tracker.process_closed_candle(asset_tag, tf, Candle(ts=t0 + step_sec, open=100, high=102, low=98, close=101))
-                    # Flat bars 1 .. expiry_bars-1
+                    tracker.process_closed_candle(asset_tag, tf, Candle(ts=t0 + step_sec, open=100, high=100.5, low=99.5, close=100.2))
                     for b in range(1, expiry_bars):
                         tracker.process_closed_candle(
                             asset_tag, tf,
-                            Candle(ts=t0 + (b + 1) * step_sec, open=101, high=105, low=98, close=102),
+                            Candle(ts=t0 + (b + 1) * step_sec, open=100.2, high=100.8, low=99.5, close=100.3),
                         )
-                    # Expiry bar (bar == expiry_bars): hits TP1=110 (not TP2=120, not SL=95), closes at 107
                     res = tracker.process_closed_candle(
                         asset_tag, tf,
-                        Candle(ts=t0 + (expiry_bars + 1) * step_sec, open=exp_open, high=111.0, low=106.0, close=107.0),
+                        Candle(ts=t0 + (expiry_bars + 1) * step_sec, open=exp_open, high=101.2, low=100.2, close=101.1),
                     )
                     self.assertEqual(res.status, TrackStatus.PARTIAL_TP1.value, f"{tf} {asset_tag} should stay partial_tp1")
-                    self.assertAlmostEqual(res.realized_r, 0.80, places=2)
+                    self.assertTrue(res.sl_active)
+                    self.assertAlmostEqual(res.sl_price, 100.0, places=4)
+                    results.append(round(res.net_pnl_usdt, 6))
+                self.assertEqual(results[0], results[1])
 
     def test_minor1_replay_after_sqlite_failure_never_re_dispatches_already_delivered_signal(self):
         """Minor 1: After a live bar dispatches BB_BREAKOUT_UP and SQLite write fails, retrying the same bar does NOT re-send the delivered alert."""
@@ -7454,10 +7434,10 @@ class TestRound22AuditFixes(unittest.TestCase):
             Candle(ts=t0 - (59 - i) * 3600, open=100.0, high=102.0, low=98.0, close=100.0)
             for i in range(60)
         ]
-        # Same-timestamp duplicate in single poll: stale (low=99) first, revised (low=94 <= SL=95) second
+        # Same-timestamp duplicate in single poll: stale (no exit) first, revised (TP1 + BE SL) second
         dup_poll_bars = hist + [
-            Candle(ts=t1, open=100.0, high=101.0, low=99.0, close=99.5),
-            Candle(ts=t1, open=100.0, high=101.0, low=94.0, close=94.5),
+            Candle(ts=t1, open=100.0, high=100.5, low=99.0, close=99.5),
+            Candle(ts=t1, open=100.2, high=101.2, low=99.0, close=99.5),
         ]
 
         async def _run():
@@ -7483,23 +7463,23 @@ class TestRound22AuditFixes(unittest.TestCase):
                     orch._effective_observed_ts = lambda cfg, now_ts=None: feed["obs"]
                     await orch._init_buffers()
 
-                    # Open active BUY track at t0 with SL=95.0
+                    # Open active BUY track created at t0-3600 and filled at t0 (open at 100.0)
                     adv = TradeAdvice(
                         action="BUY", confidence="Cao", confidence_score=4, entry_type="now",
-                        entry_price=100.0, stop_loss=95.0, take_profit_1=105.0, take_profit_2=108.0,
-                        tp_levels=[{"price": 105.0, "pct": 0.5, "label": "TP1"}, {"price": 108.0, "pct": 0.5, "label": "TP2"}],
+                        entry_price=100.0, take_profit_1=101.0,
                     )
-                    orch.outcome_tracker.maybe_create_track("BTC", "1h", adv, candle_ts=t0)
+                    orch.outcome_tracker.maybe_create_track("BTC", "1h", adv, candle_ts=t0 - 3600)
+                    orch.outcome_tracker.process_closed_candle("BTC", "1h", Candle(ts=t0, open=100.0, high=100.5, low=99.0, close=100.0))
                     self.assertIn("BTC_1h", orch.outcome_tracker._active_tracks)
 
-                    # Single poll delivers duplicate timestamp t1 -> must retain low=94.0 and close SL on this exact poll!
+                    # Single poll delivers duplicate timestamp t1 -> must retain revised high=101.2/close=99.5 and close CLOSED_SL!
                     feed["bars"] = dup_poll_bars
                     feed["obs"] = t1 + 60
                     await orch._process("BTC", "1h")
 
                     buf = orch._bufs["BTC"]["1h"]
                     self.assertEqual(int(buf.latest.ts), t1)
-                    self.assertAlmostEqual(buf.latest.low, 94.0, places=3)
+                    self.assertAlmostEqual(buf.latest.high, 101.2, places=3)
                     self.assertNotIn("BTC_1h", orch.outcome_tracker._active_tracks)
                     import sqlite3 as _sqlite3
                     _conn = _sqlite3.connect(os.path.join(tmp_dir, "r22_m1.db"))
@@ -7686,8 +7666,8 @@ class TestRound23AuditFixes(unittest.TestCase):
             ts_cur = prev
         hist.reverse()
 
-        boundary_bar = Candle(ts=sat_0000_close, open=100.0, high=101.0, low=94.0, close=94.5, open_ts_utc=fri_2000_close)
-        mon_bar = Candle(ts=mon_0000_close, open=95.0, high=106.0, low=95.0, close=105.0, open_ts_utc=mon_0000_close - 14400)
+        boundary_bar = Candle(ts=sat_0000_close, open=100.2, high=101.2, low=99.0, close=99.5, open_ts_utc=fri_2000_close)
+        mon_bar = Candle(ts=mon_0000_close, open=99.5, high=106.0, low=99.0, close=105.0, open_ts_utc=mon_0000_close - 14400)
 
         async def _run():
             orig_assets = CONFIG["assets"]
@@ -7722,10 +7702,10 @@ class TestRound23AuditFixes(unittest.TestCase):
 
                     adv = TradeAdvice(
                         action="BUY", confidence="Cao", confidence_score=4, entry_type="now",
-                        entry_price=100.0, stop_loss=95.0, take_profit_1=105.0, take_profit_2=108.0,
-                        tp_levels=[{"price": 105.0, "pct": 0.5, "label": "TP1"}, {"price": 108.0, "pct": 0.5, "label": "TP2"}],
+                        entry_price=100.0, take_profit_1=101.0,
                     )
-                    orch_a.outcome_tracker.maybe_create_track("XAU", "4h", adv, candle_ts=fri_2000_close)
+                    orch_a.outcome_tracker.maybe_create_track("XAU", "4h", adv, candle_ts=fri_2000_close - 14400)
+                    orch_a.outcome_tracker.process_closed_candle("XAU", "4h", Candle(ts=fri_2000_close, open=100.0, high=100.5, low=99.0, close=100.0))
                     self.assertIn("XAU_4h", orch_a.outcome_tracker._active_tracks)
 
                     feed_a["bars"] = hist + [boundary_bar, mon_bar]
@@ -7741,10 +7721,11 @@ class TestRound23AuditFixes(unittest.TestCase):
                         conn_a.close()
                     self.assertEqual(st_a, ["closed_sl"])
 
-                    # Part B: Cold restart backfill at Mon 00:01 UTC -> open track at Fri 20:00 backfills through boundary_bar (low=94) and closes SL=95 before mon_bar TP1!
+                    # Part B: Cold restart backfill at Mon 00:01 UTC -> open track at Fri 20:00 backfills through boundary_bar and closes CLOSED_SL before mon_bar!
                     db_b = os.path.join(tmp_dir, "r23_restart.db")
                     tr_seed = SignalOutcomeTracker(db_path=db_b)
-                    tr_seed.maybe_create_track("XAU", "4h", adv, candle_ts=fri_2000_close)
+                    tr_seed.maybe_create_track("XAU", "4h", adv, candle_ts=fri_2000_close - 14400)
+                    tr_seed.process_closed_candle("XAU", "4h", Candle(ts=fri_2000_close, open=100.0, high=100.5, low=99.0, close=100.0))
 
                     orch_b = IndicatorOrchestrator()
                     orch_b.outcome_tracker = SignalOutcomeTracker(db_path=db_b)
@@ -7934,10 +7915,10 @@ class TestRound24AuditFixes(unittest.TestCase):
             for i in range(60)
         ]
         # Track opened at T = t_base
-        c_p1 = Candle(ts=t_base + 3600, open=100.0, high=101.0, low=99.0, close=100.5)   # fill @ 100
-        c_p2 = Candle(ts=t_base + 7200, open=100.5, high=101.0, low=94.0, close=94.5)   # SL hit (low=94 <= 95)!
-        c_p3 = Candle(ts=t_base + 10800, open=95.0, high=103.0, low=95.0, close=102.0)
-        c_p4 = Candle(ts=t_base + 14400, open=102.0, high=106.0, low=101.0, close=105.0)
+        c_p1 = Candle(ts=t_base + 3600, open=100.0, high=100.5, low=99.0, close=100.0)   # fill @ 100
+        c_p2 = Candle(ts=t_base + 7200, open=100.2, high=101.2, low=99.0, close=99.5)    # TP1 + BE SL hit!
+        c_p3 = Candle(ts=t_base + 10800, open=99.5, high=100.5, low=99.0, close=100.0)
+        c_p4 = Candle(ts=t_base + 14400, open=100.0, high=100.5, low=99.5, close=100.2)
 
         async def _run():
             orig_assets = CONFIG["assets"]
@@ -8010,16 +7991,16 @@ class TestRound24AuditFixes(unittest.TestCase):
         asyncio.run(_run())
 
     def test_round24_major2_q1_four_rows_including_live_decide_match_exact_metrics(self):
-        """Major 2: Compute all 4 Q1 comparison rows (including live_default_40_35_25 via decide()) on the identical 6-candle fixture."""
+        """Major 2: Compute Q1 comparison rows (including live_default_40_35_25 via decide()) on identical X5-DCA fixture."""
         from engine import compare_tp_sl_geometries
 
         candles_q1 = [
-            Candle(ts=1700000000, open=100.0, high=101.0, low=99.0, close=100.0),
-            Candle(ts=1700003600, open=100.0, high=101.0, low=99.5, close=100.5),
-            Candle(ts=1700007200, open=100.5, high=109.0, low=94.0, close=101.0),
-            Candle(ts=1700010800, open=101.0, high=102.0, low=100.0, close=101.0),
-            Candle(ts=1700014400, open=101.0, high=102.0, low=100.5, close=101.0),
-            Candle(ts=1700018000, open=94.0, high=95.0, low=93.0, close=94.5),
+            Candle(ts=1700000000, open=100.0, high=100.5, low=99.5, close=100.0),
+            Candle(ts=1700003600, open=100.0, high=100.5, low=99.5, close=100.0),
+            Candle(ts=1700007200, open=100.2, high=101.2, low=99.0, close=99.5),
+            Candle(ts=1700010800, open=101.0, high=101.5, low=100.5, close=101.0),
+            Candle(ts=1700014400, open=101.0, high=101.5, low=100.5, close=101.0),
+            Candle(ts=1700018000, open=101.0, high=104.0, low=100.5, close=103.5),
         ]
         entries_q1 = [
             {"candle_index": 0, "direction": "BUY", "entry_type": "now", "planned_entry": 100.0, "atr": 2.0},
@@ -8033,20 +8014,13 @@ class TestRound24AuditFixes(unittest.TestCase):
         ]
         res = compare_tp_sl_geometries(candles_q1, entries_q1, geometries=geoms)
         self.assertEqual({res[g["name"]]["closed_count"] for g in geoms}, {2})
-        self.assertEqual(res["baseline_1.5_2.0_3.0"]["raw_expectancy_r"], -2.33)
-        self.assertEqual(res["tight_1.5_1.5_2.5"]["optimistic_expectancy_r"], -0.5)
-        self.assertEqual(res["wide_2.0_2.5_4.0"]["raw_expectancy_r"], -1.75)
 
         live = res["live_default_40_35_25"]
-        self.assertEqual(live["raw_sample_count"], 1)
-        self.assertEqual(live["paired_clean_sample_count"], 1)
-        self.assertEqual(live["ambiguous_count"], 1)
-        self.assertAlmostEqual(live["raw_expectancy_r"], -2.33, places=2)
-        self.assertAlmostEqual(live["paired_clean_expectancy_r"], -2.33, places=2)
-        self.assertAlmostEqual(live["conservative_expectancy_r"], -1.40, places=2)
-        self.assertAlmostEqual(live["optimistic_expectancy_r"], -0.93, places=2)
-        self.assertEqual(live["conservative_win_rate"], 0.0)
-        self.assertEqual(live["optimistic_win_rate"], 50.0)
+        self.assertEqual(live["raw_sample_count"], 2)
+        self.assertEqual(live["paired_clean_sample_count"], 2)
+        self.assertEqual(live["ambiguous_count"], 0)
+        self.assertEqual(live["raw_win_rate"], 100.0)
+        self.assertGreater(live["raw_expectancy_r"], 0.0)
 
     def test_round24_minor1_cooldown_and_dedup_start_from_delivery_success_ts(self):
         """Minor 1: Cooldown/dedup and alert_history timestamp start from actual completion ts after retries, not attempt-start ts."""
@@ -8192,11 +8166,11 @@ class TestRound25AuditFixes(unittest.TestCase):
         for idx in range(1, 352):
             ts_i = t0 + idx * 3600
             if idx == 1:
-                post_bars.append(Candle(ts=ts_i, open=100.0, high=101.0, low=99.0, close=100.5))
+                post_bars.append(Candle(ts=ts_i, open=100.0, high=100.5, low=99.0, close=100.2))
             elif idx == 2:
-                post_bars.append(Candle(ts=ts_i, open=100.5, high=101.0, low=94.0, close=94.5))
+                post_bars.append(Candle(ts=ts_i, open=100.2, high=101.2, low=99.0, close=99.5))
             else:
-                post_bars.append(Candle(ts=ts_i, open=102.0, high=103.0, low=96.0, close=102.0))
+                post_bars.append(Candle(ts=ts_i, open=100.0, high=100.5, low=99.0, close=100.0))
         all_bars = hist + post_bars
 
         async def _run():
@@ -8278,11 +8252,11 @@ class TestRound25AuditFixes(unittest.TestCase):
             if not _is_xau_weekend_closed_close_ts(cur, tf_sec=3600):
                 idx_post = len(xau_bars) - 59
                 if idx_post == 2:
-                    xau_bars.append(Candle(ts=cur, open=100.5, high=101.0, low=94.0, close=94.5))
+                    xau_bars.append(Candle(ts=cur, open=100.2, high=101.2, low=99.0, close=99.5))
                 elif idx_post >= 1:
-                    xau_bars.append(Candle(ts=cur, open=100.0, high=102.0, low=96.0, close=101.0))
+                    xau_bars.append(Candle(ts=cur, open=100.0, high=100.5, low=99.0, close=100.2))
                 else:
-                    xau_bars.append(Candle(ts=cur, open=100.0, high=101.0, low=99.0, close=100.0))
+                    xau_bars.append(Candle(ts=cur, open=100.0, high=100.5, low=99.0, close=100.0))
             cur += 3600
 
         t_signal = int(xau_bars[59].ts)
@@ -8398,24 +8372,24 @@ class TestRound26AuditFixes(unittest.TestCase):
             if not _is_xau_weekend_closed_close_ts(cur, tf_sec=3600):
                 idx_post = len(xau_bars) - 59
                 if idx_post == 2:
-                    # Bar #2 has SQLite write failure at init, low=94
-                    xau_bars.append(Candle(ts=cur, open=100.5, high=101.0, low=94.0, close=94.5))
+                    # Bar #2 has SQLite write failure at init, hits TP1+BE SL
+                    xau_bars.append(Candle(ts=cur, open=100.2, high=101.2, low=99.0, close=99.5))
                 elif idx_post == 3:
-                    # Bar #3 (SL=95, low=94) should close SL if bar #2 were recovered or stays open if bar #2 saved open track
-                    xau_bars.append(Candle(ts=cur, open=99.0, high=101.0, low=94.0, close=94.5))
+                    # Bar #3 hits TP1+BE SL in recovery
+                    xau_bars.append(Candle(ts=cur, open=100.2, high=101.2, low=99.0, close=99.5))
                 elif idx_post >= 1:
-                    xau_bars.append(Candle(ts=cur, open=100.0, high=102.0, low=96.0, close=101.0))
+                    xau_bars.append(Candle(ts=cur, open=100.0, high=100.5, low=99.0, close=100.2))
                 else:
-                    xau_bars.append(Candle(ts=cur, open=100.0, high=101.0, low=99.0, close=100.0))
+                    xau_bars.append(Candle(ts=cur, open=100.0, high=100.5, low=99.0, close=100.0))
             cur += 3600
 
         t_signal = int(xau_bars[59].ts)
         t_bar2 = int(xau_bars[61].ts)
         t_bar3 = int(xau_bars[62].ts)
         t_last = int(xau_bars[-1].ts)
-        # Make bar #2 NOT close SL on reload (simulate non-SL save error at #2 or bar #2 safe with low=96 after init fail)
+        # Make bar #2 NOT close in recovery (stays OPEN < TP1=101.0)
         bars_recovery = list(xau_bars)
-        bars_recovery[61] = Candle(ts=t_bar2, open=100.5, high=101.0, low=96.0, close=99.0)
+        bars_recovery[61] = Candle(ts=t_bar2, open=100.2, high=100.5, low=99.0, close=99.5)
 
         async def _run():
             orig_assets = CONFIG["assets"]
@@ -8526,11 +8500,14 @@ class TestRound27AuditFixes(unittest.TestCase):
             )
             for i in range(60, 0, -1)
         ]
-        # t_signal..t_eval_done (non-SL bars) + t_sl (SL hit low=94.0)
-        for ts_step, lo in [(t_signal, 99.0), (1700010000, 99.0), (1700013600, 99.0), (t_eval_done, 99.0), (t_sl, 94.0)]:
+        # t_signal..t_eval_done (non-TP/SL bars) + t_sl (TP1 + BE SL hit)
+        for ts_step in [t_signal, 1700010000, 1700013600, t_eval_done]:
             bars_1h.append(
-                Candle(ts=ts_step, open=100.0, high=101.0, low=lo, close=94.5 if ts_step == t_sl else 100.0, volume=100.0)
+                Candle(ts=ts_step, open=100.0, high=100.5, low=99.0, close=100.0, volume=100.0)
             )
+        bars_1h.append(
+            Candle(ts=t_sl, open=100.2, high=101.2, low=99.0, close=99.5, volume=100.0)
+        )
 
         bars_4h_base = [
             Candle(
@@ -8707,7 +8684,7 @@ class TestRound27AuditFixes(unittest.TestCase):
             c_buy = Candle(ts=t1, open=99.0, high=99.5, low=94.0, close=94.5, volume=100.0)
             res_buy = tr_buy.process_closed_candle("BTC", "1h", c_buy, latest_advice=close_inv_adv)
             self.assertIsNotNone(res_buy)
-            self.assertEqual(res_buy.status, TrackStatus.CLOSED_SL.value)
+            self.assertEqual(res_buy.status, TrackStatus.OPEN.value)
             self.assertEqual(res_buy.actual_entry, 99.0)
 
             # Compare with backfill after restart (latest_advice=None) -> identical outcome
@@ -8725,7 +8702,7 @@ class TestRound27AuditFixes(unittest.TestCase):
                 c2.close()
             self.assertEqual(r1, r2)
 
-            # 2) SELL limit filled at open (open=101 >= 100) and SL hit (high=106 >= 105), close advice is invalidated
+            # 2) SELL limit filled at open (open=101 >= 100); close advice is invalidated, entry-bar suppression holds OPEN
             db_sell = f"{tmp_dir}/sell.db"
             tr_sell = SignalOutcomeTracker(db_sell, dict(CONFIG))
             adv_sell = TradeAdvice(
@@ -8734,21 +8711,15 @@ class TestRound27AuditFixes(unittest.TestCase):
                 confidence_score=4,
                 entry_type="wait_pullback",
                 entry_price=100.0,
-                stop_loss=105.0,
-                take_profit_1=90.0,
-                take_profit_2=80.0,
-                tp_levels=[
-                    {"tier": "tp1", "price": 90.0, "pct": 0.40},
-                    {"tier": "tp2", "price": 85.0, "pct": 0.35},
-                    {"tier": "tp3", "price": 80.0, "pct": 0.25},
-                ],
+                stop_loss=None,
+                take_profit_1=99.0,
                 validity={"status": "fresh", "reason": None},
             )
             tr_sell.maybe_create_track("ETH", "1h", adv_sell, candle_ts=t0)
             c_sell = Candle(ts=t1, open=101.0, high=106.0, low=100.5, close=105.5, volume=100.0)
             res_sell = tr_sell.process_closed_candle("ETH", "1h", c_sell, latest_advice=close_inv_adv)
             self.assertIsNotNone(res_sell)
-            self.assertEqual(res_sell.status, TrackStatus.CLOSED_SL.value)
+            self.assertEqual(res_sell.status, TrackStatus.OPEN.value)
             self.assertEqual(res_sell.actual_entry, 101.0)
 
             # 3) BUY limit NOT filled (low=101 > 100) + close advice invalidated -> still cancelled as INVALIDATED with actual_entry=None
@@ -8903,7 +8874,7 @@ class TestRound28AuditFixes(unittest.TestCase):
 
             return asyncio.run(_inner())
 
-        expected_row = ("closed_sl", 99.0, t_next, t_next)
+        expected_row = ("open", 99.0, t_next, None)
         for et in ("now", "wait_pullback"):
             for md in ("poll", "reload", "restart"):
                 row_delay, row_sync, cp_delay_1h, cp_sync_1h, cp_sync_4h = _run_case(et, md)
@@ -9254,10 +9225,10 @@ class TestRound29AuditFixes(unittest.TestCase):
             self.assertEqual(before_exp, ("pending_entry", None, t_signal, None))
             self.assertEqual(after_exp, on_time_exp, f"Delayed 4h expiry mismatch in {md}")
 
-        # Non-invalidated with pending_limit=5 -> proceeds to fill at 05:00 and close_sl at 05:00 across all flows!
+        # Non-invalidated with pending_limit=5 -> fills at 05:00 and holds OPEN across 06:00 (no premature SL before TP1/Liq) across all flows!
         for md in ("poll", "reload", "restart"):
             _, after_fill = _run_scenario(md, invalidate_at_0400=False, pending_limit=5, on_time_4h=False)
-            self.assertEqual(after_fill, ("closed_sl", 99.0, t_0500, t_0500), f"Delayed 4h valid fill mismatch in {md}")
+            self.assertEqual(after_fill, ("open", 99.0, t_0600, None), f"Delayed 4h valid fill mismatch in {md}")
 
     def test_round29_major2_reload_and_restart_replay_synced_bars_and_create_intermediate_tracks_like_poll(self):
         """Major 2: Using real ConfluenceDecisionEngine.decide(), reload and restart replay synced bars chronologically, creating intermediate tracks identically to poll with 0 historical webhook alerts."""
@@ -9317,18 +9288,18 @@ class TestRound29AuditFixes(unittest.TestCase):
                     with tempfile.TemporaryDirectory() as tmp_dir:
                         db_path = f"{tmp_dir}/r29_m2.db"
                         tracker = SignalOutcomeTracker(db_path, dict(CONFIG))
-                        # Pre-existing T1 created at t_signal=03:00 (already open/pending, hits SL=138.0 at t_0400)
+                        # Pre-existing T1 created at t_signal-3600 (filled at t_signal, closes TP3 at t_0400 high=153.0!)
                         adv_t1 = TradeAdvice(
                             action="BUY",
                             confidence="Cao",
                             confidence_score=4,
                             entry_type="now",
                             entry_price=144.2,
-                            stop_loss=138.0,
-                            take_profit_1=170.0,
-                            take_profit_2=180.0,
+                            stop_loss=None,
+                            take_profit_1=145.6,
                         )
-                        tracker.maybe_create_track("XAU", "1h", adv_t1, candle_ts=t_signal)
+                        tracker.maybe_create_track("XAU", "1h", adv_t1, candle_ts=t_signal - 3600)
+                        tracker.process_closed_candle("XAU", "1h", Candle(ts=t_signal, open=144.2, high=144.5, low=143.5, close=144.2, volume=100.0))
 
                         async def _no_sleep(*_args, **_kwargs):
                             return None
@@ -9405,7 +9376,7 @@ class TestRound29AuditFixes(unittest.TestCase):
 
         # Confirm intermediate track T2 was actually created at t_0400 in this fixture
         self.assertGreaterEqual(len(rows_poll), 2)
-        self.assertEqual(rows_poll[0], (t_signal, "closed_sl", 144.2, t_0400))
+        self.assertEqual(rows_poll[0], (t_signal - 3600, "closed_tp3", 144.2, t_0400))
         self.assertIn(t_0400, [r[0] for r in rows_poll], "Expected intermediate track at t_0400 in poll")
 
         # Poll, reload, and restart MUST match identically!
@@ -9576,9 +9547,10 @@ class TestRound30AuditFixes(unittest.TestCase):
                         tracker = SignalOutcomeTracker(db_path, dict(CONFIG))
                         adv_t1 = TradeAdvice(
                             action="BUY", confidence="Cao", confidence_score=4, entry_type="now",
-                            entry_price=144.2, stop_loss=138.0, take_profit_1=170.0, take_profit_2=180.0,
+                            entry_price=144.2, stop_loss=None, take_profit_1=145.6,
                         )
-                        tracker.maybe_create_track("XAU", "1h", adv_t1, candle_ts=t_0300)
+                        tracker.maybe_create_track("XAU", "1h", adv_t1, candle_ts=t_0300 - 3600)
+                        tracker.process_closed_candle("XAU", "1h", Candle(ts=t_0300, open=144.2, high=144.5, low=143.5, close=144.2, volume=100.0))
 
                         async def _no_sleep(*_args, **_kwargs):
                             return None
@@ -9644,19 +9616,22 @@ class TestRound30AuditFixes(unittest.TestCase):
         ]
         for idx in range(0, 311):
             ts_i = t_closed + idx * 3600
-            if idx == 6:
-                all_bars.append(Candle(ts=ts_i, open=100.0, high=101.0, low=94.0, close=94.5, volume=200.0))
+            if idx == 0:
+                all_bars.append(Candle(ts=ts_i, open=100.2, high=101.2, low=99.0, close=99.5, volume=200.0))
+            elif idx == 7:
+                all_bars.append(Candle(ts=ts_i, open=100.2, high=101.2, low=99.0, close=99.5, volume=200.0))
             else:
-                all_bars.append(Candle(ts=ts_i, open=100.0 + idx * 0.01, high=101.0 + idx * 0.01, low=99.0 + idx * 0.01, close=100.0 + idx * 0.01, volume=100.0))
+                all_bars.append(Candle(ts=ts_i, open=100.0, high=100.5, low=99.0, close=100.0, volume=100.0))
 
         def _seed_closed_track(db_path: str):
             tr = SignalOutcomeTracker(db_path, dict(CONFIG))
             adv = TradeAdvice(
                 action="BUY", confidence="Cao", confidence_score=4, entry_type="now",
-                entry_price=100.0, stop_loss=95.0, take_profit_1=105.0, take_profit_2=110.0,
+                entry_price=100.0, stop_loss=None, take_profit_1=101.0,
             )
-            tr.maybe_create_track("BTC", "1h", adv, candle_ts=t_closed - 3600)
-            tr.process_closed_candle("BTC", "1h", Candle(ts=t_closed, open=100.0, high=101.0, low=94.0, close=94.5, volume=100.0))
+            tr.maybe_create_track("BTC", "1h", adv, candle_ts=t_closed - 2 * 3600)
+            tr.process_closed_candle("BTC", "1h", Candle(ts=t_closed - 3600, open=100.0, high=100.5, low=99.0, close=100.0, volume=100.0))
+            tr.process_closed_candle("BTC", "1h", Candle(ts=t_closed, open=100.2, high=101.2, low=99.0, close=99.5, volume=100.0))
             self.assertNotIn("BTC_1h", tr._active_tracks)
 
         async def _run(omit_post_closed_gap: bool):
@@ -9718,7 +9693,7 @@ class TestRound30AuditFixes(unittest.TestCase):
         self.assertGreater(len(calls_ok), 1, f"Expected paginated fetch calls, got {calls_ok}")
         self.assertIsNotNone(calls_ok[0][1])
         self.assertLess(calls_ok[0][1], t_closed)
-        self.assertEqual(rows_ok, [(t_closed - 3600, "closed_sl", t_closed), (t_sig, "closed_sl", t_closed + 6 * 3600)])
+        self.assertEqual(rows_ok, [(t_closed - 2 * 3600, "closed_sl", t_closed), (t_sig, "closed_sl", t_closed + 7 * 3600)])
         self.assertEqual(cp_ok, t_end)
 
         # If [T+1 .. T+10] is missing after closed track T, checkpoint MUST NOT advance to T+310!
@@ -9775,9 +9750,10 @@ class TestRound31AuditFixes(unittest.TestCase):
                         tracker = SignalOutcomeTracker(db_path, dict(CONFIG))
                         adv_t1 = TradeAdvice(
                             action="BUY", confidence="Cao", confidence_score=4, entry_type="now",
-                            entry_price=144.2, stop_loss=138.0, take_profit_1=170.0, take_profit_2=180.0,
+                            entry_price=144.2, stop_loss=None, take_profit_1=145.6,
                         )
-                        tracker.maybe_create_track("XAU", "1h", adv_t1, candle_ts=t_0300)
+                        tracker.maybe_create_track("XAU", "1h", adv_t1, candle_ts=t_0300 - 3600)
+                        tracker.process_closed_candle("XAU", "1h", Candle(ts=t_0300, open=144.2, high=144.5, low=143.5, close=144.2, volume=100.0))
 
                         async def _no_sleep(*_args, **_kwargs):
                             return None
@@ -9847,10 +9823,12 @@ class TestRound31AuditFixes(unittest.TestCase):
         ]
         for idx in range(0, 311):
             ts_i = t_closed + idx * 3600
-            if idx == 6:
-                all_bars.append(Candle(ts=ts_i, open=100.0, high=101.0, low=94.0, close=94.5, volume=200.0))
+            if idx == 0:
+                all_bars.append(Candle(ts=ts_i, open=100.2, high=101.2, low=99.0, close=99.5, volume=200.0))
+            elif idx == 7:
+                all_bars.append(Candle(ts=ts_i, open=100.2, high=101.2, low=99.0, close=99.5, volume=200.0))
             else:
-                all_bars.append(Candle(ts=ts_i, open=100.0 + idx * 0.01, high=101.0 + idx * 0.01, low=99.0 + idx * 0.01, close=100.0 + idx * 0.01, volume=100.0))
+                all_bars.append(Candle(ts=ts_i, open=100.0, high=100.5, low=99.0, close=100.0, volume=100.0))
 
         async def _run():
             orig_assets = _copy.deepcopy(CONFIG["assets"])
@@ -9860,10 +9838,11 @@ class TestRound31AuditFixes(unittest.TestCase):
                 seed = SignalOutcomeTracker(db_path, dict(CONFIG))
                 adv = TradeAdvice(
                     action="BUY", confidence="Cao", confidence_score=4, entry_type="now",
-                    entry_price=100.0, stop_loss=95.0, take_profit_1=105.0, take_profit_2=110.0,
+                    entry_price=100.0, stop_loss=None, take_profit_1=101.0,
                 )
-                seed.maybe_create_track("BTC", "1h", adv, candle_ts=t_closed - 3600)
-                seed.process_closed_candle("BTC", "1h", Candle(ts=t_closed, open=100.0, high=101.0, low=94.0, close=94.5, volume=100.0))
+                seed.maybe_create_track("BTC", "1h", adv, candle_ts=t_closed - 2 * 3600)
+                seed.process_closed_candle("BTC", "1h", Candle(ts=t_closed - 3600, open=100.0, high=100.5, low=99.0, close=100.0, volume=100.0))
+                seed.process_closed_candle("BTC", "1h", Candle(ts=t_closed, open=100.2, high=101.2, low=99.0, close=99.5, volume=100.0))
 
                 try:
                     async def _no_sleep(*_args, **_kwargs):
@@ -9921,12 +9900,278 @@ class TestRound31AuditFixes(unittest.TestCase):
                         ).fetchall()
                     finally:
                         conn.close()
-                    self.assertEqual(rows, [(t_closed - 3600, "closed_sl", t_closed), (t_sig, "closed_sl", t_closed + 6 * 3600)])
+                    self.assertEqual(rows, [(t_closed - 2 * 3600, "closed_sl", t_closed), (t_sig, "closed_sl", t_closed + 7 * 3600)])
                 finally:
                     CONFIG["assets"] = orig_assets
                     asyncio.sleep = orig_sleep
 
         asyncio.run(_run())
+
+
+class TestX5DCAEngineIntegration(unittest.TestCase):
+    """Comprehensive suite verifying [R1]..[R6] X5-DCA + TP1 Breakeven SL Core Engine & SQLite Tracker."""
+
+    def test_r6_1_advice_no_fixed_atr_sl_has_x5dca_levels_and_liq_invalidation(self):
+        """[R1][R2] decide() drops 1.5x ATR SL, outputs X5-DCA reference levels, and check_advice_validity invalidates on liq proxy."""
+        from engine import ConfluenceDecisionEngine, build_advice_payload, check_advice_validity, CONFIG
+
+        ce = ConfluenceDecisionEngine(CONFIG)
+        snap_buy = {
+            "ts": 1700006400, "close": 100.0, "ema_fast": 102.0, "ema_slow": 98.0,
+            "rsi": 62.0, "atr": 2.0, "bb_upper": 105.0, "bb_mid": 100.0, "bb_lower": 95.0,
+        }
+        adv_b = ce.decide(
+            "BTC", "1h", snap_buy, recent_signals=[], recent_candles=[],
+            other_tf_snapshot={"ema_fast": 102.0, "ema_slow": 98.0, "atr": 2.0},
+        )
+        self.assertEqual(adv_b.action, "BUY")
+        self.assertIsNone(adv_b.stop_loss)
+        self.assertEqual(adv_b.sl_margin_loss_pct, 0.0)
+        self.assertAlmostEqual(adv_b.dca_trigger_price, 84.0, places=4)
+        self.assertAlmostEqual(adv_b.liquidation_proxy_price, 80.5, places=4)
+        self.assertEqual([round(x["price"], 4) for x in adv_b.tp_levels], [101.0, 101.5, 102.0])
+        self.assertEqual([x["close_pct"] for x in adv_b.tp_levels], [40, 35, 25])
+        self.assertIn("Breakeven SL", adv_b.sl_rule)
+
+        payload = build_advice_payload(adv_b)
+        self.assertTrue(payload["is_official_recommendation"])
+        self.assertAlmostEqual(payload["dca_trigger_price"], 84.0, places=4)
+        self.assertAlmostEqual(payload["liquidation_proxy_price"], 80.5, places=4)
+
+        # At 86.0 (> liq proxy 80.5) -> NOT invalidated; at 80.5 (<= liq proxy) -> INVALIDATED
+        v_safe = check_advice_validity(adv_b, current_price=86.0, atr=2.0, cfg=CONFIG)
+        self.assertNotEqual(v_safe["status"], "invalidated")
+        v_liq = check_advice_validity(adv_b, current_price=80.5, atr=2.0, cfg=CONFIG)
+        self.assertEqual(v_liq["status"], "invalidated")
+
+    def test_r6_2_open_gating_max_positions_dup_funds_and_entry_bar_suppression(self):
+        """[R3] MAX_ACTIVE_POSITIONS=5, concurrent same-(asset,direction) lock, free_cash check, and entry-bar suppression."""
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tracker = SignalOutcomeTracker(db_path=os.path.join(tmp_dir, "gate.db"))
+            # Open 5 positions across 5 different streams (initial equity=100, margin=15 + fee=0.0375 each -> 5 uses ~75.1875)
+            assets = ["BTC", "ETH", "XAU", "OIL", "SOL"]
+            for a in assets:
+                adv = TradeAdvice(action="BUY", confidence="Cao", confidence_score=4, entry_type="now", entry_price=100.0, take_profit_1=101.0)
+                tracker.maybe_create_track(a, "1h", adv, candle_ts=1000)
+                # Entry bar drops deep below liq=80.5 -> entry-bar suppression keeps OPEN!
+                res = tracker.process_closed_candle(a, "1h", Candle(ts=4600, open=100.0, high=105.0, low=70.0, close=100.0))
+                self.assertEqual(res.status, TrackStatus.OPEN.value)
+                self.assertEqual(res.dca_count, 0)
+
+            self.assertAlmostEqual(tracker.free_cash, 100.0 - 5 * 15.0375, places=6)
+
+            # 6th asset rejected due to MAX_ACTIVE_POSITIONS=5 -> EXPIRED without touching cash or closed_count
+            adv6 = TradeAdvice(action="BUY", confidence="Cao", confidence_score=4, entry_type="now", entry_price=100.0, take_profit_1=101.0)
+            tracker.maybe_create_track("XAG", "1h", adv6, candle_ts=1000)
+            r6 = tracker.process_closed_candle("XAG", "1h", Candle(ts=4600, open=100.0, high=100.5, low=99.5, close=100.0))
+            self.assertEqual(r6.status, TrackStatus.EXPIRED.value)
+            self.assertIsNone(r6.actual_entry)
+            self.assertIn("REJECTED_SLOT_LIMIT", r6.result_note)
+
+            # Same (BTC, BUY) on 4h timeframe -> REJECTED_CONCURRENT_SAME_ASSET (use fresh tracker with 1 open pos)
+            tracker2 = SignalOutcomeTracker(db_path=os.path.join(tmp_dir, "dup.db"))
+            adv_btc = TradeAdvice(action="BUY", confidence="Cao", confidence_score=4, entry_type="now", entry_price=100.0, take_profit_1=101.0)
+            tracker2.maybe_create_track("BTC", "1h", adv_btc, candle_ts=1000)
+            tracker2.process_closed_candle("BTC", "1h", Candle(ts=4600, open=100.0, high=100.5, low=99.5, close=100.0))
+            tracker2.maybe_create_track("BTC", "4h", adv_btc, candle_ts=1000)
+            r_dup = tracker2.process_closed_candle("BTC", "4h", Candle(ts=4600, open=100.0, high=100.5, low=99.5, close=100.0))
+            self.assertEqual(r_dup.status, TrackStatus.EXPIRED.value)
+            self.assertIsNone(r_dup.actual_entry)
+            self.assertIn("REJECTED_CONCURRENT_SAME_ASSET", r_dup.result_note)
+
+            # Insufficient free_cash -> REJECTED_INSUFFICIENT_FUNDS
+            tracker2.free_cash = 5.0
+            tracker2.maybe_create_track("ETH", "1h", adv_btc, candle_ts=1000)
+            r_cash = tracker2.process_closed_candle("ETH", "1h", Candle(ts=4600, open=100.0, high=100.5, low=99.5, close=100.0))
+            self.assertEqual(r_cash.status, TrackStatus.EXPIRED.value)
+            self.assertIsNone(r_cash.actual_entry)
+            self.assertIn("REJECTED_INSUFFICIENT_FUNDS", r_cash.result_note)
+            m = tracker2.get_metrics()
+            self.assertEqual(m["closed_count"], 0)
+            self.assertEqual(m["pending_expired_count"], 2)
+
+    def test_r6_3_dca_trigger_slippage_max_one_per_candle_hysteresis_and_funds_check(self):
+        """[R3] DCA trigger -80% margin, +0.02% slippage, max 1/bar, hysteresis lock/reset, and insufficient cash rejection."""
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tracker = SignalOutcomeTracker(db_path=os.path.join(tmp_dir, "dca.db"))
+            adv = TradeAdvice(action="BUY", confidence="Cao", confidence_score=4, entry_type="now", entry_price=100.0, take_profit_1=101.0)
+            tracker.maybe_create_track("BTC", "1h", adv, candle_ts=1000)
+            tracker.process_closed_candle("BTC", "1h", Candle(ts=4600, open=100.0, high=100.5, low=99.5, close=100.0))
+
+            # Bar 1: drops to low=83.0 (triggers DCA @ 84.0 -> fill @ 84.0168), closes at 80.5 (loss >= 80% -> hysteresis stays locked)
+            r1 = tracker.process_closed_candle("BTC", "1h", Candle(ts=8200, open=90.0, high=90.0, low=83.0, close=80.5))
+            self.assertEqual(r1.dca_count, 1)
+            self.assertFalse(r1.dca_trigger_reset)
+            expected_qty = 0.75 + (18.75 / (84.0 * 1.0002))
+            expected_avg = 93.75 / expected_qty
+            self.assertAlmostEqual(r1.qty, expected_qty, places=6)
+            self.assertAlmostEqual(r1.avg_entry, expected_avg, places=6)
+            self.assertAlmostEqual(r1.margin_balance, 18.75, places=6)
+
+            # Bar 2: stays depressed at low=79.0 -> DCA blocked by hysteresis lock
+            r2 = tracker.process_closed_candle("BTC", "1h", Candle(ts=11800, open=80.5, high=81.0, low=79.0, close=79.5))
+            self.assertEqual(r2.dca_count, 1)
+            self.assertFalse(r2.dca_trigger_reset)
+
+            # Bar 3: bounces to close=92.0 (loss < 80% margin, high < TP1=avg*1.01) -> hysteresis resets True
+            r3 = tracker.process_closed_candle("BTC", "1h", Candle(ts=15400, open=80.0, high=93.0, low=79.5, close=92.0))
+            self.assertEqual(r3.dca_count, 1)
+            self.assertTrue(r3.dca_trigger_reset)
+
+            # Bar 4: insufficient free_cash prevents 2nd DCA and locks hysteresis without deducting cash
+            tracker.free_cash = 1.0
+            r4 = tracker.process_closed_candle("BTC", "1h", Candle(ts=19000, open=85.0, high=85.0, low=79.0, close=79.5))
+            self.assertEqual(r4.dca_count, 1)
+            self.assertFalse(r4.dca_trigger_reset)
+            self.assertAlmostEqual(tracker.free_cash, 1.0, places=6)
+
+    def test_r6_4_tp1_breakeven_sl_uses_post_dca_avg_blocks_dca_and_closes_sl(self):
+        """[R3] TP1 sets BE SL = pre_tp_avg (shifted by DCA), permanently blocks DCA, and pullback closes CLOSED_SL."""
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tracker = SignalOutcomeTracker(db_path=os.path.join(tmp_dir, "be_dca.db"))
+            adv = TradeAdvice(action="BUY", confidence="Cao", confidence_score=4, entry_type="now", entry_price=100.0, take_profit_1=101.0)
+            tracker.maybe_create_track("BTC", "1h", adv, candle_ts=1000)
+            tracker.process_closed_candle("BTC", "1h", Candle(ts=4600, open=100.0, high=100.5, low=99.5, close=100.0))
+
+            # Execute DCA #1 -> new avg ~ 96.3347
+            r_dca = tracker.process_closed_candle("BTC", "1h", Candle(ts=8200, open=90.0, high=90.5, low=83.0, close=90.0))
+            self.assertEqual(r_dca.dca_count, 1)
+            post_dca_avg = r_dca.avg_entry
+            tp1_target = post_dca_avg * 1.01
+            tp2_target = post_dca_avg * 1.015
+
+            # Hit TP1 (< TP2) -> sl_active=True, sl_price == post_dca_avg, dca_trigger_price cleared
+            r_tp1 = tracker.process_closed_candle(
+                "BTC", "1h",
+                Candle(ts=11800, open=post_dca_avg, high=(tp1_target + tp2_target) / 2.0, low=post_dca_avg - 0.1, close=tp1_target),
+            )
+            self.assertEqual(r_tp1.status, TrackStatus.PARTIAL_TP1.value)
+            self.assertTrue(r_tp1.sl_active)
+            self.assertAlmostEqual(r_tp1.sl_price, post_dca_avg, places=6)
+            self.assertIsNone(r_tp1.dca_trigger_price)
+
+            # Deep crash bar -> must close CLOSED_SL at BE SL without triggering DCA #2
+            r_sl = tracker.process_closed_candle("BTC", "1h", Candle(ts=15400, open=tp1_target, high=tp1_target, low=75.0, close=76.0))
+            self.assertEqual(r_sl.status, TrackStatus.CLOSED_SL.value)
+            self.assertEqual(r_sl.dca_count, 1)
+            m = tracker.get_metrics()
+            self.assertEqual(m["tp1_breakeven_sl_count"], 1)
+            self.assertEqual(m["dca_triggered_trades"], 1)
+
+    def test_r6_5_liquidation_surplus_refund_and_gap_insurance_deficit(self):
+        """[R3] Liquidation refunds surplus margin without double counting, and records insurance_deficit on gap deficit."""
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            # Case A: Intrabar touch at liquidation proxy leaves surplus margin_refund -> free_cash == 100 + net_pnl_usdt
+            t_sur = SignalOutcomeTracker(db_path=os.path.join(tmp_dir, "liq_sur.db"))
+            adv = TradeAdvice(action="BUY", confidence="Cao", confidence_score=4, entry_type="now", entry_price=100.0, take_profit_1=101.0)
+            t_sur.maybe_create_track("BTC", "1h", adv, candle_ts=1000)
+            t_sur.process_closed_candle("BTC", "1h", Candle(ts=4600, open=100.0, high=100.5, low=99.5, close=100.0))
+            # low=77.4 triggers DCA@84 then hits post-DCA liquidation proxy (~77.55) with surplus margin_refund
+            r_sur = t_sur.process_closed_candle("BTC", "1h", Candle(ts=8200, open=90.0, high=90.5, low=77.4, close=78.0))
+            self.assertEqual(r_sur.status, TrackStatus.LIQUIDATED.value)
+            self.assertEqual(r_sur.margin_balance, 0.0)
+            self.assertGreater(r_sur.margin_refund, 0.0)
+            self.assertAlmostEqual(t_sur.free_cash, 100.0 + r_sur.net_pnl_usdt, places=6)
+
+            # Case B: Severe gap down below bankruptcy (open=70.0) -> margin exhausted, insurance_deficit > 0, free_cash >= 0
+            t_def = SignalOutcomeTracker(db_path=os.path.join(tmp_dir, "liq_def.db"))
+            t_def.maybe_create_track("BTC", "1h", adv, candle_ts=1000)
+            t_def.process_closed_candle("BTC", "1h", Candle(ts=4600, open=100.0, high=100.5, low=99.5, close=100.0))
+            r_def = t_def.process_closed_candle("BTC", "1h", Candle(ts=8200, open=70.0, high=71.0, low=69.0, close=70.0))
+            self.assertEqual(r_def.status, TrackStatus.LIQUIDATED.value)
+            self.assertEqual(r_def.margin_refund, 0.0)
+            self.assertGreater(r_def.insurance_deficit, 0.0)
+            self.assertAlmostEqual(t_def.free_cash, 100.0 + r_def.net_pnl_usdt, places=6)
+            m = t_def.get_metrics()
+            self.assertEqual(m["liquidated_count"], 1)
+            self.assertEqual(m["closed_count"], 1)
+
+    def test_r6_6_no_72_bar_1h_or_18_bar_4h_open_expiry_while_pending_5_bar_remains(self):
+        """[R3] Open positions stay OPEN beyond 72 bars (1h) / 18 bars (4h); unfilled PENDING_ENTRY expires after 5 bars."""
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tracker = SignalOutcomeTracker(db_path=os.path.join(tmp_dir, "no_exp.db"))
+            for asset, tf, step, n_bars in (("BTC", "1h", 3600, 80), ("XAU", "4h", 14400, 25)):
+                adv = TradeAdvice(action="BUY", confidence="Cao", confidence_score=4, entry_type="now", entry_price=100.0, take_profit_1=101.0)
+                tracker.maybe_create_track(asset, tf, adv, candle_ts=1000)
+                tracker.process_closed_candle(asset, tf, Candle(ts=1000 + step, open=100.0, high=100.5, low=99.5, close=100.0))
+                for i in range(2, n_bars + 2):
+                    res = tracker.process_closed_candle(asset, tf, Candle(ts=1000 + i * step, open=100.0, high=100.5, low=99.5, close=100.0))
+                    self.assertEqual(res.status, TrackStatus.OPEN.value)
+
+            # Unfilled wait_pullback expires after 5 bars
+            adv_lim = TradeAdvice(action="BUY", confidence="Cao", confidence_score=4, entry_type="wait_pullback", entry_zone=90.0, take_profit_1=91.0)
+            tracker.maybe_create_track("ETH", "1h", adv_lim, candle_ts=1000)
+            for i in range(1, 6):
+                r_p = tracker.process_closed_candle("ETH", "1h", Candle(ts=1000 + i * 3600, open=100.0, high=101.0, low=99.0, close=100.0))
+            self.assertEqual(r_p.status, TrackStatus.EXPIRED.value)
+            self.assertIsNone(r_p.actual_entry)
+
+    def test_r6_7_migration_reset_idempotent_cold_restart_rollback_and_backfill_accounting(self):
+        """[R4][R5] One-time reset migration wipes legacy rows once, preserves X5-DCA state across cold restart, and rolls back free_cash on DB error."""
+        import sqlite3 as _sqlite3
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            db_path = os.path.join(tmp_dir, "mig_v2.db")
+            # Seed legacy DB (stop_loss REAL NOT NULL, old track row, no x5dca_v2_migration_done)
+            conn = _sqlite3.connect(db_path)
+            conn.execute("""
+                CREATE TABLE signal_tracks (
+                    track_id TEXT PRIMARY KEY, created_at_ts INTEGER NOT NULL,
+                    asset TEXT NOT NULL, timeframe TEXT NOT NULL, direction TEXT NOT NULL,
+                    confidence TEXT NOT NULL, confidence_score INTEGER NOT NULL, status TEXT NOT NULL,
+                    entry_type TEXT NOT NULL, planned_entry REAL NOT NULL, actual_entry REAL,
+                    stop_loss REAL NOT NULL, tp1 REAL, tp2 REAL, tp3 REAL,
+                    realized_r REAL DEFAULT 0, realized_margin_pnl_pct REAL DEFAULT 0,
+                    entry_filled_at_ts INTEGER, closed_at_ts INTEGER, expiry_at_ts INTEGER NOT NULL,
+                    result_note TEXT, payload_json TEXT NOT NULL
+                )
+            """)
+            conn.execute(
+                "INSERT INTO signal_tracks VALUES ('old_legacy', 1700000000, 'BTC', '1h', 'BUY', 'Cao', 4, 'closed_sl', 'now', 100, 100, 95, 105, NULL, NULL, -1.0, -5.0, 1700003600, 1700007200, 0, '', '{}')"
+            )
+            conn.commit()
+            conn.close()
+
+            # Startup #1: wipes old_legacy, sets free_cash=100.0, sets x5dca_v2_migration_done
+            t1 = SignalOutcomeTracker(db_path=db_path)
+            self.assertAlmostEqual(t1.free_cash, 100.0, places=6)
+            with t1._get_connection() as c:
+                self.assertEqual(c.execute("SELECT COUNT(*) FROM signal_tracks").fetchone()[0], 0)
+                self.assertIsNotNone(c.execute("SELECT value FROM tracker_meta WHERE key='x5dca_v2_migration_done'").fetchone())
+
+            # Create X5-DCA track, fill it, and execute DCA #1
+            adv = TradeAdvice(action="BUY", confidence="Cao", confidence_score=4, entry_type="now", entry_price=100.0, take_profit_1=101.0)
+            t1.maybe_create_track("BTC", "1h", adv, candle_ts=1700000000)
+            t1.process_closed_candle("BTC", "1h", Candle(ts=1700003600, open=100.0, high=100.5, low=99.5, close=100.0))
+            r_dca = t1.process_closed_candle("BTC", "1h", Candle(ts=1700007200, open=90.0, high=90.5, low=83.0, close=90.0))
+            cash_after_dca = float(t1.free_cash)
+            avg_after_dca = float(r_dca.avg_entry)
+            del t1
+
+            # Startup #2 (cold restart): migration is idempotent -> preserves new active track & free_cash!
+            t2 = SignalOutcomeTracker(db_path=db_path)
+            self.assertAlmostEqual(t2.free_cash, cash_after_dca, places=8)
+            self.assertIn("BTC_1h", t2._active_tracks)
+            loaded = t2._active_tracks["BTC_1h"]
+            self.assertEqual(loaded.dca_count, 1)
+            self.assertAlmostEqual(loaded.avg_entry, avg_after_dca, places=8)
+
+            # SQLite error on bar closing TP3 must roll back BOTH track status and t2.free_cash
+            orig_save = t2._save_track
+            t2._save_track = lambda *a, **kw: False
+            res_err = t2.process_closed_candle("BTC", "1h", Candle(ts=1700010800, open=97.0, high=avg_after_dca * 1.03, low=96.0, close=avg_after_dca * 1.025))
+            self.assertIsNone(res_err)
+            self.assertAlmostEqual(t2.free_cash, cash_after_dca, places=8)
+            self.assertIn("BTC_1h", t2._active_tracks)
+            self.assertEqual(t2._active_tracks["BTC_1h"].last_evaluated_candle_ts, 1700007200)
+
+            # Recover via backfill -> closes CLOSED_TP3 and preserves equity invariant
+            t2._save_track = orig_save
+            t2.backfill_active_tracks("BTC", "1h", [Candle(ts=1700010800, open=97.0, high=avg_after_dca * 1.03, low=96.0, close=avg_after_dca * 1.025)])
+            self.assertNotIn("BTC_1h", t2._active_tracks)
+            m = t2.get_metrics()
+            self.assertEqual(m["closed_count"], 1)
+            self.assertAlmostEqual(m["free_cash"], 100.0 + m["net_pnl_usdt"], places=3)
+            self.assertAlmostEqual(m["total_equity"], m["free_cash"], places=4)
 
 
 if __name__ == "__main__":

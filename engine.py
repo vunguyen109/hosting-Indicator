@@ -52,6 +52,16 @@ print("[BOOT] Indicator Engine bootstrapping...", flush=True)
 import aiohttp  # pip install aiohttp
 from aiohttp import web
 
+from x5dca_simulation import (
+    Candle as X5Candle,
+    Direction as X5Direction,
+    Position as X5Position,
+    PositionLedger as X5PositionLedger,
+    PositionStatus as X5PositionStatus,
+    SimConfig as X5SimConfig,
+    X5DCASimulator,
+)
+
 
 def _load_dotenv(filepath: str = ".env") -> None:
     """Zero-dependency .env loader using standard library only."""
@@ -344,8 +354,23 @@ CONFIG = {
     "DEFAULT_LEVERAGE":             5,
     "DEFAULT_ACCOUNT_RISK_PCT":     0.10,
 
-    # SL cho swing trading khung 1h/4h (bội số ATR)
-    "SWING_SL_ATR_MULTIPLIER":      1.5,
+    # X5-DCA + TP1 Breakeven SL (Single Source of Truth với x5dca_simulation.py)
+    "ENABLE_X5_DCA":                 True,
+    "ENABLE_TP1_BREAKEVEN_SL":       True,
+    "X5DCA_INITIAL_EQUITY":          100.0,
+    "X5DCA_LEVERAGE":                5.0,
+    "X5DCA_INITIAL_MARGIN_PCT":      0.15,
+    "X5DCA_MAX_ACTIVE_POSITIONS":    5,
+    "X5DCA_DCA_MARGIN_LOSS_TRIGGER": 0.80,
+    "X5DCA_DCA_NOTIONAL_PCT":        0.25,
+    "X5DCA_DCA_SLIPPAGE":            0.0002,
+    "X5DCA_TAKER_FEE":               0.0005,
+    "X5DCA_MAKER_FEE":               0.0002,
+    "X5DCA_SL_SLIPPAGE":             0.0005,
+    "X5DCA_LIQ_SLIPPAGE":            0.0005,
+    "X5DCA_LIQ_BUFFER":              0.975,
+    "X5DCA_TP_TIERS":                (0.010, 0.015, 0.020),
+    "X5DCA_TP_PCTS":                 (0.40, 0.35, 0.25),
 
     # Multi-tier TP định nghĩa trực tiếp bằng % LỢI NHUẬN TRÊN VỐN KÝ QUỸ mong muốn
     # price_move_pct = margin_profit_pct / leverage (với leverage=5, margin 5% -> giá 1%)
@@ -1046,6 +1071,9 @@ class TradeAdvice:
     swing_mode: bool = False
     tp_levels: list = field(default_factory=list)
     sl_margin_loss_pct: float = 0.0
+    dca_trigger_price: Optional[float] = None
+    liquidation_proxy_price: Optional[float] = None
+    sl_rule: str = ""
     target_feasibility: str = ""
     estimated_holding_time: str = ""
     validity: dict = field(default_factory=lambda: {"status": "fresh", "reason": None})
@@ -1075,10 +1103,71 @@ class TradeAdvice:
             "swing_mode": self.swing_mode,
             "tp_levels": self.tp_levels,
             "sl_margin_loss_pct": self.sl_margin_loss_pct,
+            "dca_trigger_price": self.dca_trigger_price,
+            "liquidation_proxy_price": self.liquidation_proxy_price,
+            "sl_rule": self.sl_rule,
             "target_feasibility": self.target_feasibility,
             "estimated_holding_time": self.estimated_holding_time,
             "disclaimer": self.disclaimer,
         }
+
+
+def build_x5dca_sim_config(cfg: Optional[dict] = None) -> X5SimConfig:
+    """Build X5SimConfig mapped from engine CONFIG with RESET_TP_LADDER_ON_DCA enabled."""
+    c = cfg if cfg is not None else CONFIG
+    tp_tiers_raw = c.get("X5DCA_TP_TIERS", (0.010, 0.015, 0.020))
+    tp_pcts_raw = c.get("X5DCA_TP_PCTS", (0.40, 0.35, 0.25))
+    return X5SimConfig(
+        ENABLE_X5_DCA=bool(c.get("ENABLE_X5_DCA", True)),
+        ENABLE_TP1_BREAKEVEN_SL=bool(c.get("ENABLE_TP1_BREAKEVEN_SL", True)),
+        RESET_TP_LADDER_ON_DCA=True,
+        INITIAL_EQUITY=float(c.get("X5DCA_INITIAL_EQUITY", 100.0)),
+        LEVERAGE=float(c.get("X5DCA_LEVERAGE", c.get("TRACKER_DEFAULT_LEVERAGE", c.get("DEFAULT_LEVERAGE", 5.0)))),
+        INITIAL_MARGIN_PCT=float(c.get("X5DCA_INITIAL_MARGIN_PCT", 0.15)),
+        MAX_ACTIVE_POSITIONS=int(c.get("X5DCA_MAX_ACTIVE_POSITIONS", 5)),
+        DCA_MARGIN_LOSS_TRIGGER=float(c.get("X5DCA_DCA_MARGIN_LOSS_TRIGGER", 0.80)),
+        DCA_NOTIONAL_PCT=float(c.get("X5DCA_DCA_NOTIONAL_PCT", 0.25)),
+        DCA_SLIPPAGE=float(c.get("X5DCA_DCA_SLIPPAGE", 0.0002)),
+        TAKER_FEE=float(c.get("X5DCA_TAKER_FEE", 0.0005)),
+        MAKER_FEE=float(c.get("X5DCA_MAKER_FEE", 0.0002)),
+        SL_SLIPPAGE=float(c.get("X5DCA_SL_SLIPPAGE", 0.0005)),
+        LIQ_SLIPPAGE=float(c.get("X5DCA_LIQ_SLIPPAGE", 0.0005)),
+        LIQ_BUFFER=float(c.get("X5DCA_LIQ_BUFFER", 0.975)),
+        TP_TIERS=(float(tp_tiers_raw[0]), float(tp_tiers_raw[1]), float(tp_tiers_raw[2])),
+        TP_PCTS=(float(tp_pcts_raw[0]), float(tp_pcts_raw[1]), float(tp_pcts_raw[2])),
+    )
+
+
+def calc_x5dca_reference_levels(
+    ref_price: Optional[float],
+    direction: str,
+    sim_cfg: Optional[X5SimConfig] = None,
+) -> tuple[Optional[float], Optional[float]]:
+    """Compute DCA trigger (-80% margin) and liquidation proxy (-97.5% margin) via X5DCASimulator."""
+    if ref_price is None or float(ref_price) <= 0 or direction not in ("BUY", "SELL"):
+        return None, None
+    sc = sim_cfg or build_x5dca_sim_config()
+    margin = sc.INITIAL_EQUITY * sc.INITIAL_MARGIN_PCT
+    if margin <= 0:
+        margin = 15.0
+    notional = margin * sc.LEVERAGE
+    qty = notional / float(ref_price)
+    sim = X5DCASimulator(sc)
+    pos = X5Position(
+        pos_id="ref",
+        asset="REF",
+        timeframe="1h",
+        direction=X5Direction.BUY if direction == "BUY" else X5Direction.SELL,
+        entry_ts=0,
+        entry_price=float(ref_price),
+        planned_entry=float(ref_price),
+        qty=qty,
+        current_notional=notional,
+        initial_notional=notional,
+        ladder_base_qty=qty,
+        ledger=X5PositionLedger(initial_margin=margin, margin_balance=margin),
+    )
+    return round(sim.calc_dca_trigger(pos), 4), round(sim.calc_liquidation_proxy(pos), 4)
 
 
 TIMEFRAME_ORDER = {"1h": 1, "4h": 2}
@@ -1110,9 +1199,8 @@ def evaluate_quality(advice: TradeAdvice) -> QualityResult:
         reasons.append("advice_invalidated")
 
     entry = getattr(advice, "entry_price_or_zone", None) or getattr(advice, "entry_price", None) or getattr(advice, "entry_zone", None)
-    sl = getattr(advice, "stop_loss", None)
     tp1 = getattr(advice, "tp1", None) or getattr(advice, "take_profit_1", None) or (advice.tp_levels[0]["price"] if getattr(advice, "tp_levels", None) else None)
-    if not (entry and sl and tp1):
+    if not (entry and tp1):
         reasons.append("incomplete_risk_geometry")
 
     return QualityResult(is_official_recommendation=(len(reasons) == 0), reject_reasons=reasons)
@@ -1141,6 +1229,9 @@ def build_advice_payload(advice: TradeAdvice) -> dict:
         payload["tp2_price"] = None
         payload["tp3_price"] = None
         payload["sl_price"] = None
+        payload["dca_trigger_price"] = None
+        payload["liquidation_proxy_price"] = None
+        payload["sl_rule"] = ""
     else:
         payload["display_action"] = advice.action
         payload["display_label"] = None
@@ -1158,6 +1249,12 @@ def build_advice_payload(advice: TradeAdvice) -> dict:
             payload["tp3_price"] = float(advice.tp_levels[-1]["price"])
         if getattr(advice, "stop_loss", None) is not None:
             payload["sl_price"] = float(advice.stop_loss)
+        if getattr(advice, "dca_trigger_price", None) is not None:
+            payload["dca_trigger_price"] = float(advice.dca_trigger_price)
+        if getattr(advice, "liquidation_proxy_price", None) is not None:
+            payload["liquidation_proxy_price"] = float(advice.liquidation_proxy_price)
+        if getattr(advice, "sl_rule", ""):
+            payload["sl_rule"] = str(advice.sl_rule)
 
     return payload
 
@@ -1218,13 +1315,22 @@ def make_advice(action="BUY", confidence="HIGH", **kwargs) -> TradeAdvice:
     """Helper for testing & simulation."""
     conf = kwargs.get("confidence", kwargs.get("confidence_level", confidence))
     entry = kwargs.get("entry_price", kwargs.get("entry", 100.0))
-    sl = kwargs.get("stop_loss", kwargs.get("sl", 95.0))
-    tp1 = kwargs.get("take_profit_1", kwargs.get("tp1", 105.0))
-    tp2 = kwargs.get("take_profit_2", kwargs.get("tp2", 110.0))
-    tp3 = kwargs.get("take_profit_3", kwargs.get("tp3", 115.0))
+    sl = kwargs.get("stop_loss", kwargs.get("sl", None))
+    dca_trig = kwargs.get("dca_trigger_price")
+    liq_proxy = kwargs.get("liquidation_proxy_price")
+    if (dca_trig is None or liq_proxy is None) and action in ("BUY", "SELL") and entry:
+        auto_dca, auto_liq = calc_x5dca_reference_levels(float(entry), action)
+        if dca_trig is None:
+            dca_trig = auto_dca
+        if liq_proxy is None:
+            liq_proxy = auto_liq
+    tp1 = kwargs.get("take_profit_1", kwargs.get("tp1", round(float(entry) * (1.01 if action == "BUY" else 0.99), 4) if entry else 101.0))
+    tp2 = kwargs.get("take_profit_2", kwargs.get("tp2", round(float(entry) * (1.02 if action == "BUY" else 0.98), 4) if entry else 102.0))
+    tp3 = kwargs.get("take_profit_3", kwargs.get("tp3", round(float(entry) * (1.02 if action == "BUY" else 0.98), 4) if entry else 102.0))
+    tp1_5 = round(float(entry) * (1.015 if action == "BUY" else 0.985), 4) if entry else tp2
     tp_levels = kwargs.get("tp_levels", [
         {"label": "TP1", "price": tp1, "close_pct": 0.4, "margin_profit_pct": 5.0},
-        {"label": "TP2", "price": tp2, "close_pct": 0.35, "margin_profit_pct": 7.5},
+        {"label": "TP2", "price": tp1_5, "close_pct": 0.35, "margin_profit_pct": 7.5},
         {"label": "TP3", "price": tp3, "close_pct": 0.25, "margin_profit_pct": 10.0},
     ])
     reasoning = kwargs.get("reasoning", ["Test reasoning"])
@@ -1240,6 +1346,13 @@ def make_advice(action="BUY", confidence="HIGH", **kwargs) -> TradeAdvice:
         take_profit_2=tp2,
         tp_levels=tp_levels,
         reasoning=reasoning,
+        dca_trigger_price=dca_trig,
+        liquidation_proxy_price=liq_proxy,
+        sl_rule=kwargs.get(
+            "sl_rule",
+            "Không đặt SL cố định ban đầu (X5-DCA -80% margin). Tự động kích hoạt Breakeven SL tại avg_entry sau khi chốt TP1."
+            if action in ("BUY", "SELL") else "",
+        ),
     )
 
 
@@ -1358,27 +1471,40 @@ def check_advice_validity(
     is_sell = advice.action == "SELL"
 
     # 1. Kiểm tra INVALIDATED trước — điều kiện nghiêm trọng nhất:
-    # giá đã di chuyển theo hướng NGƯỢC LẠI và vượt qua chính mức SL
-    if is_sell and advice.stop_loss is not None and current_price >= advice.stop_loss:
-        return {
-            "status": AdviceValidityStatus.INVALIDATED.value,
-            "reason": (
-                f"Giá hiện tại (${current_price:.2f}) đã vượt "
-                f"qua mức Cắt Lỗ dự kiến (${advice.stop_loss:.2f}). "
-                f"Khuyến nghị này không còn hợp lệ."
-            ),
-            "price_drift_atr": round(drift_in_atr, 2),
-        }
-    if not is_sell and advice.stop_loss is not None and current_price <= advice.stop_loss:
-        return {
-            "status": AdviceValidityStatus.INVALIDATED.value,
-            "reason": (
-                f"Giá hiện tại (${current_price:.2f}) đã vượt "
-                f"qua mức Cắt Lỗ dự kiến (${advice.stop_loss:.2f}). "
-                f"Khuyến nghị này không còn hợp lệ."
-            ),
-            "price_drift_atr": round(drift_in_atr, 2),
-        }
+    # giá đã di chuyển ngược chiều vượt qua ngưỡng Liquidation proxy X5-DCA (hoặc stop_loss nếu fixture thủ công)
+    liq_price = getattr(advice, "liquidation_proxy_price", None)
+    if liq_price is not None:
+        if (is_sell and current_price >= float(liq_price)) or (not is_sell and current_price <= float(liq_price)):
+            return {
+                "status": AdviceValidityStatus.INVALIDATED.value,
+                "reason": (
+                    f"Giá hiện tại (${current_price:.2f}) đã vượt "
+                    f"qua ngưỡng Thanh lý tham chiếu (${float(liq_price):.2f}). "
+                    f"Khuyến nghị này không còn hợp lệ."
+                ),
+                "price_drift_atr": round(drift_in_atr, 2),
+            }
+    elif advice.stop_loss is not None:
+        if is_sell and current_price >= advice.stop_loss:
+            return {
+                "status": AdviceValidityStatus.INVALIDATED.value,
+                "reason": (
+                    f"Giá hiện tại (${current_price:.2f}) đã vượt "
+                    f"qua mức Cắt Lỗ dự kiến (${advice.stop_loss:.2f}). "
+                    f"Khuyến nghị này không còn hợp lệ."
+                ),
+                "price_drift_atr": round(drift_in_atr, 2),
+            }
+        if not is_sell and current_price <= advice.stop_loss:
+            return {
+                "status": AdviceValidityStatus.INVALIDATED.value,
+                "reason": (
+                    f"Giá hiện tại (${current_price:.2f}) đã vượt "
+                    f"qua mức Cắt Lỗ dự kiến (${advice.stop_loss:.2f}). "
+                    f"Khuyến nghị này không còn hợp lệ."
+                ),
+                "price_drift_atr": round(drift_in_atr, 2),
+            }
 
     # 2. Xử lý riêng cho entry_type == "wait_pullback" (v1.3)
     if advice.entry_type == "wait_pullback" and advice.entry_zone is not None and current_ema_fast is not None:
@@ -1820,6 +1946,9 @@ class ConfluenceDecisionEngine:
         swing_mode = False
         tp_levels_result = []
         sl_margin_loss_pct = 0.0
+        dca_trigger_price = None
+        liquidation_proxy_price = None
+        sl_rule = ""
         target_feasibility = ""
         estimated_holding_time = ""
 
@@ -1854,72 +1983,61 @@ class ConfluenceDecisionEngine:
 
             ref_price = entry_price if entry_price is not None else ema20
 
-            # Swing trading logic for 1h / 4h
-            if timeframe in ("1h", "4h"):
-                leverage = self.cfg.get("DEFAULT_LEVERAGE", 5)
-                sl_mult = self.cfg.get("SWING_SL_ATR_MULTIPLIER", 1.5)
+            # X5-DCA + TP1 Breakeven SL geometry (Single Source of Truth với x5dca_simulation.py)
+            # Loại bỏ hoàn toàn SL cố định 1.5 x ATR ban đầu trên tất cả timeframe.
+            sim_cfg = build_x5dca_sim_config(self.cfg)
+            leverage = sim_cfg.LEVERAGE
+            sl = None
+            sl_margin_loss_pct = 0.0
+            dca_trigger_price, liquidation_proxy_price = calc_x5dca_reference_levels(
+                ref_price, action.value, sim_cfg
+            )
+            sl_rule = (
+                "Không đặt SL cố định ban đầu (X5-DCA -80% margin). "
+                "Tự động kích hoạt Breakeven SL tại avg_entry sau khi chốt TP1."
+            )
 
-                sl = (ref_price - sl_mult * atr) if action == Action.BUY else (ref_price + sl_mult * atr)
-                risk_distance = abs(ref_price - sl)
-                sl_price_move_pct = (risk_distance / ref_price * 100) if ref_price > 0 else 0.0
-                sl_margin_loss_pct = sl_price_move_pct * leverage  # % vốn mất nếu dính SL
+            tp_labels = ("TP1 - Chốt lời sớm", "TP2 - Mục tiêu chính", "TP3 - Mục tiêu tối đa")
+            for idx, (delta, close_frac) in enumerate(zip(sim_cfg.TP_TIERS, sim_cfg.TP_PCTS)):
+                price_distance = ref_price * float(delta)
+                tp_price = (ref_price + price_distance) if action == Action.BUY else (ref_price - price_distance)
+                price_move_pct_needed = float(delta) * 100.0
+                margin_target = round(float(delta) * leverage * 100.0, 2)
+                holding = self.estimate_holding_period(price_distance, atr, timeframe)
+                label = tp_labels[idx] if idx < len(tp_labels) else f"TP{idx + 1}"
 
-                for level in self.cfg.get("SWING_TP_LEVELS_MARGIN_PCT", []):
-                    margin_target = level["margin_profit_pct"]
+                tp_levels_result.append({
+                    "label": label,
+                    "price": round(tp_price, 4),
+                    "price_move_pct": round(price_move_pct_needed, 2),
+                    "margin_profit_pct": margin_target,
+                    "rr_ratio": 0.0,
+                    "close_pct": int(round(float(close_frac) * 100)),
+                    "holding_estimate": holding["time_label"],
+                })
 
-                    # === CÔNG THỨC CỐT LÕI ĐÃ SỬA ĐÚNG ===
-                    price_move_pct_needed = margin_target / leverage   # VD: 5%/5 = 1.0%
-                    price_distance = ref_price * (price_move_pct_needed / 100)
-
-                    tp_price = (ref_price + price_distance) if action == Action.BUY else (ref_price - price_distance)
-                    rr_ratio = (price_distance / risk_distance) if risk_distance > 0 else 0.0
-                    holding = self.estimate_holding_period(price_distance, atr, timeframe)
-
-                    tp_levels_result.append({
-                        "label": level["label"],
-                        "price": round(tp_price, 4),
-                        "price_move_pct": round(price_move_pct_needed, 2),      # % GIÁ
-                        "margin_profit_pct": margin_target,                      # % VỐN KÝ QUỸ
-                        "rr_ratio": round(rr_ratio, 2),
-                        "close_pct": int(level["close_pct"] * 100),
-                        "holding_estimate": holding["time_label"],
-                    })
-
-                farthest_price_move = (tp_levels_result[-1]["price_move_pct"] / 100) if tp_levels_result else 0.0
-                max_feasible = self.cfg.get("PRICE_MOVE_FEASIBLE_MAX_PCT", 0.03)
-
-                if farthest_price_move <= max_feasible:
-                    target_feasibility = (
-                        f"✅ Hoàn toàn khả thi — biến động giá cần thiết nằm trong biên độ dao động thông thường của khung {timeframe}"
-                    )
-                else:
-                    target_feasibility = (
-                        "⚠️ Cần biến động giá lớn hơn bình thường — có thể mất nhiều thời gian hơn ước tính hoặc không đạt nếu thị trường đi ngang"
-                    )
-
-                swing_mode = True
-                estimated_holding_time = tp_levels_result[-1]["holding_estimate"] if tp_levels_result else ""
-
-                if tp_levels_result:
-                    tp1 = tp_levels_result[0]["price"]
-                    tp2 = tp_levels_result[-1]["price"]
-                    tp2_rule = f"Chốt lời từng phần: {tp_levels_result[0]['label']} (40%), {tp_levels_result[1]['label']} (35%), {tp_levels_result[2]['label']} (25%)"
+            farthest_price_move = (tp_levels_result[-1]["price_move_pct"] / 100.0) if tp_levels_result else 0.0
+            max_feasible = self.cfg.get("PRICE_MOVE_FEASIBLE_MAX_PCT", 0.03)
+            if farthest_price_move <= max_feasible:
+                target_feasibility = (
+                    f"✅ Hoàn toàn khả thi — biến động giá cần thiết nằm trong biên độ dao động thông thường của khung {timeframe}"
+                )
             else:
-                # Scalping logic for intraday timeframes (e.g. 15m)
-                sl_mult = self.cfg["SL_ATR_MULTIPLIER"]
-                rr = self.cfg["TP1_RR_RATIO"]
-                tp2_mult = self.cfg["TP2_ATR_MULTIPLIER"]
+                target_feasibility = (
+                    "⚠️ Cần biến động giá lớn hơn bình thường — có thể mất nhiều thời gian hơn ước tính hoặc không đạt nếu thị trường đi ngang"
+                )
 
-                if action == Action.BUY:
-                    sl = ref_price - sl_mult * atr
-                    tp1 = ref_price + sl_mult * atr * rr
-                    tp2 = ref_price + tp2_mult * atr
-                    tp2_rule = "Giữ lệnh đến khi Xu hướng EMA chuyển từ Tăng sang Cân bằng/Giảm"
-                else:
-                    sl = ref_price + sl_mult * atr
-                    tp1 = ref_price - sl_mult * atr * rr
-                    tp2 = ref_price - tp2_mult * atr
-                    tp2_rule = "Giữ lệnh đến khi Xu hướng EMA chuyển từ Giảm sang Cân bằng/Tăng"
+            swing_mode = (timeframe in ("1h", "4h"))
+            estimated_holding_time = tp_levels_result[-1]["holding_estimate"] if tp_levels_result else ""
+
+            if tp_levels_result:
+                tp1 = tp_levels_result[0]["price"]
+                tp2 = tp_levels_result[-1]["price"]
+                tp2_rule = (
+                    f"Chốt lời từng phần: {tp_levels_result[0]['label']} ({tp_levels_result[0]['close_pct']}%), "
+                    f"{tp_levels_result[1]['label']} ({tp_levels_result[1]['close_pct']}%), "
+                    f"{tp_levels_result[2]['label']} ({tp_levels_result[2]['close_pct']}%)"
+                )
 
         # ============================================================
         # [PROMPT 5 — STAGE A] Diagnostic-only logging. Zero behavior change.
@@ -1984,6 +2102,9 @@ class ConfluenceDecisionEngine:
             swing_mode=swing_mode,
             tp_levels=tp_levels_result,
             sl_margin_loss_pct=round(sl_margin_loss_pct, 2),
+            dca_trigger_price=dca_trigger_price,
+            liquidation_proxy_price=liquidation_proxy_price,
+            sl_rule=sl_rule,
             target_feasibility=target_feasibility,
             estimated_holding_time=estimated_holding_time,
         )
@@ -2000,6 +2121,7 @@ class TrackStatus(str, Enum):
     PARTIAL_TP2 = "partial_tp2"
     CLOSED_TP3 = "closed_tp3"
     CLOSED_SL = "closed_sl"
+    LIQUIDATED = "liquidated"
     EXPIRED = "expired"
     INVALIDATED = "invalidated"
     AMBIGUOUS = "ambiguous"
@@ -2023,11 +2145,11 @@ class SignalTrack:
     actual_entry: float | None
     entry_filled_at_ts: int | None
 
-    stop_loss: float
-    tp_levels: list                # copy immutable từ advice.tp_levels
+    stop_loss: Optional[float] = None
+    tp_levels: list = field(default_factory=list)  # copy immutable từ advice.tp_levels
 
-    initial_advice_validity: str
-    advice_reasoning: list[str]
+    initial_advice_validity: str = "fresh"
+    advice_reasoning: list[str] = field(default_factory=list)
 
     tp1_hit_at_ts: int | None = None
     tp2_hit_at_ts: int | None = None
@@ -2053,6 +2175,32 @@ class SignalTrack:
     same_bar_ambiguous: int = 0
     conservative_r: Optional[float] = None
     optimistic_r: Optional[float] = None
+
+    # X5-DCA + TP1 Breakeven SL Ledger & State fields
+    avg_entry: Optional[float] = None
+    qty: float = 0.0
+    ladder_base_qty: float = 0.0
+    initial_notional: float = 0.0
+    current_notional: float = 0.0
+    initial_margin: float = 0.0
+    margin_balance: float = 0.0
+    total_dca_margin_added: float = 0.0
+    dca_count: int = 0
+    last_dca_candle_ts: Optional[int] = None
+    dca_trigger_reset: bool = True
+    sl_active: bool = False
+    sl_price: Optional[float] = None
+    tp_hit_flags: list[bool] = field(default_factory=lambda: [False, False, False])
+    gross_realized_pnl: float = 0.0
+    fees_paid: float = 0.0
+    forfeited_margin: float = 0.0
+    margin_refund: float = 0.0
+    insurance_deficit: float = 0.0
+    net_pnl_usdt: float = 0.0
+    roi_margin_pct: float = 0.0
+    funding_net: float = 0.0
+    dca_trigger_price: Optional[float] = None
+    liquidation_proxy_price: Optional[float] = None
 
     def to_dict(self) -> dict:
         return {
@@ -2093,6 +2241,30 @@ class SignalTrack:
             "same_bar_ambiguous": self.same_bar_ambiguous,
             "conservative_r": round(self.conservative_r, 4) if self.conservative_r is not None else None,
             "optimistic_r": round(self.optimistic_r, 4) if self.optimistic_r is not None else None,
+            "avg_entry": self.avg_entry,
+            "qty": self.qty,
+            "ladder_base_qty": self.ladder_base_qty,
+            "initial_notional": self.initial_notional,
+            "current_notional": self.current_notional,
+            "initial_margin": self.initial_margin,
+            "margin_balance": self.margin_balance,
+            "total_dca_margin_added": self.total_dca_margin_added,
+            "dca_count": self.dca_count,
+            "last_dca_candle_ts": self.last_dca_candle_ts,
+            "dca_trigger_reset": self.dca_trigger_reset,
+            "sl_active": self.sl_active,
+            "sl_price": self.sl_price,
+            "tp_hit_flags": list(self.tp_hit_flags),
+            "gross_realized_pnl": self.gross_realized_pnl,
+            "fees_paid": self.fees_paid,
+            "forfeited_margin": self.forfeited_margin,
+            "margin_refund": self.margin_refund,
+            "insurance_deficit": self.insurance_deficit,
+            "net_pnl_usdt": round(self.net_pnl_usdt, 6),
+            "roi_margin_pct": round(self.roi_margin_pct, 4),
+            "funding_net": self.funding_net,
+            "dca_trigger_price": self.dca_trigger_price,
+            "liquidation_proxy_price": self.liquidation_proxy_price,
         }
 
 
@@ -2131,12 +2303,15 @@ class SignalOutcomeTracker:
         self.config = config or CONFIG
         raw_db = db_path or self.config.get("TRACKER_DB_PATH", os.path.join(BASE_DIR, "data", "signal_tracker.db"))
         self.db_path = os.path.abspath(raw_db)
+        self._sim_cfg = build_x5dca_sim_config(self.config)
+        self.free_cash: float = float(self._sim_cfg.INITIAL_EQUITY)
         self._active_tracks: dict[str, SignalTrack] = {}  # key: f"{asset}_{timeframe}"
         self._last_vacuum_ts: float = 0.0
         self._cached_metrics: Optional[dict] = None
         self._cached_metrics_ts: float = 0.0
         self._last_write_failed: bool = False
         self.last_backfill_ok: bool = True
+        self._pending_persist_free_cash: Optional[bool] = None
         self._stream_write_failed: dict[tuple[str, str], bool] = {}
         self._stream_create_status: dict[tuple[str, str], str] = {}
         self._init_db()
@@ -2165,6 +2340,28 @@ class SignalOutcomeTracker:
                 cursor.execute("PRAGMA journal_mode=WAL;")
                 cursor.execute("PRAGMA synchronous=NORMAL;")
                 cursor.execute("""
+                    CREATE TABLE IF NOT EXISTS tracker_meta (
+                        key TEXT PRIMARY KEY,
+                        value TEXT NOT NULL
+                    );
+                """)
+
+                # R4: One-time idempotent reset migration eliminating legacy 1.5x ATR SL rows & NOT NULL constraint
+                v2_meta = cursor.execute(
+                    "SELECT value FROM tracker_meta WHERE key = 'x5dca_v2_migration_done'"
+                ).fetchone()
+                if v2_meta is None:
+                    cursor.execute("DROP TABLE IF EXISTS signal_tracks;")
+                    cursor.execute(
+                        "INSERT OR REPLACE INTO tracker_meta(key, value) VALUES ('x5dca_free_cash', ?)",
+                        (repr(float(self._sim_cfg.INITIAL_EQUITY)),),
+                    )
+                    cursor.execute(
+                        "INSERT OR REPLACE INTO tracker_meta(key, value) VALUES ('x5dca_v2_migration_done', ?)",
+                        (str(int(time.time())),),
+                    )
+
+                cursor.execute("""
                     CREATE TABLE IF NOT EXISTS signal_tracks (
                         track_id TEXT PRIMARY KEY,
                         created_at_ts INTEGER NOT NULL,
@@ -2179,7 +2376,7 @@ class SignalOutcomeTracker:
                         planned_entry REAL NOT NULL,
                         actual_entry REAL,
 
-                        stop_loss REAL NOT NULL,
+                        stop_loss REAL,
                         tp1 REAL,
                         tp2 REAL,
                         tp3 REAL,
@@ -2201,13 +2398,31 @@ class SignalOutcomeTracker:
                         open_bars_elapsed INTEGER DEFAULT 0,
                         same_bar_ambiguous INTEGER DEFAULT 0,
                         conservative_r REAL,
-                        optimistic_r REAL
-                    );
-                """)
-                cursor.execute("""
-                    CREATE TABLE IF NOT EXISTS tracker_meta (
-                        key TEXT PRIMARY KEY,
-                        value TEXT NOT NULL
+                        optimistic_r REAL,
+
+                        avg_entry REAL,
+                        qty REAL DEFAULT 0,
+                        ladder_base_qty REAL DEFAULT 0,
+                        initial_notional REAL DEFAULT 0,
+                        current_notional REAL DEFAULT 0,
+                        initial_margin REAL DEFAULT 0,
+                        margin_balance REAL DEFAULT 0,
+                        total_dca_margin_added REAL DEFAULT 0,
+                        dca_count INTEGER DEFAULT 0,
+                        last_dca_candle_ts INTEGER,
+                        dca_trigger_reset INTEGER DEFAULT 1,
+                        sl_active INTEGER DEFAULT 0,
+                        sl_price REAL,
+                        gross_realized_pnl REAL DEFAULT 0,
+                        fees_paid REAL DEFAULT 0,
+                        forfeited_margin REAL DEFAULT 0,
+                        margin_refund REAL DEFAULT 0,
+                        insurance_deficit REAL DEFAULT 0,
+                        net_pnl_usdt REAL DEFAULT 0,
+                        roi_margin_pct REAL DEFAULT 0,
+                        funding_net REAL DEFAULT 0,
+                        dca_trigger_price REAL,
+                        liquidation_proxy_price REAL
                     );
                 """)
 
@@ -2225,6 +2440,29 @@ class SignalOutcomeTracker:
                     ("same_bar_ambiguous", "INTEGER DEFAULT 0"),
                     ("conservative_r", "REAL"),
                     ("optimistic_r", "REAL"),
+                    ("avg_entry", "REAL"),
+                    ("qty", "REAL DEFAULT 0"),
+                    ("ladder_base_qty", "REAL DEFAULT 0"),
+                    ("initial_notional", "REAL DEFAULT 0"),
+                    ("current_notional", "REAL DEFAULT 0"),
+                    ("initial_margin", "REAL DEFAULT 0"),
+                    ("margin_balance", "REAL DEFAULT 0"),
+                    ("total_dca_margin_added", "REAL DEFAULT 0"),
+                    ("dca_count", "INTEGER DEFAULT 0"),
+                    ("last_dca_candle_ts", "INTEGER"),
+                    ("dca_trigger_reset", "INTEGER DEFAULT 1"),
+                    ("sl_active", "INTEGER DEFAULT 0"),
+                    ("sl_price", "REAL"),
+                    ("gross_realized_pnl", "REAL DEFAULT 0"),
+                    ("fees_paid", "REAL DEFAULT 0"),
+                    ("forfeited_margin", "REAL DEFAULT 0"),
+                    ("margin_refund", "REAL DEFAULT 0"),
+                    ("insurance_deficit", "REAL DEFAULT 0"),
+                    ("net_pnl_usdt", "REAL DEFAULT 0"),
+                    ("roi_margin_pct", "REAL DEFAULT 0"),
+                    ("funding_net", "REAL DEFAULT 0"),
+                    ("dca_trigger_price", "REAL"),
+                    ("liquidation_proxy_price", "REAL"),
                 ]
                 for col_name, col_def in migrations:
                     if col_name not in existing_cols:
@@ -2373,8 +2611,19 @@ class SignalOutcomeTracker:
                     ON signal_tracks(asset, timeframe, signal_candle_ts)
                     WHERE signal_candle_ts IS NOT NULL;
                 """)
+                cash_row = cursor.execute(
+                    "SELECT value FROM tracker_meta WHERE key = 'x5dca_free_cash'"
+                ).fetchone()
+                if cash_row is not None:
+                    self.free_cash = float(cash_row["value"])
+                else:
+                    self.free_cash = float(self._sim_cfg.INITIAL_EQUITY)
+                    cursor.execute(
+                        "INSERT OR REPLACE INTO tracker_meta(key, value) VALUES ('x5dca_free_cash', ?)",
+                        (repr(self.free_cash),),
+                    )
                 conn.commit()
-            logger.info(f"[Tracker] SQLite initialized successfully at {self.db_path}")
+            logger.info(f"[Tracker] SQLite initialized successfully at {self.db_path} (free_cash={self.free_cash:.4f})")
         except Exception as exc:
             logger.error(f"[Tracker] Database initialization failed: {exc}")
 
@@ -2409,55 +2658,56 @@ class SignalOutcomeTracker:
             with self._get_connection() as conn:
                 cursor = conn.cursor()
                 q = (
-                    "SELECT payload_json, data_quality, signal_candle_ts, last_evaluated_candle_ts, "
-                    "pending_bars_elapsed, open_bars_elapsed, same_bar_ambiguous, "
-                    "conservative_r, optimistic_r, entry_filled_at_ts "
-                    f"FROM signal_tracks WHERE status IN ({','.join(['?']*len(active_statuses))})"
+                    "SELECT * FROM signal_tracks "
+                    f"WHERE status IN ({','.join(['?']*len(active_statuses))})"
                 )
                 cursor.execute(q, active_statuses)
                 rows = cursor.fetchall()
+                row_keys_cache = None
                 for r in rows:
                     try:
                         p = json.loads(r["payload_json"])
-                        # Preserve SQL data_quality column (e.g. suspect_tz) so backfill never overwrites it
-                        sql_dq = r["data_quality"] if "data_quality" in r.keys() and r["data_quality"] else None
+                        r_keys = r.keys() if row_keys_cache is None else row_keys_cache
+                        if row_keys_cache is None:
+                            row_keys_cache = r_keys
+
+                        def _col_or_payload(name: str, default=None):
+                            if name in r_keys and r[name] is not None:
+                                return r[name]
+                            return p.get(name, default)
+
+                        has_x5_cols = ("avg_entry" in r_keys and r["avg_entry"] is not None)
+
+                        def _x5_col_or_payload(name: str, default=None):
+                            if has_x5_cols and name in r_keys and r[name] is not None:
+                                return r[name]
+                            return p.get(name, default)
+
+                        sql_dq = r["data_quality"] if "data_quality" in r_keys and r["data_quality"] else None
                         effective_dq = sql_dq or p.get("data_quality") or "clean"
-                        # Recover minimum safe checkpoint across SQL column + fill/TP timestamps (normalized for legacy Binance)
                         a_name = p["asset"]
                         tf_name = p["timeframe"]
                         checkpoint_candidates = [
                             _normalize_legacy_binance_ts(a_name, tf_name, val)
                             for val in (
-                                r["last_evaluated_candle_ts"] if "last_evaluated_candle_ts" in r.keys() else None,
+                                r["last_evaluated_candle_ts"] if "last_evaluated_candle_ts" in r_keys else None,
                                 p.get("last_evaluated_candle_ts"),
                                 p.get("tp2_hit_at_ts"),
                                 p.get("tp1_hit_at_ts"),
-                                r["entry_filled_at_ts"] if "entry_filled_at_ts" in r.keys() else None,
+                                r["entry_filled_at_ts"] if "entry_filled_at_ts" in r_keys else None,
                                 p.get("entry_filled_at_ts"),
                                 p.get("created_at_ts"),
                             )
                             if val is not None
                         ]
                         safe_last_eval = int(max(checkpoint_candidates)) if checkpoint_candidates else int(_normalize_legacy_binance_ts(a_name, tf_name, p["created_at_ts"]))
-                        sql_sig_ts = r["signal_candle_ts"] if "signal_candle_ts" in r.keys() else None
+                        sql_sig_ts = r["signal_candle_ts"] if "signal_candle_ts" in r_keys else None
                         effective_sig_ts = _normalize_legacy_binance_ts(
                             a_name, tf_name, sql_sig_ts if sql_sig_ts is not None else p.get("signal_candle_ts")
                         )
-                        loaded_pending_bars = int(
-                            r["pending_bars_elapsed"]
-                            if "pending_bars_elapsed" in r.keys() and r["pending_bars_elapsed"] is not None
-                            else p.get("pending_bars_elapsed", 0)
-                        )
-                        loaded_open_bars = int(
-                            r["open_bars_elapsed"]
-                            if "open_bars_elapsed" in r.keys() and r["open_bars_elapsed"] is not None
-                            else p.get("open_bars_elapsed", 0)
-                        )
-                        eff_filled_ts = (
-                            r["entry_filled_at_ts"]
-                            if "entry_filled_at_ts" in r.keys() and r["entry_filled_at_ts"] is not None
-                            else p.get("entry_filled_at_ts")
-                        )
+                        loaded_pending_bars = int(_col_or_payload("pending_bars_elapsed", 0))
+                        loaded_open_bars = int(_col_or_payload("open_bars_elapsed", 0))
+                        eff_filled_ts = _col_or_payload("entry_filled_at_ts", None)
                         if (
                             p["status"] in (TrackStatus.OPEN.value, TrackStatus.PARTIAL_TP1.value, TrackStatus.PARTIAL_TP2.value)
                             and loaded_open_bars == 0
@@ -2475,6 +2725,16 @@ class SignalOutcomeTracker:
                             loaded_pending_bars = _count_session_bars_between(
                                 a_name, tf_name, int(p["created_at_ts"]), int(safe_last_eval)
                             )
+                        raw_tp_flags = p.get("tp_hit_flags")
+                        if not isinstance(raw_tp_flags, list) or len(raw_tp_flags) != 3:
+                            raw_tp_flags = [
+                                bool(p.get("tp1_hit_at_ts")),
+                                bool(p.get("tp2_hit_at_ts")),
+                                bool(p.get("tp3_hit_at_ts")),
+                            ]
+                        else:
+                            raw_tp_flags = [bool(x) for x in raw_tp_flags]
+
                         track = SignalTrack(
                             track_id=p["track_id"],
                             created_at_ts=p["created_at_ts"],
@@ -2489,7 +2749,7 @@ class SignalOutcomeTracker:
                             planned_entry=p["planned_entry"],
                             actual_entry=p.get("actual_entry"),
                             entry_filled_at_ts=eff_filled_ts,
-                            stop_loss=p["stop_loss"],
+                            stop_loss=_col_or_payload("stop_loss", None),
                             tp_levels=p.get("tp_levels", []),
                             initial_advice_validity=p.get("initial_advice_validity", "fresh"),
                             advice_reasoning=p.get("advice_reasoning", []),
@@ -2498,8 +2758,8 @@ class SignalOutcomeTracker:
                             tp3_hit_at_ts=p.get("tp3_hit_at_ts"),
                             sl_hit_at_ts=p.get("sl_hit_at_ts"),
                             closed_at_ts=p.get("closed_at_ts"),
-                            realized_r=p.get("realized_r", 0.0),
-                            realized_margin_pnl_pct=p.get("realized_margin_pnl_pct", 0.0),
+                            realized_r=float(_col_or_payload("realized_r", 0.0)),
+                            realized_margin_pnl_pct=float(_col_or_payload("realized_margin_pnl_pct", 0.0)),
                             expiry_at_ts=p.get("expiry_at_ts", 0),
                             result_note=p.get("result_note", ""),
                             signal_candle_ts=effective_sig_ts,
@@ -2507,9 +2767,33 @@ class SignalOutcomeTracker:
                             pending_bars_elapsed=loaded_pending_bars,
                             open_bars_elapsed=loaded_open_bars,
                             data_quality=effective_dq,
-                            same_bar_ambiguous=int(r["same_bar_ambiguous"] if "same_bar_ambiguous" in r.keys() and r["same_bar_ambiguous"] is not None else p.get("same_bar_ambiguous", 0)),
-                            conservative_r=r["conservative_r"] if "conservative_r" in r.keys() and r["conservative_r"] is not None else p.get("conservative_r"),
-                            optimistic_r=r["optimistic_r"] if "optimistic_r" in r.keys() and r["optimistic_r"] is not None else p.get("optimistic_r"),
+                            same_bar_ambiguous=int(_col_or_payload("same_bar_ambiguous", 0)),
+                            conservative_r=_col_or_payload("conservative_r", None),
+                            optimistic_r=_col_or_payload("optimistic_r", None),
+                            avg_entry=_x5_col_or_payload("avg_entry", None),
+                            qty=float(_x5_col_or_payload("qty", 0.0)),
+                            ladder_base_qty=float(_x5_col_or_payload("ladder_base_qty", 0.0)),
+                            initial_notional=float(_x5_col_or_payload("initial_notional", 0.0)),
+                            current_notional=float(_x5_col_or_payload("current_notional", 0.0)),
+                            initial_margin=float(_x5_col_or_payload("initial_margin", 0.0)),
+                            margin_balance=float(_x5_col_or_payload("margin_balance", 0.0)),
+                            total_dca_margin_added=float(_x5_col_or_payload("total_dca_margin_added", 0.0)),
+                            dca_count=int(_x5_col_or_payload("dca_count", 0)),
+                            last_dca_candle_ts=_x5_col_or_payload("last_dca_candle_ts", None),
+                            dca_trigger_reset=bool(_x5_col_or_payload("dca_trigger_reset", 1)),
+                            sl_active=bool(_x5_col_or_payload("sl_active", 0)),
+                            sl_price=_x5_col_or_payload("sl_price", None),
+                            tp_hit_flags=raw_tp_flags,
+                            gross_realized_pnl=float(_x5_col_or_payload("gross_realized_pnl", 0.0)),
+                            fees_paid=float(_x5_col_or_payload("fees_paid", 0.0)),
+                            forfeited_margin=float(_x5_col_or_payload("forfeited_margin", 0.0)),
+                            margin_refund=float(_x5_col_or_payload("margin_refund", 0.0)),
+                            insurance_deficit=float(_x5_col_or_payload("insurance_deficit", 0.0)),
+                            net_pnl_usdt=float(_x5_col_or_payload("net_pnl_usdt", 0.0)),
+                            roi_margin_pct=float(_x5_col_or_payload("roi_margin_pct", 0.0)),
+                            funding_net=float(_x5_col_or_payload("funding_net", 0.0)),
+                            dca_trigger_price=_x5_col_or_payload("dca_trigger_price", None),
+                            liquidation_proxy_price=_x5_col_or_payload("liquidation_proxy_price", None),
                         )
                         key = f"{track.asset}_{track.timeframe}"
                         self._active_tracks[key] = track
@@ -2552,11 +2836,22 @@ class SignalOutcomeTracker:
             logger.error(f"[Tracker] Failed to quarantine suspect_tz track {key}: {exc}")
             return False
 
-    def _save_track_status(self, track: SignalTrack, insert_or_ignore: bool = False) -> str:
+    def _save_track_status(
+        self,
+        track: SignalTrack,
+        insert_or_ignore: bool = False,
+    ) -> str:
         """
         Upsert (or INSERT OR IGNORE on creation) a track record into SQLite.
+        When self._pending_persist_free_cash is True, persists tracker_meta('x5dca_free_cash')
+        in the same SQLite transaction. Preserves 2-arg signature for monkeypatched callers.
         Returns explicit status: 'ok', 'duplicate', or 'error'.
         """
+        persist_free_cash = (
+            (track.actual_entry is not None)
+            if self._pending_persist_free_cash is None
+            else bool(self._pending_persist_free_cash)
+        )
         try:
             tp1 = track.tp_levels[0]["price"] if len(track.tp_levels) > 0 else None
             tp2 = track.tp_levels[1]["price"] if len(track.tp_levels) > 1 else None
@@ -2572,41 +2867,64 @@ class SignalOutcomeTracker:
                 track.data_quality, track.signal_candle_ts, track.last_evaluated_candle_ts,
                 track.pending_bars_elapsed, track.open_bars_elapsed,
                 track.same_bar_ambiguous, track.conservative_r, track.optimistic_r,
+                track.avg_entry, track.qty, track.ladder_base_qty,
+                track.initial_notional, track.current_notional, track.initial_margin,
+                track.margin_balance, track.total_dca_margin_added, track.dca_count,
+                track.last_dca_candle_ts, 1 if track.dca_trigger_reset else 0,
+                1 if track.sl_active else 0, track.sl_price,
+                track.gross_realized_pnl, track.fees_paid, track.forfeited_margin,
+                track.margin_refund, track.insurance_deficit, track.net_pnl_usdt,
+                track.roi_margin_pct, track.funding_net,
+                track.dca_trigger_price, track.liquidation_proxy_price,
             )
+
+            col_names = (
+                "track_id, created_at_ts, asset, timeframe, direction, "
+                "confidence, confidence_score, status, entry_type, "
+                "planned_entry, actual_entry, stop_loss, tp1, tp2, tp3, "
+                "realized_r, realized_margin_pnl_pct, entry_filled_at_ts, "
+                "closed_at_ts, expiry_at_ts, result_note, payload_json, "
+                "data_quality, signal_candle_ts, last_evaluated_candle_ts, "
+                "pending_bars_elapsed, open_bars_elapsed, "
+                "same_bar_ambiguous, conservative_r, optimistic_r, "
+                "avg_entry, qty, ladder_base_qty, "
+                "initial_notional, current_notional, initial_margin, "
+                "margin_balance, total_dca_margin_added, dca_count, "
+                "last_dca_candle_ts, dca_trigger_reset, "
+                "sl_active, sl_price, "
+                "gross_realized_pnl, fees_paid, forfeited_margin, "
+                "margin_refund, insurance_deficit, net_pnl_usdt, "
+                "roi_margin_pct, funding_net, "
+                "dca_trigger_price, liquidation_proxy_price"
+            )
+            placeholders = ", ".join(["?"] * 53)
 
             with self._get_connection() as conn:
                 cursor = conn.cursor()
                 if insert_or_ignore:
-                    cursor.execute("""
-                        INSERT OR IGNORE INTO signal_tracks (
-                            track_id, created_at_ts, asset, timeframe, direction,
-                            confidence, confidence_score, status, entry_type,
-                            planned_entry, actual_entry, stop_loss, tp1, tp2, tp3,
-                            realized_r, realized_margin_pnl_pct, entry_filled_at_ts,
-                            closed_at_ts, expiry_at_ts, result_note, payload_json,
-                            data_quality, signal_candle_ts, last_evaluated_candle_ts,
-                            pending_bars_elapsed, open_bars_elapsed,
-                            same_bar_ambiguous, conservative_r, optimistic_r
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
-                    """, params)
+                    cursor.execute(
+                        f"INSERT OR IGNORE INTO signal_tracks ({col_names}) VALUES ({placeholders});",
+                        params,
+                    )
                     inserted = cursor.rowcount > 0
+                    if inserted and persist_free_cash:
+                        cursor.execute(
+                            "INSERT OR REPLACE INTO tracker_meta(key, value) VALUES ('x5dca_free_cash', ?)",
+                            (repr(float(self.free_cash)),),
+                        )
                     conn.commit()
                     return "ok" if inserted else "duplicate"
 
-                cursor.execute("""
-                    INSERT INTO signal_tracks (
-                        track_id, created_at_ts, asset, timeframe, direction,
-                        confidence, confidence_score, status, entry_type,
-                        planned_entry, actual_entry, stop_loss, tp1, tp2, tp3,
-                        realized_r, realized_margin_pnl_pct, entry_filled_at_ts,
-                        closed_at_ts, expiry_at_ts, result_note, payload_json,
-                        data_quality, signal_candle_ts, last_evaluated_candle_ts,
-                        pending_bars_elapsed, open_bars_elapsed,
-                        same_bar_ambiguous, conservative_r, optimistic_r
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                cursor.execute(
+                    f"""
+                    INSERT INTO signal_tracks ({col_names}) VALUES ({placeholders})
                     ON CONFLICT(track_id) DO UPDATE SET
                         status = excluded.status,
                         actual_entry = excluded.actual_entry,
+                        stop_loss = excluded.stop_loss,
+                        tp1 = excluded.tp1,
+                        tp2 = excluded.tp2,
+                        tp3 = excluded.tp3,
                         realized_r = excluded.realized_r,
                         realized_margin_pnl_pct = excluded.realized_margin_pnl_pct,
                         entry_filled_at_ts = excluded.entry_filled_at_ts,
@@ -2621,9 +2939,40 @@ class SignalOutcomeTracker:
                         open_bars_elapsed = excluded.open_bars_elapsed,
                         same_bar_ambiguous = excluded.same_bar_ambiguous,
                         conservative_r = excluded.conservative_r,
-                        optimistic_r = excluded.optimistic_r;
-                """, params)
+                        optimistic_r = excluded.optimistic_r,
+                        avg_entry = excluded.avg_entry,
+                        qty = excluded.qty,
+                        ladder_base_qty = excluded.ladder_base_qty,
+                        initial_notional = excluded.initial_notional,
+                        current_notional = excluded.current_notional,
+                        initial_margin = excluded.initial_margin,
+                        margin_balance = excluded.margin_balance,
+                        total_dca_margin_added = excluded.total_dca_margin_added,
+                        dca_count = excluded.dca_count,
+                        last_dca_candle_ts = excluded.last_dca_candle_ts,
+                        dca_trigger_reset = excluded.dca_trigger_reset,
+                        sl_active = excluded.sl_active,
+                        sl_price = excluded.sl_price,
+                        gross_realized_pnl = excluded.gross_realized_pnl,
+                        fees_paid = excluded.fees_paid,
+                        forfeited_margin = excluded.forfeited_margin,
+                        margin_refund = excluded.margin_refund,
+                        insurance_deficit = excluded.insurance_deficit,
+                        net_pnl_usdt = excluded.net_pnl_usdt,
+                        roi_margin_pct = excluded.roi_margin_pct,
+                        funding_net = excluded.funding_net,
+                        dca_trigger_price = excluded.dca_trigger_price,
+                        liquidation_proxy_price = excluded.liquidation_proxy_price;
+                    """,
+                    params,
+                )
+                if persist_free_cash:
+                    cursor.execute(
+                        "INSERT OR REPLACE INTO tracker_meta(key, value) VALUES ('x5dca_free_cash', ?)",
+                        (repr(float(self.free_cash)),),
+                    )
                 conn.commit()
+                self._cached_metrics = None
                 return "ok"
         except sqlite3.Error as e:
             logger.error(f"[Tracker] Database write error (SQLite): {e}", exc_info=True)
@@ -2632,7 +2981,11 @@ class SignalOutcomeTracker:
             logger.error(f"[Tracker] Database write error for track {track.track_id}: {exc}", exc_info=True)
             return "error"
 
-    def _save_track(self, track: SignalTrack, insert_or_ignore: bool = False) -> bool:
+    def _save_track(
+        self,
+        track: SignalTrack,
+        insert_or_ignore: bool = False,
+    ) -> bool:
         """Upsert (or INSERT OR IGNORE on creation) a track record into SQLite. Returns True if written."""
         return self._save_track_status(track, insert_or_ignore=insert_or_ignore) == "ok"
 
@@ -2643,7 +2996,9 @@ class SignalOutcomeTracker:
 
         terminal_statuses = (
             TrackStatus.CLOSED_TP3.value,
+            "closed_tp",
             TrackStatus.CLOSED_SL.value,
+            TrackStatus.LIQUIDATED.value,
             TrackStatus.EXPIRED.value,
             TrackStatus.INVALIDATED.value,
             TrackStatus.AMBIGUOUS.value,
@@ -2699,7 +3054,7 @@ class SignalOutcomeTracker:
             return False
 
         entry = advice.entry_price or advice.entry_zone
-        if not entry or not advice.stop_loss:
+        if not entry:
             return False
 
         tp1 = advice.take_profit_1 or (advice.tp_levels[0]["price"] if advice.tp_levels else None)
@@ -2790,7 +3145,15 @@ class SignalOutcomeTracker:
             return None
 
         planned_entry = float(advice.entry_price or advice.entry_zone)
-        stop_loss = float(advice.stop_loss)
+        stop_loss = float(advice.stop_loss) if advice.stop_loss is not None else None
+        dca_trig = getattr(advice, "dca_trigger_price", None)
+        liq_proxy = getattr(advice, "liquidation_proxy_price", None)
+        if dca_trig is None or liq_proxy is None:
+            auto_dca, auto_liq = calc_x5dca_reference_levels(planned_entry, advice.action, self._sim_cfg)
+            if dca_trig is None:
+                dca_trig = auto_dca
+            if liq_proxy is None:
+                liq_proxy = auto_liq
 
         # Build clean immutable tp_levels (maximum 3 levels)
         tp_levels: list[dict] = []
@@ -2803,13 +3166,7 @@ class SignalOutcomeTracker:
                     "margin_profit_pct": float(item.get("margin_profit_pct", 5.0)),
                 })
         else:
-            tp_levels = [
-                {"label": "TP1", "price": float(advice.take_profit_1 or planned_entry), "close_pct": 0.40, "margin_profit_pct": 5.0},
-            ]
-            if advice.take_profit_2:
-                tp_levels.append(
-                    {"label": "TP2", "price": float(advice.take_profit_2), "close_pct": 0.35, "margin_profit_pct": 7.5}
-                )
+            tp_levels = self._build_track_tp_levels(planned_entry, advice.action)
 
         tf_sec = TF_SECONDS.get(timeframe, 3600)
         pending_candles = self.config.get("TRACK_PENDING_EXPIRY_CANDLES", {}).get(timeframe, 5)
@@ -2834,7 +3191,7 @@ class SignalOutcomeTracker:
             planned_entry=round(planned_entry, 4),
             actual_entry=None,
             entry_filled_at_ts=None,
-            stop_loss=round(stop_loss, 4),
+            stop_loss=round(stop_loss, 4) if stop_loss is not None else None,
             tp_levels=tp_levels,
             initial_advice_validity=val_status,
             advice_reasoning=list(advice.reasoning) if advice.reasoning else [],
@@ -2845,6 +3202,8 @@ class SignalOutcomeTracker:
             pending_bars_elapsed=0,
             open_bars_elapsed=0,
             data_quality="clean",
+            dca_trigger_price=dca_trig,
+            liquidation_proxy_price=liq_proxy,
         )
 
         # D5: INSERT OR IGNORE with UNIQUE(asset, timeframe, signal_candle_ts) prevents duplicate tracks on same candle/restart
@@ -2970,6 +3329,152 @@ class SignalOutcomeTracker:
                 updated_tracks.append(res)
         return updated_tracks
 
+    def _build_track_tp_levels(self, base_price: float, direction: str) -> list[dict]:
+        """Build 3-tier TP ladder from X5SimConfig relative to base_price (avg_entry or planned_entry)."""
+        sc = self._sim_cfg
+        is_buy = (direction == "BUY")
+        labels = ("TP1", "TP2", "TP3")
+        levels: list[dict] = []
+        for idx, (delta, pct) in enumerate(zip(sc.TP_TIERS, sc.TP_PCTS)):
+            px = float(base_price) * (1.0 + float(delta)) if is_buy else float(base_price) * (1.0 - float(delta))
+            levels.append({
+                "label": labels[idx] if idx < len(labels) else f"TP{idx + 1}",
+                "price": round(px, 4),
+                "close_pct": float(pct),
+                "margin_profit_pct": round(float(delta) * sc.LEVERAGE * 100.0, 2),
+            })
+        return levels
+
+    def _track_to_x5_position(self, track: SignalTrack) -> X5Position:
+        """Convert persisted SignalTrack fields into an X5Position for X5DCASimulator."""
+        sc = self._sim_cfg
+        entry_px = float(track.actual_entry or track.planned_entry or 0.0)
+        qty = float(track.qty or 0.0)
+        initial_margin = float(track.initial_margin or 0.0)
+        margin_balance = float(track.margin_balance or 0.0)
+        initial_notional = float(track.initial_notional or 0.0)
+        current_notional = float(track.current_notional or 0.0)
+        ladder_base_qty = float(track.ladder_base_qty or 0.0)
+        if qty <= 0.0 and entry_px > 0.0 and track.status in (
+            TrackStatus.OPEN.value,
+            TrackStatus.PARTIAL_TP1.value,
+            TrackStatus.PARTIAL_TP2.value,
+        ):
+            initial_margin = sc.INITIAL_EQUITY * sc.INITIAL_MARGIN_PCT
+            margin_balance = initial_margin
+            initial_notional = initial_margin * sc.LEVERAGE
+            qty = initial_notional / entry_px
+            current_notional = initial_notional
+            ladder_base_qty = qty
+        elif current_notional <= 0.0 and qty > 0.0 and track.avg_entry:
+            current_notional = qty * float(track.avg_entry)
+        if ladder_base_qty <= 0.0 and qty > 0.0:
+            ladder_base_qty = qty
+
+        tp_flags = list(track.tp_hit_flags) if isinstance(track.tp_hit_flags, list) and len(track.tp_hit_flags) == 3 else [
+            bool(track.tp1_hit_at_ts),
+            bool(track.tp2_hit_at_ts),
+            bool(track.tp3_hit_at_ts),
+        ]
+
+        ledger = X5PositionLedger(
+            initial_margin=initial_margin,
+            total_dca_margin_added=float(track.total_dca_margin_added or 0.0),
+            margin_balance=margin_balance,
+            gross_realized_pnl=float(track.gross_realized_pnl or 0.0),
+            fees_paid_by_account=float(track.fees_paid or 0.0),
+            funding_net=float(track.funding_net or 0.0),
+            forfeited_margin=float(track.forfeited_margin or 0.0),
+            margin_refund=float(track.margin_refund or 0.0),
+            insurance_deficit=float(track.insurance_deficit or 0.0),
+        )
+        return X5Position(
+            pos_id=track.track_id,
+            asset=track.asset,
+            timeframe=track.timeframe,
+            direction=X5Direction.BUY if track.direction == "BUY" else X5Direction.SELL,
+            entry_ts=int(track.entry_filled_at_ts or track.created_at_ts),
+            entry_price=entry_px,
+            planned_entry=float(track.planned_entry or entry_px),
+            qty=qty,
+            current_notional=current_notional,
+            initial_notional=initial_notional,
+            ladder_base_qty=ladder_base_qty,
+            tp_hit_flags=[bool(x) for x in tp_flags],
+            sl_active=bool(track.sl_active),
+            sl_price=float(track.sl_price) if track.sl_price is not None else None,
+            dca_count=int(track.dca_count or 0),
+            last_dca_candle_ts=track.last_dca_candle_ts,
+            dca_trigger_reset=bool(track.dca_trigger_reset),
+            ledger=ledger,
+            status=X5PositionStatus.OPEN,
+        )
+
+    def _apply_x5_position_to_track(
+        self,
+        track: SignalTrack,
+        pos: X5Position,
+        sim: X5DCASimulator,
+        candle_ts: int,
+        prev_tp_flags: list[bool],
+    ) -> None:
+        """Synchronize X5Position and PositionLedger back onto SignalTrack."""
+        if pos.qty > 0:
+            track.avg_entry = float(pos.avg_entry)
+        elif track.avg_entry is None:
+            track.avg_entry = float(pos.entry_price)
+
+        track.qty = float(pos.qty)
+        track.ladder_base_qty = float(pos.ladder_base_qty)
+        track.initial_notional = float(pos.initial_notional)
+        track.current_notional = float(pos.current_notional)
+        track.initial_margin = float(pos.ledger.initial_margin)
+        track.margin_balance = float(pos.ledger.margin_balance)
+        track.total_dca_margin_added = float(pos.ledger.total_dca_margin_added)
+        track.dca_count = int(pos.dca_count)
+        track.last_dca_candle_ts = pos.last_dca_candle_ts
+        track.dca_trigger_reset = bool(pos.dca_trigger_reset)
+        track.sl_active = bool(pos.sl_active)
+        track.sl_price = float(pos.sl_price) if pos.sl_price is not None else None
+        track.tp_hit_flags = [bool(x) for x in pos.tp_hit_flags]
+
+        if pos.tp_hit_flags[0] and not prev_tp_flags[0] and track.tp1_hit_at_ts is None:
+            track.tp1_hit_at_ts = int(candle_ts)
+        if pos.tp_hit_flags[1] and not prev_tp_flags[1] and track.tp2_hit_at_ts is None:
+            track.tp2_hit_at_ts = int(candle_ts)
+        if pos.tp_hit_flags[2] and not prev_tp_flags[2] and track.tp3_hit_at_ts is None:
+            track.tp3_hit_at_ts = int(candle_ts)
+
+        track.gross_realized_pnl = float(pos.ledger.gross_realized_pnl)
+        track.fees_paid = float(pos.ledger.fees_paid_by_account)
+        track.forfeited_margin = float(pos.ledger.forfeited_margin)
+        track.margin_refund = float(pos.ledger.margin_refund)
+        track.insurance_deficit = float(pos.ledger.insurance_deficit)
+        track.funding_net = float(pos.ledger.funding_net)
+
+        net_pnl = (
+            pos.ledger.gross_realized_pnl
+            - pos.ledger.forfeited_margin
+            - pos.ledger.fees_paid_by_account
+            + pos.ledger.funding_net
+        )
+        track.net_pnl_usdt = float(net_pnl)
+        committed_margin = pos.ledger.initial_margin + pos.ledger.total_dca_margin_added
+        roi_pct = (net_pnl / committed_margin * 100.0) if committed_margin > 0 else 0.0
+        track.roi_margin_pct = float(roi_pct)
+        track.realized_margin_pnl_pct = round(roi_pct, 2)
+        track.realized_r = round(net_pnl / pos.ledger.initial_margin, 4) if pos.ledger.initial_margin > 0 else 0.0
+
+        if pos.is_open:
+            track.dca_trigger_price = (
+                None if (pos.sl_active or not sim.config.ENABLE_X5_DCA) else round(sim.calc_dca_trigger(pos), 4)
+            )
+            track.liquidation_proxy_price = round(sim.calc_liquidation_proxy(pos), 4)
+            track.tp_levels = self._build_track_tp_levels(pos.avg_entry, track.direction)
+        else:
+            track.dca_trigger_price = None
+            track.liquidation_proxy_price = None
+
     def process_closed_candle(
         self,
         asset: str,
@@ -2978,8 +3483,11 @@ class SignalOutcomeTracker:
         latest_advice: Optional[TradeAdvice] = None,
     ) -> Optional[SignalTrack]:
         """
-        Evaluate existing track on candle close.
-        Executes strict open-first intrabar ordering and anti-look-ahead bias for intrabar limit fills.
+        Evaluate existing track on closed candle using X5DCASimulator mechanics:
+        - PENDING_ENTRY fills at open/limit with slot, duplicate-(asset,direction) & free_cash gating
+        - Entry-bar suppression: zero DCA/SL/Liq/TP on entry fill bar
+        - Open lifecycle via step_candle (DCA -80% margin, TP1 Breakeven SL, Liquidation proxy, NO time expiry)
+        - Atomic persistence + rollback of both SignalTrack and free_cash on SQLite write error
         """
         self._last_write_failed = False
         self._stream_write_failed[(asset, timeframe)] = False
@@ -3002,28 +3510,33 @@ class SignalOutcomeTracker:
         if int(candle.ts) <= int(last_eval):
             return track
 
-        # Snapshot pre-bar state so SQLite write failure rolls back cleanly without advancing checkpoint
+        # Snapshot pre-bar state so SQLite write failure rolls back BOTH track and free_cash
         prev_state = dict(track.__dict__)
+        prev_tp_flags = list(track.tp_hit_flags)
+        prev_tp_levels = [dict(x) for x in track.tp_levels]
+        prev_free_cash = float(self.free_cash)
 
-        def _commit_or_rollback(finish: bool = False) -> Optional[SignalTrack]:
-            if finish:
-                if not self._finish_track(track):
-                    track.__dict__.update(prev_state)
-                    self._last_write_failed = True
-                    self._stream_write_failed[(asset, timeframe)] = True
-                    return None
-                return track
-            if not self._save_track(track):
+        def _commit_or_rollback(finish: bool = False, persist_free_cash: bool = False) -> Optional[SignalTrack]:
+            prev_flag = self._pending_persist_free_cash
+            self._pending_persist_free_cash = bool(persist_free_cash)
+            try:
+                if finish:
+                    ok = self._finish_track(track)
+                else:
+                    ok = self._save_track(track)
+            finally:
+                self._pending_persist_free_cash = prev_flag
+            if not ok:
                 track.__dict__.update(prev_state)
+                track.tp_hit_flags = prev_tp_flags
+                track.tp_levels = prev_tp_levels
+                self.free_cash = prev_free_cash
                 self._last_write_failed = True
                 self._stream_write_failed[(asset, timeframe)] = True
                 return None
             return track
 
         track.last_evaluated_candle_ts = int(candle.ts)
-        leverage = self.config.get("TRACKER_DEFAULT_LEVERAGE", 5)
-        is_fill_bar = False
-        position_existed_at_open = True
 
         # ---------------------------------------------------------------------
         # 1. Track is in PENDING_ENTRY
@@ -3031,439 +3544,162 @@ class SignalOutcomeTracker:
         if track.status == TrackStatus.PENDING_ENTRY.value:
             track.pending_bars_elapsed += 1
 
-            # D4: Fill model for pending -> open (OHLC fill precedes close-bar advice invalidation)
             filled = False
             actual_entry = track.planned_entry
-            filled_at_open = False
 
             if track.entry_type == "now":
-                # Market order fills at next closed candle's open
                 actual_entry = float(candle.open)
                 filled = True
-                filled_at_open = True
             elif track.entry_type == "wait_pullback":
-                # Limit order fill with favorable gap pricing
                 if track.direction == "BUY" and candle.low <= track.planned_entry:
                     filled = True
                     actual_entry = min(track.planned_entry, float(candle.open))
-                    filled_at_open = float(candle.open) <= track.planned_entry
                 elif track.direction == "SELL" and candle.high >= track.planned_entry:
                     filled = True
                     actual_entry = max(track.planned_entry, float(candle.open))
-                    filled_at_open = float(candle.open) >= track.planned_entry
 
             if filled:
-                # D3/D4: Handle gap through SL immediately at fill open
-                gap_through_sl = (
-                    (track.direction == "BUY" and float(candle.open) <= track.stop_loss)
-                    or (track.direction == "SELL" and float(candle.open) >= track.stop_loss)
-                )
-                if gap_through_sl:
-                    planned_risk = max(abs(track.planned_entry - track.stop_loss), 1e-6)
-                    fill_price = float(actual_entry)
-                    gap_exit = float(candle.open)
-                    gap_r = (
-                        (gap_exit - fill_price) / planned_risk
-                        if track.direction == "BUY"
-                        else (fill_price - gap_exit) / planned_risk
-                    )
-                    gap_pnl_pct = (
-                        ((gap_exit - fill_price) / fill_price)
-                        if track.direction == "BUY"
-                        else ((fill_price - gap_exit) / fill_price)
-                    ) * leverage * 100.0 if fill_price > 0 else 0.0
-                    track.actual_entry = round(fill_price, 4)
-                    track.entry_filled_at_ts = int(candle.ts)
-                    track.sl_hit_at_ts = int(candle.ts)
-                    track.closed_at_ts = int(candle.ts)
-                    track.status = TrackStatus.CLOSED_SL.value
-                    track.realized_r = gap_r
-                    track.realized_margin_pnl_pct = gap_pnl_pct
-                    track.result_note = f"Gap xuyên Stop Loss ngay tại giá mở cửa {gap_exit:.4f} (entry={fill_price:.4f}, {gap_r:.2f}R)."
-                    return _commit_or_rollback(finish=True)
+                sim = X5DCASimulator(self._sim_cfg)
+                sim.free_cash = float(self.free_cash)
+                for other_tr in self._active_tracks.values():
+                    if other_tr.track_id == track.track_id:
+                        continue
+                    if other_tr.status in (
+                        TrackStatus.OPEN.value,
+                        TrackStatus.PARTIAL_TP1.value,
+                        TrackStatus.PARTIAL_TP2.value,
+                    ):
+                        sim.positions[other_tr.track_id] = self._track_to_x5_position(other_tr)
 
+                fixed_margin = float(self._sim_cfg.INITIAL_EQUITY) * float(self._sim_cfg.INITIAL_MARGIN_PCT)
+                pos = sim.open_position(
+                    pos_id=track.track_id,
+                    asset=track.asset,
+                    timeframe=track.timeframe,
+                    direction=X5Direction.BUY if track.direction == "BUY" else X5Direction.SELL,
+                    planned_entry=float(track.planned_entry),
+                    actual_entry=float(actual_entry),
+                    entry_ts=int(candle.ts),
+                    fixed_margin=fixed_margin,
+                )
+                if pos is None:
+                    reason_code = sim.audit_logs[-1] if sim.audit_logs else "REJECTED_SLOT_OR_FUNDS"
+                    track.actual_entry = None
+                    track.status = TrackStatus.EXPIRED.value
+                    track.closed_at_ts = int(candle.ts)
+                    track.result_note = f"Từ chối mở vị thế khi khớp Entry ({reason_code})."
+                    return _commit_or_rollback(finish=True, persist_free_cash=False)
+
+                self.free_cash = float(sim.free_cash)
                 track.status = TrackStatus.OPEN.value
                 track.actual_entry = round(float(actual_entry), 4)
                 track.entry_filled_at_ts = int(candle.ts)
                 track.open_bars_elapsed = 0
-                tf_sec = TF_SECONDS.get(timeframe, 3600)
-                default_open = 72 if timeframe == "1h" else 18
-                open_candles = self.config.get("TRACK_OPEN_EXPIRY_CANDLES", {}).get(timeframe, default_open)
-                track.expiry_at_ts = int(candle.ts + open_candles * tf_sec)
-                track.result_note = f"Đã khớp Entry tại {track.actual_entry:.4f}. Bắt đầu theo dõi TP/SL."
+                track.expiry_at_ts = 0
+                track.stop_loss = None
+                self._apply_x5_position_to_track(track, pos, sim, int(candle.ts), [False, False, False])
+                track.result_note = (
+                    f"Đã khớp Entry X5 tại {track.actual_entry:.4f} "
+                    f"(margin={pos.ledger.initial_margin:.2f} USDT, fee={pos.ledger.fees_paid_by_account:.4f})."
+                )
+                # Entry-bar suppression: never evaluate DCA/SL/Liq/TP on the same bar as entry fill
+                res = _commit_or_rollback(finish=False, persist_free_cash=True)
+                if res is not None:
+                    logger.info(f"[Tracker] Track {track.track_id[:8]} filled Entry @ {track.actual_entry}")
+                return res
 
-                is_fill_bar = True
-                position_existed_at_open = filled_at_open
-
-                if not filled_at_open:
-                    # Pure intrabar limit fill:
-                    # - Position did NOT exist at candle.open, so open_tp / open_sl MUST NOT apply!
-                    # - If SL on same side is breached:
-                    #   * without TP1 hit -> deterministic CLOSED_SL
-                    #   * with TP1 also breached -> AMBIGUOUS (conservative SL-first / optimistic TP-first)
-                    # - If SL is NOT breached:
-                    #   * if candle.close confirms TP1 (price closed beyond TP1 AFTER filling) -> deterministic TP at close-confirmed tiers
-                    #   * if only wick touched TP1 (close did not confirm) -> defer TP to next bar (anti-look-ahead bias)
-                    sl_breached_after_limit = (
-                        (track.direction == "BUY" and candle.low <= track.stop_loss)
-                        or (track.direction == "SELL" and candle.high >= track.stop_loss)
-                    )
-                    tp1_chk = track.tp_levels[0]["price"] if len(track.tp_levels) > 0 else None
-                    close_confirmed_tp1 = (
-                        tp1_chk is not None
-                        and (
-                            (float(candle.close) >= tp1_chk)
-                            if track.direction == "BUY"
-                            else (float(candle.close) <= tp1_chk)
-                        )
-                    )
-                    if not sl_breached_after_limit and not close_confirmed_tp1:
-                        res = _commit_or_rollback(finish=False)
-                        if res is not None:
-                            logger.info(f"[Tracker] Track {track.track_id[:8]} filled Entry @ {track.actual_entry}")
-                        return res
-            else:
-                # Check if advice was invalidated at candle close while limit order is STILL pending (not filled)
-                if latest_advice and track.entry_type != "now":
-                    val = getattr(latest_advice, "validity", {})
-                    val_status = val.get("status") if isinstance(val, dict) else str(val)
-                    if val_status == AdviceValidityStatus.INVALIDATED.value:
-                        track.status = TrackStatus.INVALIDATED.value
-                        track.closed_at_ts = int(candle.ts)
-                        track.result_note = "Khuyến nghị bị vô hiệu hóa trước khi giá khớp Entry."
-                        return _commit_or_rollback(finish=True)
-
-                # D3: Expire pending track based on actual closed trading candles elapsed
-                pending_limit = self.config.get("TRACK_PENDING_EXPIRY_CANDLES", {}).get(timeframe, 5)
-                if track.pending_bars_elapsed >= pending_limit:
-                    track.status = TrackStatus.EXPIRED.value
+            # Unfilled PENDING_ENTRY: close-bar advice invalidation, then 5-bar pending expiry
+            if latest_advice and track.entry_type != "now":
+                val = getattr(latest_advice, "validity", {})
+                val_status = val.get("status") if isinstance(val, dict) else str(val)
+                if val_status == AdviceValidityStatus.INVALIDATED.value:
+                    track.status = TrackStatus.INVALIDATED.value
                     track.closed_at_ts = int(candle.ts)
-                    track.result_note = "Lệnh chờ hết hạn theo dõi do không khớp Entry trong số nến quy định."
-                    return _commit_or_rollback(finish=True)
+                    track.result_note = "Khuyến nghị bị vô hiệu hóa trước khi giá khớp Entry."
+                    return _commit_or_rollback(finish=True, persist_free_cash=False)
 
-                return _commit_or_rollback(finish=False)
+            pending_limit = self.config.get("TRACK_PENDING_EXPIRY_CANDLES", {}).get(timeframe, 5)
+            if track.pending_bars_elapsed >= pending_limit:
+                track.status = TrackStatus.EXPIRED.value
+                track.closed_at_ts = int(candle.ts)
+                track.result_note = "Lệnh chờ hết hạn theo dõi do không khớp Entry trong số nến quy định."
+                return _commit_or_rollback(finish=True, persist_free_cash=False)
+
+            return _commit_or_rollback(finish=False, persist_free_cash=False)
 
         # ---------------------------------------------------------------------
-        # 2. Track is OPEN, PARTIAL_TP1, or PARTIAL_TP2
+        # 2. Track is OPEN, PARTIAL_TP1, or PARTIAL_TP2 (NO 72/18-bar time expiry)
         # ---------------------------------------------------------------------
         if track.status in (TrackStatus.OPEN.value, TrackStatus.PARTIAL_TP1.value, TrackStatus.PARTIAL_TP2.value):
-            if not is_fill_bar:
-                track.open_bars_elapsed += 1
+            if track.entry_filled_at_ts is not None and int(candle.ts) == int(track.entry_filled_at_ts):
+                return _commit_or_rollback(finish=False, persist_free_cash=False)
 
-            # Evaluate TP / SL BEFORE expiry (D3/V3: on the 72nd/18th bar, SL/TP takes precedence over expiry)
-            risk_unit = abs(track.actual_entry - track.stop_loss)
-            if risk_unit < 1e-6:
-                risk_unit = 1e-6
+            track.open_bars_elapsed += 1
 
-            def r_at_exit(p: float) -> float:
-                return (p - track.actual_entry) / risk_unit if track.direction == "BUY" else (track.actual_entry - p) / risk_unit
+            pos = self._track_to_x5_position(track)
+            pre_tp_flags = list(pos.tp_hit_flags)
+            pre_dca_count = int(pos.dca_count)
+            pre_sl_active = bool(pos.sl_active)
 
-            def margin_pnl_at_exit(p: float) -> float:
-                pct = ((p - track.actual_entry) / track.actual_entry) if track.direction == "BUY" else ((track.actual_entry - p) / track.actual_entry)
-                return pct * leverage * 100.0
+            sim = X5DCASimulator(self._sim_cfg)
+            sim.free_cash = float(self.free_cash)
+            sim.positions = {pos.pos_id: pos}
+            x5_bar = X5Candle(
+                ts=int(candle.ts),
+                open=float(candle.open),
+                high=float(candle.high),
+                low=float(candle.low),
+                close=float(candle.close),
+                asset=track.asset,
+                timeframe=track.timeframe,
+            )
+            sim.step_candle(x5_bar)
 
-            tp1_p = track.tp_levels[0]["price"] if len(track.tp_levels) > 0 else None
-            tp2_p = track.tp_levels[1]["price"] if len(track.tp_levels) > 1 else None
-            tp3_p = track.tp_levels[2]["price"] if len(track.tp_levels) > 2 else None
+            self.free_cash = float(sim.free_cash)
+            self._apply_x5_position_to_track(track, pos, sim, int(candle.ts), pre_tp_flags)
 
-            # D3/T3: Effective TP weights — final configured TP tier always closes 100% of remaining position
-            raw_pct1 = _normalize_pct(track.tp_levels[0].get("close_pct", 0.40)) if len(track.tp_levels) > 0 else 1.0
-            raw_pct2 = _normalize_pct(track.tp_levels[1].get("close_pct", 0.35)) if len(track.tp_levels) > 1 else 0.0
-            if len(track.tp_levels) <= 1:
-                pct1, pct2, pct3 = 1.0, 0.0, 0.0
-            elif len(track.tp_levels) == 2:
-                pct1 = min(1.0, max(0.0, raw_pct1))
-                pct2 = max(0.0, 1.0 - pct1)
-                pct3 = 0.0
-            else:
-                pct1 = min(1.0, max(0.0, raw_pct1))
-                pct2 = min(max(0.0, 1.0 - pct1), max(0.0, raw_pct2))
-                pct3 = max(0.0, 1.0 - pct1 - pct2)
-
-            if track.status == TrackStatus.OPEN.value:
-                rem_frac = 1.0
-            elif track.status == TrackStatus.PARTIAL_TP1.value:
-                rem_frac = max(0.0, 1.0 - pct1)
-            else:
-                rem_frac = max(0.0, 1.0 - pct1 - pct2)
-
-            # D3/D4: Evaluate events at candle.open BEFORE intrabar high/low ONLY when position existed at open!
-            tp_hit_this_bar = False
-            if position_existed_at_open:
-                # 1) If candle.open gaps past SL on an already-open position -> deterministic CLOSED_SL at open (NOT ambiguous).
-                open_breached_sl = (
-                    (track.direction == "BUY" and float(candle.open) <= track.stop_loss)
-                    or (track.direction == "SELL" and float(candle.open) >= track.stop_loss)
-                )
-                if open_breached_sl:
-                    sl_open_exit = float(candle.open)
-                    sl_r = r_at_exit(sl_open_exit)
-                    track.sl_hit_at_ts = int(candle.ts)
-                    track.closed_at_ts = int(candle.ts)
-                    track.status = TrackStatus.CLOSED_SL.value
-                    track.realized_r += sl_r * rem_frac
-                    track.realized_margin_pnl_pct += margin_pnl_at_exit(sl_open_exit) * rem_frac
-                    track.result_note = f"Gap mở cửa xuyên Stop Loss tại {sl_open_exit:.4f} ({track.realized_r:.2f}R)."
-                    return _commit_or_rollback(finish=True)
-
-                # 2) If candle.open already reached/gapped past next TP target -> execute TP at open deterministically BEFORE high/low!
-                open_p = float(candle.open)
-                open_tp1 = (tp1_p is not None) and ((open_p >= tp1_p) if track.direction == "BUY" else (open_p <= tp1_p))
-                open_tp2 = (tp2_p is not None) and ((open_p >= tp2_p) if track.direction == "BUY" else (open_p <= tp2_p))
-                open_tp3 = (tp3_p is not None) and ((open_p >= tp3_p) if track.direction == "BUY" else (open_p <= tp3_p))
-                if track.status == TrackStatus.OPEN.value and open_tp1:
-                    tp_hit_this_bar = True
-                    tp_exec = open_p
-                    track.tp1_hit_at_ts = int(candle.ts)
-                    track.realized_r += r_at_exit(tp_exec) * pct1
-                    track.realized_margin_pnl_pct += margin_pnl_at_exit(tp_exec) * pct1
-                    if max(0.0, 1.0 - pct1) <= 1e-9 or len(track.tp_levels) <= 1:
-                        track.status = TrackStatus.CLOSED_TP3.value
-                        track.closed_at_ts = int(candle.ts)
-                        track.result_note = f"Đạt toàn bộ mục tiêu TP1 ngay tại giá mở cửa {tp_exec:.4f}."
-                        return _commit_or_rollback(finish=True)
-                    track.status = TrackStatus.PARTIAL_TP1.value
-                    rem_frac = max(0.0, 1.0 - pct1)
-                    if open_tp2:
-                        track.tp2_hit_at_ts = int(candle.ts)
-                        track.realized_r += r_at_exit(tp_exec) * pct2
-                        track.realized_margin_pnl_pct += margin_pnl_at_exit(tp_exec) * pct2
-                        if max(0.0, 1.0 - pct1 - pct2) <= 1e-9 or len(track.tp_levels) <= 2:
-                            track.status = TrackStatus.CLOSED_TP3.value
-                            track.closed_at_ts = int(candle.ts)
-                            track.result_note = f"Đạt toàn bộ TP1-TP2 ngay tại giá mở cửa {tp_exec:.4f}."
-                            return _commit_or_rollback(finish=True)
-                        track.status = TrackStatus.PARTIAL_TP2.value
-                        rem_frac = max(0.0, 1.0 - pct1 - pct2)
-                        if open_tp3:
-                            track.tp3_hit_at_ts = int(candle.ts)
-                            track.realized_r += r_at_exit(tp_exec) * pct3
-                            track.realized_margin_pnl_pct += margin_pnl_at_exit(tp_exec) * pct3
-                            track.status = TrackStatus.CLOSED_TP3.value
-                            track.closed_at_ts = int(candle.ts)
-                            track.result_note = f"Đạt toàn bộ TP1-TP3 ngay tại giá mở cửa {tp_exec:.4f}."
-                            return _commit_or_rollback(finish=True)
-                elif track.status == TrackStatus.PARTIAL_TP1.value and open_tp2:
-                    tp_hit_this_bar = True
-                    tp_exec = open_p
-                    track.tp2_hit_at_ts = int(candle.ts)
-                    track.realized_r += r_at_exit(tp_exec) * pct2
-                    track.realized_margin_pnl_pct += margin_pnl_at_exit(tp_exec) * pct2
-                    if max(0.0, 1.0 - pct1 - pct2) <= 1e-9 or len(track.tp_levels) <= 2:
-                        track.status = TrackStatus.CLOSED_TP3.value
-                        track.closed_at_ts = int(candle.ts)
-                        track.result_note = f"Đạt toàn bộ TP2 ngay tại giá mở cửa {tp_exec:.4f}."
-                        return _commit_or_rollback(finish=True)
-                    track.status = TrackStatus.PARTIAL_TP2.value
-                    rem_frac = max(0.0, 1.0 - pct1 - pct2)
-                    if open_tp3:
-                        track.tp3_hit_at_ts = int(candle.ts)
-                        track.realized_r += r_at_exit(tp_exec) * pct3
-                        track.realized_margin_pnl_pct += margin_pnl_at_exit(tp_exec) * pct3
-                        track.status = TrackStatus.CLOSED_TP3.value
-                        track.closed_at_ts = int(candle.ts)
-                        track.result_note = f"Đạt toàn bộ TP3 ngay tại giá mở cửa {tp_exec:.4f}."
-                        return _commit_or_rollback(finish=True)
-                elif track.status == TrackStatus.PARTIAL_TP2.value and open_tp3:
-                    tp_hit_this_bar = True
-                    tp_exec = open_p
-                    track.tp3_hit_at_ts = int(candle.ts)
-                    track.realized_r += r_at_exit(tp_exec) * pct3
-                    track.realized_margin_pnl_pct += margin_pnl_at_exit(tp_exec) * pct3
-                    track.status = TrackStatus.CLOSED_TP3.value
-                    track.closed_at_ts = int(candle.ts)
-                    track.result_note = f"Đạt toàn bộ TP3 ngay tại giá mở cửa {tp_exec:.4f}."
-                    return _commit_or_rollback(finish=True)
-
-            if track.direction == "BUY":
-                sl_hit = candle.low <= track.stop_loss
-                sl_exit_price = min(track.stop_loss, float(candle.open))
-                if is_fill_bar and not position_existed_at_open and not sl_hit:
-                    # Intrabar limit fill without SL breach: only credit TP tiers strictly confirmed by candle.close
-                    close_p = float(candle.close)
-                    tp1_hit = (close_p >= tp1_p) if tp1_p else False
-                    tp2_hit = (close_p >= tp2_p) if tp2_p else False
-                    tp3_hit = (close_p >= tp3_p) if tp3_p else False
-                else:
-                    tp1_hit = (candle.high >= tp1_p) if tp1_p else False
-                    tp2_hit = (candle.high >= tp2_p) if tp2_p else False
-                    tp3_hit = (candle.high >= tp3_p) if tp3_p else False
-            else:
-                sl_hit = candle.high >= track.stop_loss
-                sl_exit_price = max(track.stop_loss, float(candle.open))
-                if is_fill_bar and not position_existed_at_open and not sl_hit:
-                    # Intrabar limit fill without SL breach: only credit TP tiers strictly confirmed by candle.close
-                    close_p = float(candle.close)
-                    tp1_hit = (close_p <= tp1_p) if tp1_p else False
-                    tp2_hit = (close_p <= tp2_p) if tp2_p else False
-                    tp3_hit = (close_p <= tp3_p) if tp3_p else False
-                else:
-                    tp1_hit = (candle.low <= tp1_p) if tp1_p else False
-                    tp2_hit = (candle.low <= tp2_p) if tp2_p else False
-                    tp3_hit = (candle.low <= tp3_p) if tp3_p else False
-
-            # Check next target TP
-            next_tp_hit = False
-            if track.status == TrackStatus.OPEN.value:
-                next_tp_hit = tp1_hit
-            elif track.status == TrackStatus.PARTIAL_TP1.value:
-                next_tp_hit = tp2_hit
-            elif track.status == TrackStatus.PARTIAL_TP2.value:
-                next_tp_hit = tp3_hit
-
-            # Ambiguous Candle check: Both SL and next Target TP breached intrabar (neither at open)
-            if sl_hit and next_tp_hit:
-                track.same_bar_ambiguous = 1
-                cons_r = track.realized_r + r_at_exit(sl_exit_price) * rem_frac
-
-                # Optimistic (TP-first using exact effective weights, then remaining hits SL if not fully closed)
-                opt_r = track.realized_r
-                opt_rem = rem_frac
-                if track.status == TrackStatus.OPEN.value and tp1_hit and tp1_p is not None:
-                    opt_r += r_at_exit(tp1_p) * pct1
-                    opt_rem = max(0.0, opt_rem - pct1)
-                if track.status in (TrackStatus.OPEN.value, TrackStatus.PARTIAL_TP1.value) and tp2_hit and tp2_p is not None and opt_rem > 1e-9:
-                    opt_r += r_at_exit(tp2_p) * pct2
-                    opt_rem = max(0.0, opt_rem - pct2)
-                if tp3_hit and tp3_p is not None and opt_rem > 1e-9:
-                    opt_r += r_at_exit(tp3_p) * pct3
-                    opt_rem = max(0.0, opt_rem - pct3)
-                if opt_rem > 1e-9:
-                    opt_r += r_at_exit(sl_exit_price) * opt_rem
-
-                track.conservative_r = round(cons_r, 4)
-                track.optimistic_r = round(opt_r, 4)
-                track.realized_r = track.conservative_r
-                track.realized_margin_pnl_pct += margin_pnl_at_exit(sl_exit_price) * rem_frac
-                track.status = TrackStatus.AMBIGUOUS.value
+            if not pos.is_open:
                 track.closed_at_ts = int(candle.ts)
-                track.result_note = (
-                    f"Nến cùng lúc chạm SL và TP (conservative={track.conservative_r:+.2f}R, "
-                    f"optimistic={track.optimistic_r:+.2f}R)."
-                )
-                return _commit_or_rollback(finish=True)
-
-            # ---------------- Case A: Status is OPEN ----------------
-            if track.status == TrackStatus.OPEN.value:
-                if tp1_hit:
-                    track.tp1_hit_at_ts = int(candle.ts)
-                    track.realized_r += r_at_exit(tp1_p) * pct1
-                    track.realized_margin_pnl_pct += margin_pnl_at_exit(tp1_p) * pct1
-                    if max(0.0, 1.0 - pct1) <= 1e-9 or len(track.tp_levels) <= 1:
-                        track.status = TrackStatus.CLOSED_TP3.value
-                        track.closed_at_ts = int(candle.ts)
-                        track.result_note = f"Đạt toàn bộ mục tiêu TP1 tại {tp1_p:.4f}, hoàn tất 100% vị thế."
-                        return _commit_or_rollback(finish=True)
-                    track.status = TrackStatus.PARTIAL_TP1.value
-                    track.result_note = f"Đạt TP1 tại {tp1_p:.4f}, chốt {int(pct1*100)}% vị thế."
-
-                    if tp2_hit and tp2_p:
-                        track.tp2_hit_at_ts = int(candle.ts)
-                        track.realized_r += r_at_exit(tp2_p) * pct2
-                        track.realized_margin_pnl_pct += margin_pnl_at_exit(tp2_p) * pct2
-                        if max(0.0, 1.0 - pct1 - pct2) <= 1e-9 or len(track.tp_levels) <= 2:
-                            track.status = TrackStatus.CLOSED_TP3.value
-                            track.closed_at_ts = int(candle.ts)
-                            track.result_note = f"Đạt toàn bộ TP1-TP2 tại {tp2_p:.4f}, hoàn tất 100% vị thế."
-                            return _commit_or_rollback(finish=True)
-                        track.status = TrackStatus.PARTIAL_TP2.value
-                        track.result_note = f"Đạt TP1 và TP2 tại {tp2_p:.4f}, chốt {int((pct1+pct2)*100)}% vị thế."
-
-                        if tp3_hit and tp3_p:
-                            track.tp3_hit_at_ts = int(candle.ts)
-                            track.realized_r += r_at_exit(tp3_p) * pct3
-                            track.realized_margin_pnl_pct += margin_pnl_at_exit(tp3_p) * pct3
-                            track.status = TrackStatus.CLOSED_TP3.value
-                            track.closed_at_ts = int(candle.ts)
-                            track.result_note = "Đạt toàn bộ TP1-TP3, hoàn tất 100% vị thế thành công."
-                            return _commit_or_rollback(finish=True)
-
-                    return _commit_or_rollback(finish=False)
-
-                elif sl_hit:
-                    sl_r = r_at_exit(sl_exit_price)
-                    track.sl_hit_at_ts = int(candle.ts)
-                    track.closed_at_ts = int(candle.ts)
-                    track.status = TrackStatus.CLOSED_SL.value
-                    track.realized_r = sl_r
-                    track.realized_margin_pnl_pct = margin_pnl_at_exit(sl_exit_price)
-                    track.result_note = f"Chạm Stop Loss tại {sl_exit_price:.4f} ({sl_r:.2f}R)."
-                    return _commit_or_rollback(finish=True)
-
-            # ---------------- Case B: Status is PARTIAL_TP1 ----------------
-            elif track.status == TrackStatus.PARTIAL_TP1.value:
-                if tp2_hit and tp2_p:
-                    track.tp2_hit_at_ts = int(candle.ts)
-                    track.realized_r += r_at_exit(tp2_p) * pct2
-                    track.realized_margin_pnl_pct += margin_pnl_at_exit(tp2_p) * pct2
-                    if max(0.0, 1.0 - pct1 - pct2) <= 1e-9 or len(track.tp_levels) <= 2:
-                        track.status = TrackStatus.CLOSED_TP3.value
-                        track.closed_at_ts = int(candle.ts)
-                        track.result_note = f"Đạt toàn bộ TP2 tại {tp2_p:.4f}, hoàn tất 100% vị thế."
-                        return _commit_or_rollback(finish=True)
-                    track.status = TrackStatus.PARTIAL_TP2.value
-                    track.result_note = f"Đạt TP2 tại {tp2_p:.4f}, chốt thêm {int(pct2*100)}% vị thế."
-
-                    if tp3_hit and tp3_p:
-                        track.tp3_hit_at_ts = int(candle.ts)
-                        track.realized_r += r_at_exit(tp3_p) * pct3
-                        track.realized_margin_pnl_pct += margin_pnl_at_exit(tp3_p) * pct3
-                        track.status = TrackStatus.CLOSED_TP3.value
-                        track.closed_at_ts = int(candle.ts)
-                        track.result_note = "Đạt toàn bộ TP3, hoàn tất 100% vị thế thành công."
-                        return _commit_or_rollback(finish=True)
-
-                    return _commit_or_rollback(finish=False)
-
-                elif sl_hit:
-                    remaining_fraction = max(0.0, 1.0 - pct1)
-                    sl_r = r_at_exit(sl_exit_price)
-                    track.sl_hit_at_ts = int(candle.ts)
-                    track.closed_at_ts = int(candle.ts)
-                    track.status = TrackStatus.CLOSED_SL.value
-                    track.realized_r += sl_r * remaining_fraction
-                    track.realized_margin_pnl_pct += margin_pnl_at_exit(sl_exit_price) * remaining_fraction
-                    track.result_note = f"Chạm Stop Loss tại {sl_exit_price:.4f} phần {int(remaining_fraction*100)}% vị thế còn lại sau khi đã chốt TP1."
-                    return _commit_or_rollback(finish=True)
-
-            # ---------------- Case C: Status is PARTIAL_TP2 ----------------
-            elif track.status == TrackStatus.PARTIAL_TP2.value:
-                if tp3_hit and tp3_p:
-                    track.tp3_hit_at_ts = int(candle.ts)
-                    track.realized_r += r_at_exit(tp3_p) * pct3
-                    track.realized_margin_pnl_pct += margin_pnl_at_exit(tp3_p) * pct3
+                if pos.status == X5PositionStatus.CLOSED_TP:
                     track.status = TrackStatus.CLOSED_TP3.value
-                    track.closed_at_ts = int(candle.ts)
-                    track.result_note = f"Đạt mục tiêu tối đa TP3 tại {tp3_p:.4f}. Hoàn tất toàn bộ vị thế."
-                    return _commit_or_rollback(finish=True)
-
-                elif sl_hit:
-                    remaining_fraction = max(0.0, 1.0 - pct1 - pct2)
-                    sl_r = r_at_exit(sl_exit_price)
-                    track.sl_hit_at_ts = int(candle.ts)
-                    track.closed_at_ts = int(candle.ts)
-                    track.status = TrackStatus.CLOSED_SL.value
-                    track.realized_r += sl_r * remaining_fraction
-                    track.realized_margin_pnl_pct += margin_pnl_at_exit(sl_exit_price) * remaining_fraction
-                    track.result_note = f"Chạm Stop Loss tại {sl_exit_price:.4f} phần {int(remaining_fraction*100)}% vị thế còn lại sau khi đã chốt TP1 & TP2."
-                    return _commit_or_rollback(finish=True)
-
-            # D3: Check expiry ONLY if neither SL nor TP (open or intrabar) was hit on this bar
-            if not is_fill_bar and not tp_hit_this_bar:
-                default_open = 72 if timeframe == "1h" else 18
-                open_limit = self.config.get("TRACK_OPEN_EXPIRY_CANDLES", {}).get(timeframe, default_open)
-                if track.open_bars_elapsed >= open_limit:
-                    self._close_remaining_at_price(
-                        track,
-                        candle.close,
-                        leverage,
-                        candle.ts,
-                        "Lệnh hết thời hạn theo dõi, đóng mô phỏng tại giá đóng cửa hiện tại.",
+                    track.result_note = (
+                        f"Đạt toàn bộ mục tiêu TP3, đóng 100% vị thế "
+                        f"(Net={track.net_pnl_usdt:+.4f} USDT, ROI={track.roi_margin_pct:+.2f}%)."
                     )
-                    track.status = TrackStatus.EXPIRED.value
-                    return _commit_or_rollback(finish=True)
+                elif pos.status == X5PositionStatus.CLOSED_SL:
+                    track.status = TrackStatus.CLOSED_SL.value
+                    track.sl_hit_at_ts = int(candle.ts)
+                    track.result_note = (
+                        f"Đóng Breakeven SL tại {track.sl_price:.4f} sau TP1 "
+                        f"(Net={track.net_pnl_usdt:+.4f} USDT, ROI={track.roi_margin_pct:+.2f}%)."
+                    )
+                elif pos.status == X5PositionStatus.LIQUIDATED:
+                    track.status = TrackStatus.LIQUIDATED.value
+                    track.sl_hit_at_ts = int(candle.ts)
+                    track.result_note = (
+                        f"Thanh lý vị thế (Liquidated; refund={track.margin_refund:.4f}, "
+                        f"deficit={track.insurance_deficit:.4f}, Net={track.net_pnl_usdt:+.4f} USDT)."
+                    )
+                return _commit_or_rollback(finish=True, persist_free_cash=True)
 
-            return _commit_or_rollback(finish=False)
+            if pos.tp_hit_flags[1]:
+                track.status = TrackStatus.PARTIAL_TP2.value
+            elif pos.tp_hit_flags[0]:
+                track.status = TrackStatus.PARTIAL_TP1.value
+            else:
+                track.status = TrackStatus.OPEN.value
+
+            notes: list[str] = []
+            if pos.dca_count > pre_dca_count:
+                notes.append(f"DCA #{pos.dca_count} (avg={pos.avg_entry:.4f})")
+            if pos.sl_active and not pre_sl_active:
+                notes.append(f"TP1 kích hoạt Breakeven SL @ {pos.sl_price:.4f}")
+            elif pos.tp_hit_flags[1] and not pre_tp_flags[1]:
+                notes.append("Đạt TP2")
+            if notes:
+                track.result_note = " | ".join(notes)
+
+            return _commit_or_rollback(finish=False, persist_free_cash=True)
 
         return track
 
@@ -3475,24 +3711,30 @@ class SignalOutcomeTracker:
         closed_ts: int,
         note: str,
     ) -> None:
-        """Close whatever fraction remains of an open track at a specific price (e.g. on expiry)."""
-        pct1 = _normalize_pct(track.tp_levels[0].get("close_pct", 0.40)) if len(track.tp_levels) > 0 else 0.40
-        pct2 = _normalize_pct(track.tp_levels[1].get("close_pct", 0.35)) if len(track.tp_levels) > 1 else 0.35
-
-        closed_pct = 0.0
-        if track.status == TrackStatus.PARTIAL_TP1.value:
-            closed_pct = pct1
-        elif track.status == TrackStatus.PARTIAL_TP2.value:
-            closed_pct = pct1 + pct2
-
-        rem_pct = max(0.0, 1.0 - closed_pct)
-        if rem_pct > 0.0 and track.actual_entry:
-            risk_unit = abs(track.actual_entry - track.stop_loss) or 1e-6
-            r_exit = (price - track.actual_entry) / risk_unit if track.direction == "BUY" else (track.actual_entry - price) / risk_unit
-            pnl_pct = (((price - track.actual_entry) / track.actual_entry) if track.direction == "BUY" else ((track.actual_entry - price) / track.actual_entry)) * leverage * 100.0
-
-            track.realized_r += r_exit * rem_pct
-            track.realized_margin_pnl_pct += pnl_pct * rem_pct
+        """Close whatever remains of an open X5-DCA track at mark-to-market price (e.g. end-of-fixture)."""
+        if track.qty > 0.0 and track.actual_entry:
+            pos = self._track_to_x5_position(track)
+            if pos.is_open:
+                sim = X5DCASimulator(self._sim_cfg)
+                sim.free_cash = float(self.free_cash)
+                sim.positions = {pos.pos_id: pos}
+                # Close without extra slippage at exact mark price using taker fee
+                close_px = float(price)
+                pnl = (
+                    pos.qty * (close_px - pos.avg_entry)
+                    if pos.direction == X5Direction.BUY
+                    else pos.qty * (pos.avg_entry - close_px)
+                )
+                fee = pos.qty * close_px * sim.config.TAKER_FEE
+                released_margin = pos.ledger.margin_balance
+                pos.ledger.margin_balance = 0.0
+                self.free_cash += (released_margin + pnl - fee)
+                pos.ledger.gross_realized_pnl += pnl
+                pos.ledger.fees_paid_by_account += fee
+                pos.qty = 0.0
+                pos.current_notional = 0.0
+                pos.status = X5PositionStatus.CLOSED_SL
+                self._apply_x5_position_to_track(track, pos, sim, int(closed_ts), list(track.tp_hit_flags))
 
         track.closed_at_ts = int(closed_ts)
         track.result_note = note
@@ -3508,7 +3750,10 @@ class SignalOutcomeTracker:
         self._active_tracks.pop(stream_key, None)
         self._cached_metrics = None
         self._trim_database_if_needed()
-        logger.info(f"[Tracker] Finished track {track.track_id[:8]} [{track.asset} {track.timeframe}] Status={track.status} RealizedR={track.realized_r:.2f}R")
+        logger.info(
+            f"[Tracker] Finished track {track.track_id[:8]} [{track.asset} {track.timeframe}] "
+            f"Status={track.status} Net={track.net_pnl_usdt:+.4f} USDT"
+        )
         return True
 
     def get_metrics(
@@ -3517,14 +3762,20 @@ class SignalOutcomeTracker:
         timeframe: str = "ALL",
         confidence: str = "ALL",
         include_suspect: bool = False,
+        mark_prices: Optional[dict[str, float]] = None,
     ) -> dict:
         """
-        Compute performance metrics for closed tracks (T3 standardized denominator & bounds).
+        Compute X5-DCA + TP1 Breakeven SL portfolio & outcome metrics from SQLite.
         Defaults to data_quality='clean' only. Separates pending_expired_count from closed_count.
-        Cached for O(1) polling responses.
         """
         now = time.time()
-        is_default = (asset == "ALL" and timeframe == "ALL" and confidence == "ALL" and not include_suspect)
+        is_default = (
+            asset == "ALL"
+            and timeframe == "ALL"
+            and confidence == "ALL"
+            and not include_suspect
+            and mark_prices is None
+        )
         if is_default and self._cached_metrics and (now - self._cached_metrics_ts) < 900:
             return self._cached_metrics
 
@@ -3549,17 +3800,29 @@ class SignalOutcomeTracker:
                 cursor.execute(query, params)
                 rows = cursor.fetchall()
 
+                cash_row = cursor.execute(
+                    "SELECT value FROM tracker_meta WHERE key = 'x5dca_free_cash'"
+                ).fetchone()
+                db_free_cash = float(cash_row["value"]) if cash_row is not None else float(self.free_cash)
+
                 total_tracks = len(rows)
-                active_statuses = (
-                    TrackStatus.PENDING_ENTRY.value,
+                open_statuses = (
                     TrackStatus.OPEN.value,
                     TrackStatus.PARTIAL_TP1.value,
                     TrackStatus.PARTIAL_TP2.value,
                 )
+                active_statuses = (TrackStatus.PENDING_ENTRY.value,) + open_statuses
+                closed_terminal_statuses = (
+                    TrackStatus.CLOSED_TP3.value,
+                    "closed_tp",
+                    TrackStatus.CLOSED_SL.value,
+                    TrackStatus.LIQUIDATED.value,
+                    TrackStatus.EXPIRED.value,
+                )
+
                 active_count = 0
                 pending_count = 0
                 open_count = 0
-
                 non_ambiguous_closed_count = 0
                 closed_count = 0
                 win_count = 0
@@ -3569,10 +3832,20 @@ class SignalOutcomeTracker:
                 pending_expired_count = 0
                 invalidated_count = 0
                 ambiguous_count = 0
+                liquidated_count = 0
 
                 sum_win_r = 0.0
                 sum_loss_r = 0.0
                 total_realized_r = 0.0
+                total_net_pnl_usdt = 0.0
+                total_fees_paid = 0.0
+                sum_roi_margin_pct = 0.0
+
+                locked_margin = 0.0
+                unrealized_pnl = 0.0
+                dca_triggered_trades = 0
+                total_dca_count = 0
+                tp1_breakeven_sl_count = 0
 
                 cons_amb_r = 0.0
                 cons_amb_wins = 0
@@ -3594,21 +3867,11 @@ class SignalOutcomeTracker:
                 max_drawdown = 0.0
 
                 for r in rows:
+                    r_keys = r.keys()
                     st = r["status"]
                     rr = float(r["realized_r"] or 0.0)
                     actual_entry = r["actual_entry"]
 
-                    if st in active_statuses:
-                        active_count += 1
-                        if st == TrackStatus.PENDING_ENTRY.value:
-                            pending_count += 1
-                        else:
-                            open_count += 1
-
-                    if actual_entry is not None:
-                        filled_tracks += 1
-
-                    # Parse payload to check tp hits and conservative/optimistic fallback
                     payload = {}
                     try:
                         payload = json.loads(r["payload_json"])
@@ -3621,24 +3884,68 @@ class SignalOutcomeTracker:
                     except Exception:
                         pass
 
-                    # T3: Separate unfilled pending-expired tracks from closed_count denominator
+                    def _r_or_p(name: str, default=0.0):
+                        if name in r_keys and r[name] is not None:
+                            return r[name]
+                        return payload.get(name, default)
+
+                    row_dca_cnt = int(_r_or_p("dca_count", 0) or 0)
+                    row_fees = float(_r_or_p("fees_paid", 0.0) or 0.0)
+                    row_net_pnl = float(_r_or_p("net_pnl_usdt", 0.0) or 0.0)
+                    row_roi = float(_r_or_p("roi_margin_pct", r["realized_margin_pnl_pct"] or 0.0) or 0.0)
+                    row_sl_active = bool(_r_or_p("sl_active", 0))
+
+                    if st in active_statuses:
+                        active_count += 1
+                        if st == TrackStatus.PENDING_ENTRY.value:
+                            pending_count += 1
+                        else:
+                            open_count += 1
+                            m_bal = float(_r_or_p("margin_balance", 0.0) or 0.0)
+                            q_val = float(_r_or_p("qty", 0.0) or 0.0)
+                            avg_e = float(_r_or_p("avg_entry", actual_entry or 0.0) or 0.0)
+                            locked_margin += m_bal
+                            if q_val > 0.0 and avg_e > 0.0:
+                                mp = (mark_prices or {}).get(r["asset"], avg_e)
+                                if r["direction"] == "BUY":
+                                    unrealized_pnl += q_val * (float(mp) - avg_e)
+                                else:
+                                    unrealized_pnl += q_val * (avg_e - float(mp))
+
+                    if actual_entry is not None:
+                        filled_tracks += 1
+                        total_fees_paid += row_fees
+                        total_dca_count += row_dca_cnt
+                        if row_dca_cnt > 0:
+                            dca_triggered_trades += 1
+
+                    # Separate unfilled pending-expired tracks from closed_count denominator
                     if st == TrackStatus.EXPIRED.value and actual_entry is None:
                         pending_expired_count += 1
                         expired_count += 1
                     elif st == TrackStatus.INVALIDATED.value:
                         invalidated_count += 1
-                    elif actual_entry is not None and st in (TrackStatus.CLOSED_TP3.value, TrackStatus.CLOSED_SL.value, TrackStatus.EXPIRED.value):
+                    elif actual_entry is not None and st in closed_terminal_statuses:
                         if st == TrackStatus.EXPIRED.value:
                             expired_count += 1
+                        if st == TrackStatus.LIQUIDATED.value:
+                            liquidated_count += 1
+                        if st == TrackStatus.CLOSED_SL.value and (row_sl_active or payload.get("tp1_hit_at_ts")):
+                            tp1_breakeven_sl_count += 1
+
                         non_ambiguous_closed_count += 1
                         closed_count += 1
                         total_realized_r += rr
-                        if rr > 0:
+                        total_net_pnl_usdt += row_net_pnl
+                        sum_roi_margin_pct += row_roi
+
+                        win_metric = row_net_pnl if abs(row_net_pnl) > 1e-12 else rr
+                        if win_metric > 0:
                             win_count += 1
-                            sum_win_r += rr
-                        elif rr < 0:
+                            sum_win_r += max(rr, 0.0)
+                        elif win_metric < 0:
                             loss_count += 1
-                            sum_loss_r += abs(rr)
+                            sum_loss_r += abs(min(rr, 0.0))
                         else:
                             breakeven_count += 1
 
@@ -3654,13 +3961,14 @@ class SignalOutcomeTracker:
                             "closed_at_ts": r["closed_at_ts"] or r["created_at_ts"],
                             "realized_r": round(rr, 2),
                             "cumulative_r": round(cumulative_r, 2),
+                            "net_pnl_usdt": round(row_net_pnl, 4),
                         })
 
                     elif actual_entry is not None and st == TrackStatus.AMBIGUOUS.value:
                         ambiguous_count += 1
                         closed_count += 1
-                        raw_c = r["conservative_r"] if "conservative_r" in r.keys() and r["conservative_r"] is not None else payload.get("conservative_r")
-                        raw_o = r["optimistic_r"] if "optimistic_r" in r.keys() and r["optimistic_r"] is not None else payload.get("optimistic_r")
+                        raw_c = r["conservative_r"] if "conservative_r" in r_keys and r["conservative_r"] is not None else payload.get("conservative_r")
+                        raw_o = r["optimistic_r"] if "optimistic_r" in r_keys and r["optimistic_r"] is not None else payload.get("optimistic_r")
                         if raw_c is not None and raw_o is not None:
                             bounds_ambiguous_count += 1
                             c_r = float(raw_c)
@@ -3676,7 +3984,6 @@ class SignalOutcomeTracker:
                             elif o_r < 0:
                                 opt_amb_losses += 1
                         else:
-                            # Legacy baseline ambiguous row without stored gap/TP bounds: do not fabricate hardcoded values
                             ambiguous_missing_bounds_count += 1
 
                 entry_fill_rate = round((filled_tracks / total_tracks * 100.0), 1) if total_tracks > 0 else 0.0
@@ -3684,12 +3991,12 @@ class SignalOutcomeTracker:
                 tp2_rate = round((tp2_hit_count / filled_tracks * 100.0), 1) if filled_tracks > 0 else 0.0
                 tp3_rate = round((tp3_hit_count / filled_tracks * 100.0), 1) if filled_tracks > 0 else 0.0
 
-                # Raw metrics: over non-ambiguous filled closed tracks (breakeven included in denominator)
                 win_rate = round((win_count / non_ambiguous_closed_count * 100.0), 1) if non_ambiguous_closed_count > 0 else 0.0
                 profit_factor = round(sum_win_r / sum_loss_r, 2) if sum_loss_r > 0 else None
                 expectancy_r = round(total_realized_r / non_ambiguous_closed_count, 2) if non_ambiguous_closed_count > 0 else 0.0
+                avg_roi_margin_pct = round(sum_roi_margin_pct / non_ambiguous_closed_count, 2) if non_ambiguous_closed_count > 0 else 0.0
+                total_equity = db_free_cash + locked_margin + unrealized_pnl
 
-                # T3: Conservative & Optimistic bounds over filled closed tracks with valid bound data
                 bounds_sample_count = non_ambiguous_closed_count + bounds_ambiguous_count
                 conservative_win_rate = round(((win_count + cons_amb_wins) / bounds_sample_count * 100.0), 1) if bounds_sample_count > 0 else 0.0
                 conservative_expectancy_r = round((total_realized_r + cons_amb_r) / bounds_sample_count, 2) if bounds_sample_count > 0 else 0.0
@@ -3718,10 +4025,12 @@ class SignalOutcomeTracker:
                     "invalidated_count": invalidated_count,
                     "ambiguous_count": ambiguous_count,
                     "ambiguous_rate_pct": ambiguous_rate_pct,
+                    "liquidated_count": liquidated_count,
                     "entry_fill_rate_pct": entry_fill_rate,
                     "tp1_hit_rate_pct": tp1_rate,
                     "tp2_hit_rate_pct": tp2_rate,
                     "tp3_hit_rate_pct": tp3_rate,
+                    "win_rate": win_rate,
                     "win_rate_pct": win_rate,
                     "raw_win_rate": win_rate,
                     "raw_expectancy_r": expectancy_r,
@@ -3735,6 +4044,15 @@ class SignalOutcomeTracker:
                     "total_r": round(total_realized_r, 2),
                     "max_drawdown_r": round(max_drawdown, 2),
                     "equity_curve_r": equity_curve[-500:],
+                    "free_cash": round(db_free_cash, 4),
+                    "locked_margin": round(locked_margin, 4),
+                    "total_equity": round(total_equity, 4),
+                    "net_pnl_usdt": round(total_net_pnl_usdt, 4),
+                    "total_fees_paid": round(total_fees_paid, 4),
+                    "avg_roi_margin_pct": avg_roi_margin_pct,
+                    "dca_triggered_trades": dca_triggered_trades,
+                    "total_dca_count": total_dca_count,
+                    "tp1_breakeven_sl_count": tp1_breakeven_sl_count,
                     "sample_size_warning": warning,
                 }
 
@@ -3749,12 +4067,17 @@ class SignalOutcomeTracker:
                 "total_tracks": 0, "active_tracks": 0, "closed_count": 0,
                 "win_count": 0, "loss_count": 0, "pending_expired_count": 0,
                 "ambiguous_count": 0, "ambiguous_rate_pct": 0.0,
+                "liquidated_count": 0,
                 "entry_fill_rate_pct": 0.0,
-                "win_rate_pct": 0.0, "raw_win_rate": 0.0, "raw_expectancy_r": 0.0,
+                "win_rate": 0.0, "win_rate_pct": 0.0, "raw_win_rate": 0.0, "raw_expectancy_r": 0.0,
                 "conservative_win_rate": 0.0, "conservative_expectancy_r": 0.0,
                 "optimistic_win_rate": 0.0, "optimistic_expectancy_r": 0.0,
                 "profit_factor": None, "expectancy_r": 0.0,
                 "total_r": 0.0, "max_drawdown_r": 0.0, "equity_curve_r": [],
+                "free_cash": round(float(self.free_cash), 4), "locked_margin": 0.0,
+                "total_equity": round(float(self.free_cash), 4),
+                "net_pnl_usdt": 0.0, "total_fees_paid": 0.0, "avg_roi_margin_pct": 0.0,
+                "dca_triggered_trades": 0, "total_dca_count": 0, "tp1_breakeven_sl_count": 0,
                 "sample_size_warning": "Lỗi truy vấn cơ sở dữ liệu.",
             }
 
@@ -3764,6 +4087,7 @@ class SignalOutcomeTracker:
         timeframe: str = "ALL",
         confidence: str = "ALL",
         include_suspect: bool = False,
+        mark_prices: Optional[dict[str, float]] = None,
     ) -> dict:
         """Standardized performance summary alias for get_metrics()."""
         return self.get_metrics(
@@ -3771,6 +4095,7 @@ class SignalOutcomeTracker:
             timeframe=timeframe,
             confidence=confidence,
             include_suspect=include_suspect,
+            mark_prices=mark_prices,
         )
 
     def get_recent_tracks(
@@ -3822,6 +4147,12 @@ class SignalOutcomeTracker:
             "profit_factor": m.get("profit_factor"),
             "expectancy_r": m.get("expectancy_r", 0.0),
             "win_rate_pct": m.get("win_rate_pct", 0.0),
+            "win_rate": m.get("win_rate", 0.0),
+            "free_cash": m.get("free_cash", 0.0),
+            "locked_margin": m.get("locked_margin", 0.0),
+            "total_equity": m.get("total_equity", 0.0),
+            "net_pnl_usdt": m.get("net_pnl_usdt", 0.0),
+            "liquidated_count": m.get("liquidated_count", 0),
             "sample_size_warning": m.get("sample_size_warning"),
         }
 
@@ -7629,6 +7960,10 @@ class DashboardServer:
                             take_profit_1=adv.get("take_profit_1"),
                             take_profit_2=adv.get("take_profit_2"),
                             tp2_rule=adv.get("tp2_rule", ""),
+                            tp_levels=adv.get("tp_levels", []),
+                            dca_trigger_price=adv.get("dca_trigger_price"),
+                            liquidation_proxy_price=adv.get("liquidation_proxy_price"),
+                            sl_rule=adv.get("sl_rule", ""),
                             reasoning=adv.get("reasoning", []),
                             conflict_detected=adv.get("conflict_detected", False),
                             mtf_agreement=adv.get("mtf_agreement"),
