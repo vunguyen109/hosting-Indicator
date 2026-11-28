@@ -1,39 +1,41 @@
-# REPORT (Executor — Round 4)
+# REPORT (Executor)
 
 ## Đã làm
-Đã khắc phục dứt điểm toàn bộ **2/2 Major** còn lại từ `handoff/AUDIT.md` (Round 3):
-
-- **[Major 1] `[R3][R6][Invariant 3]` Đồng bộ hóa bộ xử lý đóng nến danh mục đa tài sản giữa Live và Replay (`engine.py`, `test_engine.py`)**:
-  - Thêm `_process_portfolio_close(asset_due_map, target_close_ts=..., retry_delay_seconds=..., max_retries=...)` trên `IndicatorOrchestrator`, gom toàn bộ asset/timeframe đóng cùng mốc thời gian vào một bước sắp xếp duy nhất theo thứ tự chuẩn hóa `(CONFIG["assets"] rank, TIMEFRAME_ORDER)`.
-  - Tại mỗi `ts_step`, chạy Pass 3a xử lý toàn bộ vị thế đang mở/thoát (`open`, `partial_tp1`, `partial_tp2`) **trước** Pass 3b xử lý `pending_entry` + `maybe_create_track()` trên toàn bộ các asset tham gia (giải phóng slot & `free_cash` trước khi xét lệnh chờ cùng mốc timestamp, bất kể thứ tự nhận nến).
-  - `_process_asset_close()` ủy quyền trực tiếp sang `_process_portfolio_close({asset: due_tfs}, ...)` (Single Source of Truth), đồng thời `_replay_synced_and_backfill_portfolio()` chuẩn hóa thứ tự `asset_specs` theo `CONFIG["assets"]` để không phụ thuộc thứ tự nạp asset.
-  - Bổ sung `_portfolio_scheduler_loop()` trong `IndicatorOrchestrator.run()` nhóm tất cả asset đóng cùng mốc `min_close_ts` vào một chu kỳ `_process_portfolio_close()` thay vì chạy các task `_asset_scheduler_loop` độc lập (vẫn giữ `_asset_scheduler_loop` cho tương thích ngược).
-- **[Major 2] `[R3][R4]` Khôi phục cờ TP & Breakeven SL khi `payload_json` rỗng (`engine.py`, `test_engine.py`)**:
-  - Tại `_load_active_tracks()`, khi `payload_json` bị rỗng (`'{}'`) hoặc thiếu `tp_hit_flags`, khôi phục nhất quán `tp_hit_flags` từ trạng thái SQL (`partial_tp1` → `[True, False, False]`, `partial_tp2` → `[True, True, False]`, `closed_tp3` → `[True, True, True]`) kết hợp timestamp TP trong payload, đồng bộ `sl_active` và `sl_price` (fallback từ `avg_entry`/`actual_entry`), và kiểm tra bảo vệ `qty > 0` cho các vị thế `partial_tp1`/`partial_tp2` (fail-closed trả về `False` nếu dữ liệu mâu thuẫn không thể khôi phục).
-- **Kiểm thử bổ sung (`test_engine.py`)**:
-  - Thêm `test_r6_14_round3_audit_regressions_cross_asset_live_replay_parity_and_partial_tp1_empty_payload`: kiểm chứng hoán đổi thứ tự nhận nến `BTC` + `ETH` trên cùng timestamp `10800` khi đủ 5 slot trên cả `_process_portfolio_close` (live) và `_replay_synced_and_backfill_portfolio` (cả 4 tổ hợp cho `BTC=open, ETH=closed_tp3, free_cash=25.82853625`); đồng thời kiểm chứng `partial_tp1` restart với `payload_json = '{}'` bảo toàn `qty = 0.45` và `free_cash = 91.25644` khi nến kế tiếp chạm lại `TP1`.
+- **`[R1]` HTML/JS Dashboard (`render_dashboard_html()`, `HTML_DASHBOARD`, `/api/snapshot`)**:
+  - Thêm hàm SSOT `render_dashboard_html() -> str` trả về `HTML_DASHBOARD` và nối `WebDashboardServer.handle_index()` gọi `render_dashboard_html()` (bảo toàn 100% chữ ký `TestHandleIndexSSOT`, không chứa biến `targetTf`).
+  - Cập nhật Advice Card trong `HTML_DASHBOARD` & `renderAdviceCard()`: loại bỏ hoàn toàn hiển thị SL cũ (`1.5 × ATR` / `R:R 1:1 bảo toàn vốn` / `sl_margin_loss_pct`), thay bằng **Ngưỡng DCA (-80% Margin)** (`adviceDcaVal` từ `dca_trigger_price`), **Thanh Lý Proxy (-97.5%)** (`adviceLiqVal` từ `liquidation_proxy_price`), **Hộp Cơ chế SL** (`adviceSlRuleText`: `"Chưa đặt SL cứng trước TP1 · Tự động dời SL về giá vốn bình quân khi chốt TP1"` đọc từ `sl_rule`), và bảng Multi-Tier **TP1 / TP2 / TP3** (`+5% / +7.5% / +10%` margin tại x5, tỷ trọng `40% / 35% / 25%`) hiển thị bất cứ khi nào có `tp_levels`.
+  - Bổ sung vào `SignalOutcomeTracker.get_summary()` các trường `avg_roi_margin_pct`, `pending_expired_count`, `total_dca_count`, `tp1_breakeven_sl_count`; mở rộng `/api/snapshot` thêm `"active_tracks"` (danh sách `SignalTrack.to_dict()` đang active có đủ `dca_count`, `avg_entry`, `sl_active`, `sl_price`, `dca_trigger_price`, `liquidation_proxy_price`).
+  - Cập nhật `.kpi-grid` với thẻ **Total Equity (USDT)**, **Free Cash (USDT)**, **Net PnL (USDT)**, **Avg ROI Margin (%)**, **Liquidated Count** (tách riêng **Pending Expired**), cùng hàm `renderWalletSummary()` đồng bộ cả `/api/snapshot` và `/api/performance`.
+  - Cập nhật bảng `recentTracksTbody` & `renderRecentTracks()`: hiển thị cột **Avg Entry** (`avg_entry`), **DCA** (`dca_count`), **SL Hòa Vốn** (`sl_active`, `sl_price`), **Net PnL / ROI**, và badge trạng thái `liquidated`. Toàn bộ giá trị hiển thị đọc trực tiếp từ payload, không tính lại công thức tài chính ở JS frontend.
+- **`[R2]` Thông báo Discord Webhook (`DiscordNotifier` & Orchestrator)**:
+  - Thêm `X5DCA_LIFECYCLE_EVENT_TYPES`, `X5DCA_ALERT_SIGNAL_TYPES`, `_redact_discord_embed()`, `DiscordNotifier.format_advice_embed()`, `DiscordNotifier.format_advice_alert()`, `DiscordNotifier.format_lifecycle_embed()`, `DiscordNotifier.format_lifecycle_event()`.
+  - Thay SL `1.5 × ATR` trong Discord advice alert/embed bằng `DCA Trigger (-80% margin)`, `Liq Proxy (-97.5% margin)`, `SL Rule: Breakeven sau TP1`, và bảng mục tiêu `TP1 / TP2 / TP3`.
+  - Mở rộng `Signal(embed=...)` và `DiscordNotifier.send(..., embed=...)` bảo đảm `redact()` cho cả `content` và toàn bộ trường trong `embeds`, giữ nguyên tương thích 100% với caller không truyền `embed`.
+  - Cập nhật `DiscordNotifier._is_suppressed()` và `dispatch_signal()` hỗ trợ khóa chống trùng `(asset, tf, event_type, candle_ts)` cho `X5DCA_ALERT_SIGNAL_TYPES` và không va chạm stream cooldown của `RuleEngine`.
+  - Bổ sung theo dõi sự kiện chuyển trạng thái X5-DCA trong `SignalOutcomeTracker.process_closed_candle()` (`DCA_FILLED`, `BREAKEVEN_SL_ACTIVATED`, `LIQUIDATED`) chỉ phát hành vào `_last_lifecycle_events` sau khi SQLite commit thành công (an toàn rollback), kết nối non-blocking qua `IndicatorOrchestrator._dispatch_tracker_lifecycle_events()` & `dispatch_advice_alert()` trong `_process_portfolio_close()` (chỉ dispatch khi `ts_step > cutoff_ts`, dọn sạch khi startup/bootstrap/backfill).
+- **`[R3]` Unit & Integration Tests (`test_engine.py`)**:
+  - Thêm lớp `TestX5DcaUiAndDiscordAlerts` với 5 test kiểm tra `/api/snapshot`, `render_dashboard_html()` / `HTML_DASHBOARD`, `DiscordNotifier.format_advice_alert` & `format_advice_embed`, luồng dispatch mocked loopback cho `DCA_FILLED` / `BREAKEVEN_SL_ACTIVATED` / `LIQUIDATED` (kèm HTTP `429` retry + `redact()`), chống trùng + rollback safety + startup suppression.
 
 ## Kiểm tra đồng bộ & hồi quy (Peer-Path Check)
-- **Live & Replay Portfolio Synchronization**: Rà soát đồng bộ giữa `IndicatorOrchestrator.run()`, `_portfolio_scheduler_loop()`, `_process_portfolio_close()`, `_process_asset_close()`, và `_replay_synced_and_backfill_portfolio()`.
-- **DB Persistence & Recovery**: Rà soát đồng bộ `_init_db()`, `_load_active_tracks()`, `_save_track_status()`, `_apply_x5_position_to_track()`, và `_track_to_x5_position()`.
-- Đã pass Pre-Audit Gate (`test_x5dca_simulation.py`, full `pytest -q`, `git diff --check`) với 0 lỗi trước khi nộp báo cáo Round 4.
+- Rà soát toàn bộ các đường gọi `process_closed_candle()` và `backfill_active_tracks()`:
+  - Live `_process_portfolio_close()` (Pass 3a & 3b) dùng `_consume_tracker_lifecycle_events()` an toàn với cả tracker thật lẫn mock stubs (`_FlakyTracker`, `_StuckTracker`) và chỉ dispatch khi `ts_step > _startup_history_cutoff_ts` và không lỗi DB write.
+  - Replay/Startup `_replay_synced_and_backfill_portfolio()` và `backfill_active_tracks()` xóa sạch `_last_lifecycle_events` mà không phát cảnh báo Discord.
+  - `_is_stream_or_key_busy()` trong `IndicatorOrchestrator` đồng bộ với `DiscordNotifier._is_suppressed()` cho `X5DCA_ALERT_SIGNAL_TYPES` để không chặn chéo với `RuleEngine`.
+- Đã pass Pre-Audit Gate (`python -m pytest -q`: `226 passed`; `python -m pytest test_x5dca_simulation.py -q`: `13 passed`; `git diff --check -- engine.py test_engine.py`: thoát mã `0`) trước khi nộp báo cáo.
 
 ## File đã thay đổi
-- `engine.py`
-- `test_engine.py`
+- `engine.py` (+624/-71 lines trên diff từ baseline Task 2 `90d94c0`)
+- `test_engine.py` (+246/-0 lines trên diff từ baseline Task 2 `90d94c0`)
 - `handoff/REPORT.md`
-- (`x5dca_simulation.py`, `test_x5dca_simulation.py` giữ nguyên từ Round 3)
+- `handoff/history/REPORT_x5dca_ui_r1.md`
 
 ## Cách kiểm tra / lệnh đã chạy và kết quả
-- `python -m pytest test_x5dca_simulation.py -q`:
-  - Kết quả: `13 passed in 0.04s` (exit code `0`, 0 failed, 0 skipped).
-- `python -m pytest -q`:
-  - Kết quả: `221 passed in 83.79s (0:01:23)` (exit code `0`, 0 failed, 0 skipped).
-- `git diff --check -- x5dca_simulation.py test_x5dca_simulation.py engine.py test_engine.py`:
-  - Kết quả: exit code `0`.
+- `python -m pytest -q`: **226 passed** (67.84s).
+- `python -m pytest test_x5dca_simulation.py -q`: **13 passed** (0.04s).
+- `git diff --check -- engine.py test_engine.py`: thoát mã **0** (không lỗi khoảng trắng).
 
 ## Chưa làm / hạn chế / chưa test
-- Không chỉnh sửa `render_dashboard_html` / HTML/JS Dashboard và Discord templates (thuộc `Non-Goals`, tách sang `handoff/TASK_NEXT_X5DCA_UI.md`).
+- Không chạy live UI trên trình duyệt thực hay gọi API thật tới Discord/Binance/TwelveData (tuân thủ `Non-Goals`); hành vi Discord Webhook được kiểm chứng bằng `aiohttp.test_utils.TestServer` loopback và payload/HTML được kiểm chứng trực tiếp bằng unit tests.
 
 ## Câu hỏi cho người giám sát
 - Không có.

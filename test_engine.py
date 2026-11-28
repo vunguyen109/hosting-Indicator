@@ -10770,6 +10770,252 @@ class TestX5DCAEngineIntegration(unittest.TestCase):
             self.assertEqual(wiped_res, intact_res)
 
 
+class TestX5DcaUiAndDiscordAlerts(unittest.TestCase):
+    """[R1]..[R3] Verification for X5-DCA Dashboard UI, /api/snapshot, and Discord lifecycle alerts."""
+
+    def test_snapshot_contains_x5dca_fields_and_active_tracks(self):
+        import json as _json
+        from engine import make_advice
+
+        class MockReq:
+            query = {}
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            db_path = os.path.join(tmp_dir, "ui_snap.db")
+            orch = IndicatorOrchestrator(tracker_db_path=db_path)
+            tr = orch.outcome_tracker
+
+            adv_buy = make_advice("BUY", "Cao", entry_price=100.0)
+            orch._latest_advice["BTC"] = {"1h": adv_buy}
+            orch._latest_indicators["BTC"] = {"1h": {"close": 100.5, "atr": 1.0, "ema_fast": 99.8, "ts": 8200}}
+            orch._bufs.setdefault("BTC", {})["1h"] = CircularBuffer(50, "BTC", "1h")
+            orch._bufs["BTC"]["1h"].push(Candle(ts=8200, open=100.0, high=101.2, low=99.5, close=100.5))
+
+            tr.maybe_create_track("BTC", "1h", adv_buy, candle_ts=1000)
+            tr.process_closed_candle("BTC", "1h", Candle(ts=4600, open=100.0, high=100.2, low=99.8, close=100.0))
+            tr.process_closed_candle("BTC", "1h", Candle(ts=8200, open=100.0, high=101.2, low=99.5, close=100.5))
+
+            srv = DashboardServer(orch, "127.0.0.1", 8080)
+            resp = asyncio.run(srv.handle_snapshot(MockReq()))
+            self.assertEqual(resp.status, 200)
+            payload = _json.loads(resp.text)
+
+            summary = payload.get("tracker_summary")
+            self.assertIsNotNone(summary)
+            for key in ("total_equity", "free_cash", "net_pnl_usdt", "avg_roi_margin_pct", "liquidated_count", "pending_expired_count"):
+                self.assertIn(key, summary)
+
+            active_tracks = payload.get("active_tracks")
+            self.assertIsInstance(active_tracks, list)
+            self.assertEqual(len(active_tracks), 1)
+            at = active_tracks[0]
+            for key in ("dca_count", "avg_entry", "sl_active", "sl_price", "dca_trigger_price", "liquidation_proxy_price"):
+                self.assertIn(key, at)
+            self.assertTrue(at["sl_active"])
+            self.assertIsNotNone(at["sl_price"])
+
+            adv_json = payload["advice"]["BTC"]["1h"]
+            self.assertIsNone(adv_json.get("stop_loss"))
+            self.assertIsNotNone(adv_json.get("dca_trigger_price"))
+            self.assertIsNotNone(adv_json.get("liquidation_proxy_price"))
+            self.assertIn("TP1", adv_json.get("sl_rule", ""))
+            self.assertEqual(len(adv_json.get("tp_levels", [])), 3)
+
+    def test_render_dashboard_html_x5dca_labels_and_no_legacy_sl(self):
+        from engine import HTML_DASHBOARD, render_dashboard_html
+
+        html = render_dashboard_html()
+        self.assertEqual(html, HTML_DASHBOARD)
+        srv = DashboardServer(orchestrator=None, host="127.0.0.1", port=8080)
+        resp = asyncio.run(srv.handle_index(None))
+        self.assertEqual(resp.status, 200)
+        self.assertEqual(resp.text, html)
+
+        expected_snippets = (
+            "Ngưỡng DCA (-80% Margin)",
+            "Thanh Lý Proxy (-97.5%)",
+            "Chưa đặt SL cứng trước TP1 · Tự động dời SL về giá vốn bình quân khi chốt TP1",
+            "Total Equity (USDT)",
+            "Free Cash (USDT)",
+            "Net PnL (USDT)",
+            "Avg ROI Margin (%)",
+            "Liquidated Count",
+            "Pending Expired",
+            "Avg Entry",
+            "SL Hòa Vốn",
+            "dca_trigger_price",
+            "liquidation_proxy_price",
+            "dca_count",
+            "sl_active",
+            "sl_price",
+        )
+        for s in expected_snippets:
+            self.assertIn(s, html)
+
+        self.assertNotIn("R:R 1:1 bảo toàn vốn", html)
+        self.assertNotIn("Nếu dính SL: mất", html)
+        self.assertNotIn("🛑 Cắt Lỗ (SL)", html)
+        self.assertNotIn("targetTf", html)
+
+    def test_discord_format_advice_alert_and_embed_redaction(self):
+        from engine import DiscordNotifier, make_advice
+
+        leaked_url = "https://discord.com/api/webhooks/999888777/SecretAdviceToken_XYZ99"
+        adv = make_advice("BUY", "Cao", entry_price=100.0, sl_rule=f"Breakeven sau TP1 ({leaked_url})")
+        text = DiscordNotifier.format_advice_alert("BTC", "1h", adv)
+        embed = DiscordNotifier.format_advice_embed("BTC", "1h", adv)
+
+        self.assertIn("DCA Trigger (-80% margin)", text)
+        self.assertIn("Liq Proxy (-97.5% margin)", text)
+        self.assertIn("Breakeven sau TP1", text)
+        self.assertIn("TP1", text)
+        self.assertIn("TP2", text)
+        self.assertIn("TP3", text)
+        self.assertNotIn("1.5 × ATR", text)
+        self.assertNotIn("SecretAdviceToken_XYZ99", text)
+
+        field_names = {f["name"]: f["value"] for f in embed["fields"]}
+        self.assertIn("DCA Trigger (-80% margin)", field_names)
+        self.assertIn("Liq Proxy (-97.5% margin)", field_names)
+        self.assertIn("SL Rule", field_names)
+        self.assertIn("Breakeven sau TP1", field_names["SL Rule"])
+        self.assertNotIn("SecretAdviceToken_XYZ99", field_names["SL Rule"])
+
+    def test_discord_lifecycle_events_end_to_end_mocked_dispatch_and_429_redaction(self):
+        from aiohttp import web
+        from aiohttp.test_utils import TestServer
+        from engine import DiscordNotifier, make_advice, redact
+
+        received: list[dict] = []
+        attempts = {"dca": 0}
+
+        async def _run():
+            async def webhook_handler(request: web.Request) -> web.Response:
+                body = await request.json()
+                attempts["dca"] += 1
+                if attempts["dca"] == 1:
+                    return web.json_response({"retry_after": 0.02}, status=429)
+                received.append(body)
+                return web.Response(status=204)
+
+            app = web.Application()
+            app.router.add_post("/api/webhooks/555/SuperSecretX5Token_999", webhook_handler)
+            server = TestServer(app)
+            await server.start_server()
+            webhook_url = f"http://127.0.0.1:{server.port}/api/webhooks/555/SuperSecretX5Token_999"
+
+            with tempfile.TemporaryDirectory() as tmp_dir:
+                try:
+                    db_path = os.path.join(tmp_dir, "lc_dispatch.db")
+                    orch = IndicatorOrchestrator(tracker_db_path=db_path)
+                    notifier = DiscordNotifier(
+                        webhook_url,
+                        alert_cooldown_minutes=15,
+                        dedup_window_seconds=300,
+                        allow_loopback_for_test=True,
+                    )
+                    orch._notifier = notifier
+                    tr = orch.outcome_tracker
+
+                    # 1) DCA_FILLED + 2) BREAKEVEN_SL_ACTIVATED on BTC 1h
+                    tr.maybe_create_track("BTC", "1h", make_advice("BUY", "Cao", entry_price=100.0), candle_ts=1000)
+                    tr.process_closed_candle("BTC", "1h", Candle(ts=4600, open=100.0, high=100.2, low=99.8, close=100.0))
+
+                    tr.process_closed_candle("BTC", "1h", Candle(ts=8200, open=95.0, high=96.0, low=83.5, close=85.0))
+                    ev_dca = orch._consume_tracker_lifecycle_events()
+                    self.assertEqual([e["event_type"] for e in ev_dca], ["DCA_FILLED"])
+                    orch._dispatch_tracker_lifecycle_events(ev_dca, dispatch_alerts=True)
+                    await asyncio.gather(*list(orch._active_dispatch_tasks))
+
+                    # TP1 triggers BREAKEVEN_SL_ACTIVATED (avg_entry ~= 96.3659 -> TP1 = 97.3296)
+                    tr.process_closed_candle("BTC", "1h", Candle(ts=11800, open=86.0, high=98.0, low=85.5, close=97.8))
+                    ev_be = orch._consume_tracker_lifecycle_events()
+                    self.assertEqual([e["event_type"] for e in ev_be], ["BREAKEVEN_SL_ACTIVATED"])
+                    orch._dispatch_tracker_lifecycle_events(ev_be, dispatch_alerts=True)
+                    await asyncio.gather(*list(orch._active_dispatch_tasks))
+
+                    # 3) LIQUIDATED on ETH 1h (gap-down straight below liq proxy before TP1)
+                    tr.maybe_create_track("ETH", "1h", make_advice("BUY", "Cao", entry_price=100.0), candle_ts=2000)
+                    tr.process_closed_candle("ETH", "1h", Candle(ts=5600, open=100.0, high=100.1, low=99.9, close=100.0))
+                    tr.process_closed_candle("ETH", "1h", Candle(ts=9200, open=79.0, high=79.5, low=78.0, close=78.5))
+                    ev_liq = orch._consume_tracker_lifecycle_events()
+                    self.assertEqual([e["event_type"] for e in ev_liq], ["LIQUIDATED"])
+                    orch._dispatch_tracker_lifecycle_events(ev_liq, dispatch_alerts=True)
+                    await asyncio.gather(*list(orch._active_dispatch_tasks))
+
+                    await notifier.close()
+                finally:
+                    await server.close()
+
+        asyncio.run(_run())
+
+        self.assertGreaterEqual(attempts["dca"], 4)  # 1st attempt got 429 then retried
+        self.assertEqual(len(received), 3)
+        c0, c1, c2 = received[0]["content"], received[1]["content"], received[2]["content"]
+        self.assertIn("DCA_FILLED", c0)
+        self.assertIn("Avg Entry mới", c0)
+        self.assertIn("Margin Balance", c0)
+        self.assertIn("BREAKEVEN_SL_ACTIVATED", c1)
+        self.assertIn("sl_price = avg_entry", c1)
+        self.assertIn("DCA đã khóa", c1)
+        self.assertIn("LIQUIDATED", c2)
+        self.assertIn("forfeited_margin", c2)
+        self.assertIn("margin_refund", c2)
+        for item in received:
+            self.assertNotIn("SuperSecretX5Token_999", item["content"])
+        self.assertNotIn("SuperSecretX5Token_999", redact(f"error calling {webhook_url if False else 'https://discord.com/api/webhooks/555/SuperSecretX5Token_999'}"))
+
+    def test_discord_lifecycle_dedup_rollback_and_startup_suppression(self):
+        from unittest.mock import patch
+        from engine import DiscordNotifier, make_advice
+
+        async def _run():
+            with tempfile.TemporaryDirectory() as tmp_dir:
+                db_path = os.path.join(tmp_dir, "lc_guard.db")
+                orch = IndicatorOrchestrator(tracker_db_path=db_path)
+                notifier = DiscordNotifier(
+                    "https://discord.com/api/webhooks/123456/valid_token_test_abc",
+                    alert_cooldown_minutes=15,
+                    dedup_window_seconds=300,
+                )
+                sent_msgs: list[str] = []
+
+                async def _mock_send(text: str, retries: int = 3, embed=None) -> bool:
+                    sent_msgs.append(text)
+                    return True
+
+                notifier.send = _mock_send
+                orch._notifier = notifier
+
+                # 1) Same (asset, tf, event_type, candle_ts) deduped; indicator stream does NOT block lifecycle event
+                sig_rule = Signal(asset="BTC", timeframe="1h", signal_type="EMA_CROSS_UP", message="Rule", price=100.0, ts=5000)
+                sig_dca = Signal(asset="BTC", timeframe="1h", signal_type="DCA_FILLED", message="DCA1", price=84.0, ts=5000)
+                self.assertTrue(await notifier.dispatch_signal(sig_rule, now_ts=1000.0))
+                self.assertTrue(await notifier.dispatch_signal(sig_dca, now_ts=1001.0))
+                self.assertFalse(await notifier.dispatch_signal(sig_dca, now_ts=1002.0))
+                self.assertEqual(len(sent_msgs), 2)
+
+                # 2) DB rollback clears lifecycle events (no phantom Discord alert)
+                tr = orch.outcome_tracker
+                tr.maybe_create_track("BTC", "1h", make_advice("BUY", "Cao", entry_price=100.0), candle_ts=1000)
+                tr.process_closed_candle("BTC", "1h", Candle(ts=4600, open=100.0, high=100.2, low=99.8, close=100.0))
+                with patch.object(tr, "_save_track", return_value=False):
+                    res_fail = tr.process_closed_candle("BTC", "1h", Candle(ts=8200, open=99.5, high=99.6, low=83.5, close=85.0))
+                    self.assertIsNone(res_fail)
+                self.assertEqual(tr.consume_lifecycle_events(), [])
+
+                # 3) Startup / historical dispatch_alerts=False suppresses lifecycle dispatch
+                self.assertEqual(
+                    orch._dispatch_tracker_lifecycle_events(
+                        [{"event_type": "DCA_FILLED", "asset": "BTC", "timeframe": "1h", "direction": "BUY", "candle_ts": 8200, "price": 84.0}],
+                        dispatch_alerts=False,
+                    ),
+                    [],
+                )
+
+        asyncio.run(_run())
+
+
 if __name__ == "__main__":
     unittest.main()
 

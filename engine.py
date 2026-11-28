@@ -791,6 +791,7 @@ class Signal:
     message:     str   # human-readable text
     price:       float
     ts:          int = field(default_factory=lambda: int(time.time()))
+    embed:       Optional[dict] = None
 
     def to_dict(self) -> dict:
         return {
@@ -2374,7 +2375,14 @@ class SignalOutcomeTracker:
         self._latest_mark_prices: dict[str, float] = {}
         self._latest_mark_ts: dict[str, int] = {}
         self._cached_metrics_key: Optional[tuple] = None
+        self._last_lifecycle_events: list[dict] = []
         self._ensure_initialized()
+
+    def consume_lifecycle_events(self) -> list[dict]:
+        """Return and clear X5-DCA lifecycle events committed during recent candle evaluation."""
+        events = list(self._last_lifecycle_events)
+        self._last_lifecycle_events = []
+        return events
 
     @contextlib.contextmanager
     def _get_connection(self, isolation_level: Any = ""):
@@ -3500,6 +3508,7 @@ class SignalOutcomeTracker:
                 break
             if res is not None:
                 updated_tracks.append(res)
+        self._last_lifecycle_events = []
         return updated_tracks
 
     def _build_track_tp_levels(self, base_price: float, direction: str) -> list[dict]:
@@ -3659,6 +3668,7 @@ class SignalOutcomeTracker:
         """
         self._last_write_failed = False
         self._stream_write_failed[(asset, timeframe)] = False
+        self._last_lifecycle_events = []
 
         if not self._ensure_initialized():
             self._last_write_failed = True
@@ -3876,6 +3886,69 @@ class SignalOutcomeTracker:
                     f"ts={int(candle.ts)}: {lg} (free_cash={self.free_cash:.4f})"
                 )
 
+            def _extract_audit_price(prefix: str, fallback_px: float) -> float:
+                for lg in sim.audit_logs:
+                    if lg.startswith(prefix):
+                        m = re.search(r"at\s+([-+]?[0-9]*\.?[0-9]+(?:[eE][-+]?[0-9]+)?)", lg)
+                        if m:
+                            try:
+                                val = float(m.group(1))
+                                if math.isfinite(val) and val > 0.0:
+                                    return val
+                            except ValueError:
+                                pass
+                return float(fallback_px)
+
+            pending_events: list[dict] = []
+            if pos.dca_count > pre_dca_count:
+                dca_fill_px = _extract_audit_price("DCA_FILLED:", float(candle.close))
+                pending_events.append({
+                    "event_type": "DCA_FILLED",
+                    "asset": track.asset,
+                    "timeframe": track.timeframe,
+                    "direction": track.direction,
+                    "candle_ts": int(candle.ts),
+                    "price": round(dca_fill_px, 4),
+                    "dca_fill_price": round(dca_fill_px, 4),
+                    "dca_count": int(pos.dca_count),
+                    "avg_entry": round(float(track.avg_entry or pos.avg_entry), 4),
+                    "margin_balance": round(float(track.margin_balance), 4),
+                    "dca_trigger_price": track.dca_trigger_price,
+                })
+            if pos.sl_active and not pre_sl_active:
+                pending_events.append({
+                    "event_type": "BREAKEVEN_SL_ACTIVATED",
+                    "asset": track.asset,
+                    "timeframe": track.timeframe,
+                    "direction": track.direction,
+                    "candle_ts": int(candle.ts),
+                    "price": round(float(track.sl_price or track.avg_entry or candle.close), 4),
+                    "sl_price": round(float(track.sl_price or track.avg_entry or 0.0), 4),
+                    "avg_entry": round(float(track.avg_entry or pos.avg_entry), 4),
+                    "dca_locked": True,
+                })
+            if not pos.is_open and pos.status == X5PositionStatus.LIQUIDATED:
+                liq_px = _extract_audit_price("LIQUIDATED:", float(candle.close))
+                pending_events.append({
+                    "event_type": "LIQUIDATED",
+                    "asset": track.asset,
+                    "timeframe": track.timeframe,
+                    "direction": track.direction,
+                    "candle_ts": int(candle.ts),
+                    "price": round(liq_px, 4),
+                    "liquidation_price": round(liq_px, 4),
+                    "forfeited_margin": round(float(track.forfeited_margin), 4),
+                    "margin_refund": round(float(track.margin_refund), 4),
+                    "insurance_deficit": round(float(track.insurance_deficit), 4),
+                    "net_pnl_usdt": round(float(track.net_pnl_usdt), 4),
+                })
+
+            def _commit_with_events(finish: bool) -> Optional[SignalTrack]:
+                res = _commit_or_rollback(finish=finish, persist_free_cash=True)
+                if res is not None:
+                    self._last_lifecycle_events = pending_events
+                return res
+
             if not pos.is_open:
                 track.closed_at_ts = int(candle.ts)
                 if pos.status == X5PositionStatus.CLOSED_TP:
@@ -3900,7 +3973,7 @@ class SignalOutcomeTracker:
                     )
                 if dca_reject_logs:
                     track.result_note = f"{track.result_note} | DCA bị từ chối ({dca_reject_logs[-1]})"
-                return _commit_or_rollback(finish=True, persist_free_cash=True)
+                return _commit_with_events(finish=True)
 
             if pos.tp_hit_flags[1]:
                 track.status = TrackStatus.PARTIAL_TP2.value
@@ -3921,7 +3994,7 @@ class SignalOutcomeTracker:
             if notes:
                 track.result_note = " | ".join(notes)
 
-            return _commit_or_rollback(finish=False, persist_free_cash=True)
+            return _commit_with_events(finish=False)
 
         return track
 
@@ -4438,7 +4511,11 @@ class SignalOutcomeTracker:
             "unrealized_pnl": m.get("unrealized_pnl", 0.0),
             "total_equity": m.get("total_equity", 0.0),
             "net_pnl_usdt": m.get("net_pnl_usdt", 0.0),
+            "avg_roi_margin_pct": m.get("avg_roi_margin_pct", 0.0),
             "liquidated_count": m.get("liquidated_count", 0),
+            "pending_expired_count": m.get("pending_expired_count", 0),
+            "total_dca_count": m.get("total_dca_count", 0),
+            "tp1_breakeven_sl_count": m.get("tp1_breakeven_sl_count", 0),
             "sample_size_warning": m.get("sample_size_warning"),
         }
 
@@ -4577,6 +4654,33 @@ def _is_valid_discord_webhook_url(url: str, allow_loopback_for_test: bool = Fals
     return bool(_RE_DISCORD_WEBHOOK_PATH.match(parsed.path or ""))
 
 
+X5DCA_LIFECYCLE_EVENT_TYPES = frozenset({"DCA_FILLED", "BREAKEVEN_SL_ACTIVATED", "LIQUIDATED"})
+X5DCA_ALERT_SIGNAL_TYPES = X5DCA_LIFECYCLE_EVENT_TYPES | frozenset({"ADVICE_BUY", "ADVICE_SELL"})
+
+
+def _redact_discord_embed(embed: dict) -> dict:
+    """Recursively redact sensitive tokens/URLs inside a Discord embed dict."""
+    cleaned: dict[str, Any] = {}
+    for k, v in embed.items():
+        if isinstance(v, str):
+            cleaned[k] = redact(v)
+        elif isinstance(v, list):
+            new_list = []
+            for item in v:
+                if isinstance(item, dict):
+                    new_list.append(_redact_discord_embed(item))
+                elif isinstance(item, str):
+                    new_list.append(redact(item))
+                else:
+                    new_list.append(item)
+            cleaned[k] = new_list
+        elif isinstance(v, dict):
+            cleaned[k] = _redact_discord_embed(v)
+        else:
+            cleaned[k] = v
+    return cleaned
+
+
 class DiscordNotifier:
     """
     WP-DISCORD: Async Discord Webhook notifier replacing Telegram as primary alert channel.
@@ -4607,6 +4711,8 @@ class DiscordNotifier:
         self._last_sent_by_stream: dict[tuple[str, str], float] = {}
         self._inflight_keys: set[tuple[str, str, str]] = set()
         self._inflight_streams: set[tuple[str, str]] = set()
+        self._sent_lifecycle_candle_keys: dict[tuple[str, str, str, int], float] = {}
+        self._inflight_lifecycle_keys: set[tuple[str, str, str, int]] = set()
         self._rate_limit_until_by_url: dict[str, float] = {}
         self._rate_limit_scope_by_url: dict[str, str] = {}
         self.last_retry_after_seconds: Optional[float] = None
@@ -4615,6 +4721,172 @@ class DiscordNotifier:
         self._on_config_changed = None
         self._url_change_futures: set[asyncio.Future] = set()
         self.update_config(webhook_url)
+
+    @staticmethod
+    def _advice_dict(advice: Any) -> dict:
+        if hasattr(advice, "to_dict"):
+            return advice.to_dict()
+        if isinstance(advice, dict):
+            return dict(advice)
+        return {}
+
+    @staticmethod
+    def _fmt_price(val: Any) -> str:
+        if val is None:
+            return "--"
+        try:
+            fval = float(val)
+        except (TypeError, ValueError):
+            return "--"
+        if not math.isfinite(fval):
+            return "--"
+        return f"${fval:,.4f}"
+
+    @staticmethod
+    def format_advice_embed(asset: str, timeframe: str, advice: Any) -> dict:
+        """Build Discord embed for an X5-DCA TradeAdvice (SSOT, zero legacy 1.5x ATR SL)."""
+        adv = DiscordNotifier._advice_dict(advice)
+        action = str(adv.get("action", "WAIT")).upper()
+        conf = adv.get("confidence", "")
+        conf_score = adv.get("confidence_score", 0)
+        entry_px = adv.get("entry_price") if adv.get("entry_price") is not None else adv.get("entry_zone")
+        entry_mode = "Now" if adv.get("entry_type") == "now" else "Pullback"
+        dca_px = adv.get("dca_trigger_price")
+        liq_px = adv.get("liquidation_proxy_price")
+        sl_rule = adv.get("sl_rule") or (
+            "Breakeven sau TP1 — Chưa đặt SL cứng trước TP1 · Tự động dời SL về giá vốn bình quân khi chốt TP1"
+        )
+        tp_levels = adv.get("tp_levels") or []
+        tp_lines: list[str] = []
+        for lvl in tp_levels[:3]:
+            if not isinstance(lvl, dict):
+                continue
+            raw_pct = float(lvl.get("close_pct", 0) or 0)
+            pct_disp = int(round(raw_pct * 100)) if 0 < raw_pct <= 1 else int(round(raw_pct))
+            tp_lines.append(
+                f"{lvl.get('label', 'TP')}: {DiscordNotifier._fmt_price(lvl.get('price'))} "
+                f"(+{lvl.get('margin_profit_pct', 0)}% margin · {pct_disp}%)"
+            )
+        color = 0x10B981 if action == "BUY" else (0xEF4444 if action == "SELL" else 0xF59E0B)
+        embed = {
+            "title": f"[X5-DCA ADVICE] {asset} {timeframe} · {action} ({conf} {conf_score}/5)",
+            "color": color,
+            "fields": [
+                {"name": f"Entry ({entry_mode})", "value": DiscordNotifier._fmt_price(entry_px), "inline": True},
+                {"name": "DCA Trigger (-80% margin)", "value": DiscordNotifier._fmt_price(dca_px), "inline": True},
+                {"name": "Liq Proxy (-97.5% margin)", "value": DiscordNotifier._fmt_price(liq_px), "inline": True},
+                {"name": "SL Rule", "value": f"Breakeven sau TP1 · {sl_rule}", "inline": False},
+                {"name": "Take Profit (x5)", "value": "\n".join(tp_lines) if tp_lines else "--", "inline": False},
+            ],
+        }
+        return _redact_discord_embed(embed)
+
+    @staticmethod
+    def format_advice_alert(asset: str, timeframe: str, advice: Any) -> str:
+        """Build redacted text alert for an X5-DCA TradeAdvice (SSOT, zero legacy 1.5x ATR SL)."""
+        adv = DiscordNotifier._advice_dict(advice)
+        action = str(adv.get("action", "WAIT")).upper()
+        conf = adv.get("confidence", "")
+        conf_score = adv.get("confidence_score", 0)
+        entry_px = adv.get("entry_price") if adv.get("entry_price") is not None else adv.get("entry_zone")
+        dca_px = adv.get("dca_trigger_price")
+        liq_px = adv.get("liquidation_proxy_price")
+        sl_rule = adv.get("sl_rule") or (
+            "Chưa đặt SL cứng trước TP1 · Tự động dời SL về giá vốn bình quân khi chốt TP1"
+        )
+        tp_levels = adv.get("tp_levels") or []
+        tp_parts = []
+        for lvl in tp_levels[:3]:
+            if not isinstance(lvl, dict):
+                continue
+            raw_pct = float(lvl.get("close_pct", 0) or 0)
+            pct_disp = int(round(raw_pct * 100)) if 0 < raw_pct <= 1 else int(round(raw_pct))
+            tp_parts.append(
+                f"{lvl.get('label', 'TP')}={DiscordNotifier._fmt_price(lvl.get('price'))} "
+                f"(+{lvl.get('margin_profit_pct', 0)}%/{pct_disp}%)"
+            )
+        msg = (
+            f"**[X5-DCA ADVICE] {asset} {timeframe} · {action}** ({conf} {conf_score}/5)\n"
+            f"Entry: `{DiscordNotifier._fmt_price(entry_px)}` ({adv.get('entry_type', 'now')})\n"
+            f"DCA Trigger (-80% margin): `{DiscordNotifier._fmt_price(dca_px)}`\n"
+            f"Liq Proxy (-97.5% margin): `{DiscordNotifier._fmt_price(liq_px)}`\n"
+            f"SL Rule: Breakeven sau TP1 — {sl_rule}\n"
+            f"Targets: {' | '.join(tp_parts) if tp_parts else '--'}"
+        )
+        return redact(msg)
+
+    @staticmethod
+    def format_lifecycle_embed(event: dict) -> dict:
+        """Build Discord embed for X5-DCA lifecycle events (DCA_FILLED / BREAKEVEN_SL_ACTIVATED / LIQUIDATED)."""
+        ev_type = str(event.get("event_type", "")).upper()
+        asset = str(event.get("asset", ""))
+        tf = str(event.get("timeframe", ""))
+        direction = str(event.get("direction", ""))
+        if ev_type == "DCA_FILLED":
+            embed = {
+                "title": f"[DCA FILLED] {asset} {tf} · {direction} (DCA #{event.get('dca_count', 1)})",
+                "color": 0x3B82F6,
+                "fields": [
+                    {"name": "DCA Count", "value": str(event.get("dca_count", 1)), "inline": True},
+                    {"name": "DCA Fill Price", "value": DiscordNotifier._fmt_price(event.get("dca_fill_price")), "inline": True},
+                    {"name": "New Avg Entry", "value": DiscordNotifier._fmt_price(event.get("avg_entry")), "inline": True},
+                    {"name": "Margin Balance", "value": f"${float(event.get('margin_balance', 0.0)):.4f} USDT", "inline": True},
+                ],
+            }
+        elif ev_type == "BREAKEVEN_SL_ACTIVATED":
+            sl_px = event.get("sl_price") if event.get("sl_price") is not None else event.get("avg_entry")
+            embed = {
+                "title": f"[BREAKEVEN SL ACTIVATED] {asset} {tf} · {direction} (TP1 Hit)",
+                "color": 0x10B981,
+                "fields": [
+                    {"name": "Breakeven SL (sl_price = avg_entry)", "value": DiscordNotifier._fmt_price(sl_px), "inline": True},
+                    {"name": "Avg Entry", "value": DiscordNotifier._fmt_price(event.get("avg_entry")), "inline": True},
+                    {"name": "DCA Status", "value": "DCA đã khóa (DCA Locked)", "inline": True},
+                ],
+            }
+        else:
+            embed = {
+                "title": f"[LIQUIDATED] {asset} {tf} · {direction}",
+                "color": 0xDC2626,
+                "fields": [
+                    {"name": "Liquidation Price", "value": DiscordNotifier._fmt_price(event.get("liquidation_price")), "inline": True},
+                    {"name": "Forfeited Margin", "value": f"${float(event.get('forfeited_margin', 0.0)):.4f} USDT", "inline": True},
+                    {"name": "Margin Refund", "value": f"${float(event.get('margin_refund', 0.0)):.4f} USDT", "inline": True},
+                ],
+            }
+        return _redact_discord_embed(embed)
+
+    @staticmethod
+    def format_lifecycle_event(event: dict) -> str:
+        """Build redacted text summary for X5-DCA position lifecycle events."""
+        ev_type = str(event.get("event_type", "")).upper()
+        asset = str(event.get("asset", ""))
+        tf = str(event.get("timeframe", ""))
+        direction = str(event.get("direction", ""))
+        if ev_type == "DCA_FILLED":
+            msg = (
+                f"**[DCA_FILLED] {asset} {tf} ({direction})**\n"
+                f"DCA Count: `#{event.get('dca_count', 1)}` | "
+                f"DCA Fill Price: `{DiscordNotifier._fmt_price(event.get('dca_fill_price'))}`\n"
+                f"Avg Entry mới: `{DiscordNotifier._fmt_price(event.get('avg_entry'))}` | "
+                f"Margin Balance: `${float(event.get('margin_balance', 0.0)):.4f} USDT`"
+            )
+        elif ev_type == "BREAKEVEN_SL_ACTIVATED":
+            sl_px = event.get("sl_price") if event.get("sl_price") is not None else event.get("avg_entry")
+            msg = (
+                f"**[BREAKEVEN_SL_ACTIVATED] {asset} {tf} ({direction}) · TP1 Hit**\n"
+                f"SL Hòa vốn (`sl_price = avg_entry`): `{DiscordNotifier._fmt_price(sl_px)}` "
+                f"(avg_entry=`{DiscordNotifier._fmt_price(event.get('avg_entry'))}`)\n"
+                f"Trạng thái: DCA đã khóa (DCA Locked)"
+            )
+        else:
+            msg = (
+                f"**[LIQUIDATED] {asset} {tf} ({direction})**\n"
+                f"Liquidation Price: `{DiscordNotifier._fmt_price(event.get('liquidation_price'))}`\n"
+                f"forfeited_margin=`${float(event.get('forfeited_margin', 0.0)):.4f}` | "
+                f"margin_refund=`${float(event.get('margin_refund', 0.0)):.4f}`"
+            )
+        return redact(msg)
 
     def get_rate_limit_until(self) -> float:
         """Return epoch timestamp until which current webhook URL is rate-limited (0.0 if none)."""
@@ -4704,13 +4976,15 @@ class DiscordNotifier:
             )
         return self._session
 
-    async def send(self, text: str, retries: int = 3) -> bool:
+    async def send(self, text: str, retries: int = 3, embed: Optional[dict] = None) -> bool:
         """Send a JSON payload to Discord Webhook (redirects disabled). Returns True on HTTP 200/204."""
         self.last_retry_after_seconds = None
         self.last_rate_limit_url = None
         if not self._is_enabled:
             return True
-        payload = {"content": str(text)[:2000]}
+        payload: dict[str, Any] = {"content": redact(str(text))[:2000]}
+        if embed is not None:
+            payload["embeds"] = [_redact_discord_embed(embed)]
         waited_for_429_by_url: dict[str, float] = {}
         for attempt in range(max(1, int(retries))):
             target_url = self._webhook_url
@@ -4816,6 +5090,20 @@ class DiscordNotifier:
 
     def _is_suppressed(self, sig: Signal, now_ts: float) -> Optional[str]:
         dedup_key = (sig.asset, sig.timeframe, sig.signal_type)
+        if sig.signal_type in X5DCA_ALERT_SIGNAL_TYPES:
+            lc_key = (sig.asset, sig.timeframe, sig.signal_type, int(getattr(sig, "ts", 0)))
+            if lc_key in getattr(self, "_inflight_lifecycle_keys", ()):
+                return "inflight_dedup"
+            if lc_key in getattr(self, "_sent_lifecycle_candle_keys", ()):
+                return "dedup_candle"
+            if dedup_key in self._inflight_keys:
+                return "inflight_dedup"
+            last_dedup = self._last_sent_by_key.get(dedup_key)
+            eff_window = max(self._dedup_window_seconds, self._cooldown_seconds)
+            if last_dedup is not None and (now_ts - last_dedup) < eff_window:
+                return "cooldown" if self._cooldown_seconds >= self._dedup_window_seconds else "dedup_window"
+            return None
+
         stream_key = (sig.asset, sig.timeframe)
         if dedup_key in self._inflight_keys:
             return "inflight_dedup"
@@ -4855,13 +5143,21 @@ class DiscordNotifier:
             )
             return False
 
+        is_x5_alert = sig.signal_type in X5DCA_ALERT_SIGNAL_TYPES
         dedup_key = (sig.asset, sig.timeframe, sig.signal_type)
         stream_key = (sig.asset, sig.timeframe)
+        lc_key = (sig.asset, sig.timeframe, sig.signal_type, int(getattr(sig, "ts", 0)))
 
         if not self._is_enabled:
             logger.info(f">> [SIGNAL DETECTED] [{sig.asset} {sig.timeframe}] {sig.signal_type} @ {sig.price:.4f}")
             self._last_sent_by_key[dedup_key] = ts_now
-            self._last_sent_by_stream[stream_key] = ts_now
+            if is_x5_alert:
+                self._sent_lifecycle_candle_keys[lc_key] = ts_now
+                if len(self._sent_lifecycle_candle_keys) > 2000:
+                    oldest_lc = next(iter(self._sent_lifecycle_candle_keys))
+                    self._sent_lifecycle_candle_keys.pop(oldest_lc, None)
+            else:
+                self._last_sent_by_stream[stream_key] = ts_now
             self._record_outcome(sig, "delivered")
             self.alert_history.appendleft({
                 "asset": sig.asset,
@@ -4876,13 +5172,23 @@ class DiscordNotifier:
 
         # Synchronously reserve in-flight slots BEFORE awaiting HTTP to prevent concurrent bypass
         self._inflight_keys.add(dedup_key)
-        self._inflight_streams.add(stream_key)
+        if is_x5_alert:
+            self._inflight_lifecycle_keys.add(lc_key)
+        else:
+            self._inflight_streams.add(stream_key)
         try:
-            ok = await self.send(sig.message)
+            sig_embed = getattr(sig, "embed", None)
+            ok = await (self.send(sig.message, embed=sig_embed) if sig_embed is not None else self.send(sig.message))
             sent_ts = time.time() if now_ts is None else float(now_ts)
             if ok:
                 self._last_sent_by_key[dedup_key] = sent_ts
-                self._last_sent_by_stream[stream_key] = sent_ts
+                if is_x5_alert:
+                    self._sent_lifecycle_candle_keys[lc_key] = sent_ts
+                    if len(self._sent_lifecycle_candle_keys) > 2000:
+                        oldest_lc = next(iter(self._sent_lifecycle_candle_keys))
+                        self._sent_lifecycle_candle_keys.pop(oldest_lc, None)
+                else:
+                    self._last_sent_by_stream[stream_key] = sent_ts
             self._record_outcome(sig, "delivered" if ok else "failed")
             self.alert_history.appendleft({
                 "asset": sig.asset,
@@ -4897,7 +5203,10 @@ class DiscordNotifier:
             return ok
         finally:
             self._inflight_keys.discard(dedup_key)
-            self._inflight_streams.discard(stream_key)
+            if is_x5_alert:
+                self._inflight_lifecycle_keys.discard(lc_key)
+            else:
+                self._inflight_streams.discard(stream_key)
 
     async def close(self) -> None:
         if self._session and not self._session.closed:
@@ -6284,7 +6593,7 @@ HTML_DASHBOARD = r"""<!DOCTYPE html>
     }
     .trade-levels-grid {
       display: grid;
-      grid-template-columns: repeat(3, 1fr);
+      grid-template-columns: repeat(2, 1fr);
       gap: 10px;
     }
     @media (max-width: 640px) {
@@ -6346,6 +6655,18 @@ HTML_DASHBOARD = r"""<!DOCTYPE html>
       font-size: 0.85rem;
       display: flex;
       align-items: center;
+      gap: 8px;
+    }
+    .sl-rule-box {
+      background: rgba(16, 185, 129, 0.08);
+      border: 1px solid rgba(16, 185, 129, 0.25);
+      border-radius: 8px;
+      padding: 10px 12px;
+      font-size: 0.78rem;
+      color: #d1fae5;
+      line-height: 1.4;
+      display: flex;
+      align-items: flex-start;
       gap: 8px;
     }
     .reasoning-box {
@@ -6863,7 +7184,7 @@ HTML_DASHBOARD = r"""<!DOCTYPE html>
                 <div id="adviceActionBadge" class="advice-action-badge action-wait">
                   <span id="adviceActionText">WAIT</span>
                 </div>
-                <span id="adviceMetaBadge" class="leverage-badge" style="display:none;">⚡ Đòn bẩy x5 · Vốn 10%</span>
+                <span id="adviceMetaBadge" class="leverage-badge" style="display:none;">⚡ Đòn bẩy x5 · Ký quỹ 15% (X5-DCA)</span>
               </div>
               <div class="advice-conf-box">
                 <div class="advice-conf-label" style="display:flex; align-items:center; justify-content:flex-end; gap:4px;">
@@ -6881,7 +7202,7 @@ HTML_DASHBOARD = r"""<!DOCTYPE html>
               </div>
             </div>
 
-            <!-- Entry / Stop Loss / Take Profit (Ẩn nếu WAIT) -->
+            <!-- Entry / DCA Trigger / Liq Proxy / Take Profit (Ẩn nếu WAIT) -->
             <div id="adviceLevelsGrid" class="trade-levels-grid" style="display:none;">
               <div class="level-card">
                 <span class="level-title">📍 Điểm Vào (Entry)</span>
@@ -6892,20 +7213,37 @@ HTML_DASHBOARD = r"""<!DOCTYPE html>
                 <span class="level-sub" id="adviceEntrySub">Vào ngay</span>
               </div>
               <div class="level-card">
-                <span class="level-title" style="color:#f87171;">🛑 Cắt Lỗ (SL)</span>
+                <span class="level-title" style="color:#60a5fa;">🔄 Ngưỡng DCA (-80% Margin)</span>
                 <div class="level-value-row">
-                  <span class="level-value" id="adviceSlVal">--</span>
-                  <button class="btn-copy-mini" onclick="copyValue('adviceSlVal')">📋 Copy</button>
+                  <span class="level-value" id="adviceDcaVal">--</span>
+                  <button class="btn-copy-mini" onclick="copyValue('adviceDcaVal')">📋 Copy</button>
                 </div>
-                <span class="level-sub" id="adviceSlSub">R:R 1:1 bảo toàn vốn</span>
+                <span class="level-sub" id="adviceDcaSub">Nhồi +25% notional khi lỗ -80% ký quỹ</span>
               </div>
               <div class="level-card">
-                <span class="level-title" style="color:#34d399;">🎯 Chốt Lời (TP)</span>
+                <span class="level-title" style="color:#f87171;">⚠️ Thanh Lý Proxy (-97.5%)</span>
+                <div class="level-value-row">
+                  <span class="level-value" id="adviceLiqVal">--</span>
+                  <button class="btn-copy-mini" onclick="copyValue('adviceLiqVal')">📋 Copy</button>
+                </div>
+                <span class="level-sub" id="adviceLiqSub">Ngưỡng thanh lý tham chiếu (-97.5% ký quỹ)</span>
+              </div>
+              <div class="level-card">
+                <span class="level-title" style="color:#34d399;">🎯 Chốt Lời (TP1 / TP2 / TP3)</span>
                 <div class="level-value-row">
                   <span class="level-value" id="adviceTp1Val">--</span>
                   <button class="btn-copy-mini" onclick="copyValue('adviceTp1Val')">📋 Copy</button>
                 </div>
-                <span class="level-sub" id="adviceTp2Sub">TP2: --</span>
+                <span class="level-sub" id="adviceTp2Sub">TP1 +5% · TP2 +7.5% · TP3 +10% (x5)</span>
+              </div>
+            </div>
+
+            <!-- Cơ chế SL X5-DCA: Breakeven sau TP1 -->
+            <div id="adviceSlRuleBox" class="sl-rule-box" style="display:none;">
+              <span>🛡️</span>
+              <div>
+                <strong>Cơ chế SL:</strong>
+                <span id="adviceSlRuleText">Chưa đặt SL cứng trước TP1 · Tự động dời SL về giá vốn bình quân khi chốt TP1</span>
               </div>
             </div>
 
@@ -7058,6 +7396,31 @@ HTML_DASHBOARD = r"""<!DOCTYPE html>
       <!-- 11.2 KPI Cards -->
       <div class="kpi-grid">
         <div class="kpi-card">
+          <div class="kpi-label">Total Equity (USDT)</div>
+          <div class="kpi-val" id="kpiTotalEquity">--</div>
+          <div class="kpi-sub" id="kpiTotalEquitySub">Locked: $0.00 · Unrealized: $0.00</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">Free Cash (USDT)</div>
+          <div class="kpi-val" id="kpiFreeCash">--</div>
+          <div class="kpi-sub" id="kpiFreeCashSub">Vốn khả dụng mô phỏng (x5 · 15%)</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">Net PnL (USDT)</div>
+          <div class="kpi-val" id="kpiNetPnlUsdt">--</div>
+          <div class="kpi-sub" id="kpiNetPnlSub">Lãi/lỗ ròng đã trừ phí</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">Avg ROI Margin (%)</div>
+          <div class="kpi-val" id="kpiAvgRoiMargin">--</div>
+          <div class="kpi-sub">ROI trung bình trên vốn ký quỹ</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">Liquidated Count</div>
+          <div class="kpi-val val-red" id="kpiLiquidatedCount">--</div>
+          <div class="kpi-sub" id="kpiPendingExpiredSub">Pending Expired: 0</div>
+        </div>
+        <div class="kpi-card">
           <div class="kpi-label">Profit Factor</div>
           <div class="kpi-val" id="kpiProfitFactor">--</div>
           <div class="kpi-sub" id="kpiProfitFactorSub">Tổng lời R / Tổng lỗ R</div>
@@ -7102,7 +7465,7 @@ HTML_DASHBOARD = r"""<!DOCTYPE html>
 
       <!-- 11.4 Recent Tracks Table -->
       <div style="margin-bottom:8px;font-size:0.85rem;font-weight:600;">
-        <span>📋 Lịch Sử Khuyến Nghị Gần Đây</span>
+        <span>📋 Lịch Sử Khuyến Nghị Gần Đây (SignalTracker X5-DCA)</span>
       </div>
       <div class="table-responsive">
         <table>
@@ -7113,14 +7476,16 @@ HTML_DASHBOARD = r"""<!DOCTYPE html>
               <th>Khung</th>
               <th>Hướng</th>
               <th>Độ tin cậy</th>
-              <th style="text-align:right;">Entry</th>
+              <th style="text-align:right;">Avg Entry</th>
+              <th style="text-align:center;">DCA</th>
+              <th>SL Hòa Vốn</th>
               <th>Kết quả / Ghi chú</th>
-              <th style="text-align:right;">Realized R</th>
+              <th style="text-align:right;">Net PnL / ROI</th>
               <th>Trạng thái</th>
             </tr>
           </thead>
           <tbody id="recentTracksTbody">
-            <tr><td colspan="9" style="text-align:center;color:var(--text-muted);padding:24px;">Đang tải danh sách theo dõi...</td></tr>
+            <tr><td colspan="11" style="text-align:center;color:var(--text-muted);padding:24px;">Đang tải danh sách theo dõi...</td></tr>
           </tbody>
         </table>
       </div>
@@ -7538,8 +7903,11 @@ HTML_DASHBOARD = r"""<!DOCTYPE html>
           updateCompositeGauge(activeAssetData);
         }
 
-        // Cập nhật Khuyến nghị Giao dịch (Trade Advice)
+        // Cập nhật Khuyến nghị Giao dịch (Trade Advice) & Tóm tắt Ví X5-DCA
         renderAdviceCard(data, currentAsset, currentTimeframe);
+        if (data.tracker_summary) {
+          renderWalletSummary(data.tracker_summary);
+        }
 
         // 3. Dịch Signals Feed sang câu chuyện có ngữ cảnh
         const signals = data.signals || [];
@@ -7684,6 +8052,8 @@ HTML_DASHBOARD = r"""<!DOCTYPE html>
       if (badgeAsset) badgeAsset.textContent = `[${asset} · ${tf}]`;
 
       const levelsGrid = document.getElementById('adviceLevelsGrid');
+      const slRuleBox = document.getElementById('adviceSlRuleBox');
+      const slRuleTextEl = document.getElementById('adviceSlRuleText');
       const swingTpBox = document.getElementById('adviceSwingTpBox');
       const waitMessage = document.getElementById('adviceWaitMessage');
       const metaBadge = document.getElementById('adviceMetaBadge');
@@ -7701,6 +8071,7 @@ HTML_DASHBOARD = r"""<!DOCTYPE html>
           waitMessage.innerHTML = '<span>⏳</span><span>Đang thu thập dữ liệu nến cho tài sản này...</span>';
         }
         if (levelsGrid) levelsGrid.style.display = 'none';
+        if (slRuleBox) slRuleBox.style.display = 'none';
         if (swingTpBox) swingTpBox.style.display = 'none';
         if (metaBadge) metaBadge.style.display = 'none';
         return;
@@ -7710,6 +8081,7 @@ HTML_DASHBOARD = r"""<!DOCTYPE html>
       const validity = advice.validity || { status: 'fresh', reason: null, price_drift_atr: 0.0 };
       const setLevelsOpacity = (op) => {
         if (levelsGrid) levelsGrid.style.opacity = op;
+        if (slRuleBox) slRuleBox.style.opacity = op;
         if (swingTpBox) swingTpBox.style.opacity = op;
       };
 
@@ -7722,7 +8094,7 @@ HTML_DASHBOARD = r"""<!DOCTYPE html>
             <span style="font-size:1.15rem;">🚫</span>
             <strong style="color:#fca5a5; font-size:0.95rem; text-transform:uppercase; letter-spacing:0.5px;">KHUYẾN NGHỊ ĐÃ VÔ HIỆU</strong>
           </div>
-          <p style="color:#fee2e2; font-size:0.85rem; margin:0 0 6px 0; line-height:1.4;">${validity.reason || 'Giá hiện tại đã vượt qua mức Cắt Lỗ dự kiến. Khuyến nghị này không còn hợp lệ.'}</p>
+          <p style="color:#fee2e2; font-size:0.85rem; margin:0 0 6px 0; line-height:1.4;">${validity.reason || 'Giá hiện tại đã vượt qua ngưỡng Thanh lý tham chiếu. Khuyến nghị này không còn hợp lệ.'}</p>
           <p style="color:#fca5a5; font-size:0.75rem; margin:0; opacity:0.9;">⏳ Vui lòng chờ nến tiếp theo đóng cửa để hệ thống cập nhật khuyến nghị mới.</p>
         `;
         if (targetContainer) {
@@ -7805,7 +8177,7 @@ HTML_DASHBOARD = r"""<!DOCTYPE html>
           : (advice.confidence === 'Trung bình' ? '#3b82f6' : '#f59e0b');
       }
 
-      // Entry / SL / TP
+      // Entry / DCA Trigger / Liq Proxy / TP
       if (advice.display_action === 'HIDDEN') {
         if (actionBadge && actionText) {
           actionText.textContent = 'TRUNG LẬP';
@@ -7814,6 +8186,7 @@ HTML_DASHBOARD = r"""<!DOCTYPE html>
         if (metaBadge) metaBadge.style.display = 'none';
         setLevelsOpacity('1');
         if (levelsGrid) levelsGrid.style.display = 'none';
+        if (slRuleBox) slRuleBox.style.display = 'none';
         if (swingTpBox) swingTpBox.style.display = 'none';
         if (waitMessage) {
           waitMessage.style.display = 'flex';
@@ -7822,6 +8195,7 @@ HTML_DASHBOARD = r"""<!DOCTYPE html>
       } else if (advice.action === 'WAIT') {
         setLevelsOpacity('1');
         if (levelsGrid) levelsGrid.style.display = 'none';
+        if (slRuleBox) slRuleBox.style.display = 'none';
         if (swingTpBox) swingTpBox.style.display = 'none';
         if (waitMessage) {
           waitMessage.style.display = 'flex';
@@ -7830,77 +8204,89 @@ HTML_DASHBOARD = r"""<!DOCTYPE html>
       } else {
         if (waitMessage) waitMessage.style.display = 'none';
         if (levelsGrid) levelsGrid.style.display = 'grid';
+        if (slRuleBox) slRuleBox.style.display = 'flex';
 
         const liveClose = snapshot.indicators?.[asset]?.[tf]?.close;
         const livePriceStr = liveClose != null ? ('$' + Number(liveClose).toLocaleString(undefined, {minimumFractionDigits: 2, maximumFractionDigits: 4})) : '--';
+        const fmtUsd = (val) => (val != null && Number.isFinite(Number(val)))
+          ? ('$' + Number(val).toLocaleString(undefined, {minimumFractionDigits: 2, maximumFractionDigits: 4}))
+          : '--';
 
         const entryValEl = document.getElementById('adviceEntryVal');
         const entrySubEl = document.getElementById('adviceEntrySub');
         if (advice.entry_type === 'now') {
-          entryValEl.textContent = '$' + Number(advice.entry_price).toLocaleString(undefined, {minimumFractionDigits: 2, maximumFractionDigits: 4});
-          entryValEl.setAttribute('data-raw', advice.entry_price);
+          entryValEl.textContent = fmtUsd(advice.entry_price);
+          entryValEl.setAttribute('data-raw', advice.entry_price != null ? advice.entry_price : '');
           entrySubEl.innerHTML = `📌 Entry tính tại nến đóng. Giá live: <span id="live-price-compare" style="color:var(--text-main); font-weight:600;">${livePriceStr}</span>`;
         } else {
-          entryValEl.textContent = '$' + Number(advice.entry_zone).toLocaleString(undefined, {minimumFractionDigits: 2, maximumFractionDigits: 4});
-          entryValEl.setAttribute('data-raw', advice.entry_zone);
+          entryValEl.textContent = fmtUsd(advice.entry_zone);
+          entryValEl.setAttribute('data-raw', advice.entry_zone != null ? advice.entry_zone : '');
           const liveEma = snapshot.indicators?.[asset]?.[tf]?.ema_fast;
           const liveEmaStr = (validity && validity.updated_entry_zone != null)
-            ? ('$' + Number(validity.updated_entry_zone).toLocaleString(undefined, {minimumFractionDigits: 2, maximumFractionDigits: 4}))
-            : (liveEma != null ? ('$' + Number(liveEma).toLocaleString(undefined, {minimumFractionDigits: 2, maximumFractionDigits: 4})) : '--');
+            ? fmtUsd(validity.updated_entry_zone)
+            : (liveEma != null ? fmtUsd(liveEma) : '--');
           entrySubEl.innerHTML = `⏳ Chờ giá hồi về EMA20. Vùng EMA20 live: <span style="color:#6ee7b7; font-weight:600;">${liveEmaStr}</span> | Giá live: <span id="live-price-compare" style="color:var(--text-main); font-weight:600;">${livePriceStr}</span>`;
         }
 
-        const slValEl = document.getElementById('adviceSlVal');
-        const slSubEl = document.getElementById('adviceSlSub');
-        if (slValEl) {
-          slValEl.textContent = '$' + Number(advice.stop_loss).toLocaleString(undefined, {minimumFractionDigits: 2, maximumFractionDigits: 4});
-          slValEl.setAttribute('data-raw', advice.stop_loss);
+        const dcaValEl = document.getElementById('adviceDcaVal');
+        if (dcaValEl) {
+          dcaValEl.textContent = fmtUsd(advice.dca_trigger_price);
+          dcaValEl.setAttribute('data-raw', advice.dca_trigger_price != null ? advice.dca_trigger_price : '');
         }
-        if (slSubEl) {
-          if (advice.swing_mode && advice.sl_margin_loss_pct) {
-            slSubEl.textContent = `Nếu dính SL: mất ~${advice.sl_margin_loss_pct}% vốn ký quỹ (x5)`;
-            slSubEl.style.color = '#f87171';
-          } else {
-            slSubEl.textContent = 'R:R 1:1 bảo toàn vốn';
-            slSubEl.style.color = 'var(--text-muted)';
-          }
+        const liqValEl = document.getElementById('adviceLiqVal');
+        if (liqValEl) {
+          liqValEl.textContent = fmtUsd(advice.liquidation_proxy_price);
+          liqValEl.setAttribute('data-raw', advice.liquidation_proxy_price != null ? advice.liquidation_proxy_price : '');
+        }
+        if (slRuleTextEl) {
+          slRuleTextEl.textContent = advice.sl_rule || 'Chưa đặt SL cứng trước TP1 · Tự động dời SL về giá vốn bình quân khi chốt TP1';
         }
 
         const tp1ValEl = document.getElementById('adviceTp1Val');
         const tp2SubEl = document.getElementById('adviceTp2Sub');
+        const tp1Raw = (advice.tp1_price != null) ? advice.tp1_price : advice.take_profit_1;
         if (tp1ValEl) {
-          tp1ValEl.textContent = '$' + Number(advice.take_profit_1).toLocaleString(undefined, {minimumFractionDigits: 2, maximumFractionDigits: 4});
-          tp1ValEl.setAttribute('data-raw', advice.take_profit_1);
+          tp1ValEl.textContent = fmtUsd(tp1Raw);
+          tp1ValEl.setAttribute('data-raw', tp1Raw != null ? tp1Raw : '');
         }
         if (tp2SubEl) {
-          if (advice.swing_mode && advice.tp_levels && advice.tp_levels.length > 0) {
-            tp2SubEl.textContent = 'Multi-Tier TP (Xem chi tiết bảng bên dưới)';
+          if (advice.tp_levels && advice.tp_levels.length > 0) {
+            tp2SubEl.textContent = 'TP1 +5% · TP2 +7.5% · TP3 +10% (x5, bảng chi tiết bên dưới)';
           } else {
-            tp2SubEl.textContent = `TP2: $${Number(advice.take_profit_2).toLocaleString(undefined, {minimumFractionDigits: 2, maximumFractionDigits: 4})} (${advice.tp2_rule || 'Trailing EMA'})`;
+            const tp2Raw = (advice.tp2_price != null) ? advice.tp2_price : advice.take_profit_2;
+            tp2SubEl.textContent = `TP2: ${fmtUsd(tp2Raw)} (${advice.tp2_rule || 'Multi-Tier X5'})`;
           }
         }
 
-        // Render Swing Multi-Tier TP Table
+        // Render Multi-Tier TP Table (40% / 35% / 25% tại +5% / +7.5% / +10% margin x5)
         if (swingTpBox) {
-          if (advice.swing_mode && advice.tp_levels && advice.tp_levels.length > 0) {
+          if (advice.tp_levels && advice.tp_levels.length > 0) {
             swingTpBox.style.display = 'flex';
             const tpTableEl = document.getElementById('adviceTpTable');
             if (tpTableEl) {
               const sign = (advice.action === 'SELL') ? '−' : '+';
-              tpTableEl.innerHTML = advice.tp_levels.map(lvl => `
+              tpTableEl.innerHTML = advice.tp_levels.map(lvl => {
+                const rawClose = Number(lvl.close_pct || 0);
+                const closePctDisplay = (rawClose > 0 && rawClose <= 1) ? Math.round(rawClose * 100) : Math.round(rawClose);
+                const moveStr = (lvl.price_move_pct != null) ? ` <small>(${sign}${Math.abs(lvl.price_move_pct)}% giá)</small>` : '';
+                const holdStr = lvl.holding_estimate ? `~${lvl.holding_estimate}` : '';
+                return `
                 <div class="tp-row">
-                  <span class="tp-label">${lvl.label} (đóng ${lvl.close_pct}%)</span>
-                  <span class="tp-price">$${Number(lvl.price).toLocaleString(undefined, {minimumFractionDigits: 2, maximumFractionDigits: 4})} <small>(${sign}${Math.abs(lvl.price_move_pct)}% giá)</small></span>
+                  <span class="tp-label">${lvl.label} (đóng ${closePctDisplay}%)</span>
+                  <span class="tp-price">${fmtUsd(lvl.price)}${moveStr}</span>
                   <span class="tp-margin-profit">+${lvl.margin_profit_pct}% vốn ký quỹ</span>
-                  <span class="tp-holding">~${lvl.holding_estimate}</span>
+                  <span class="tp-holding">${holdStr}</span>
                   <button class="btn-copy-mini" onclick="copyRaw('${lvl.price}')">📋 Copy</button>
                 </div>
-              `).join('');
+              `;
+              }).join('');
             }
             const feasEl = document.getElementById('adviceFeasibilityBox');
             if (feasEl) {
-              feasEl.textContent = advice.target_feasibility;
-              feasEl.className = 'feasibility-box' + (advice.target_feasibility.includes('⚠️') ? ' warn' : '');
+              const feasMsg = advice.target_feasibility || '';
+              feasEl.textContent = feasMsg;
+              feasEl.style.display = feasMsg ? 'block' : 'none';
+              feasEl.className = 'feasibility-box' + (feasMsg.includes('⚠️') ? ' warn' : '');
             }
           } else {
             swingTpBox.style.display = 'none';
@@ -8079,9 +8465,59 @@ HTML_DASHBOARD = r"""<!DOCTYPE html>
       }
     }
 
+    function renderWalletSummary(m) {
+      if (!m) return;
+      const eqEl = document.getElementById('kpiTotalEquity');
+      const eqSub = document.getElementById('kpiTotalEquitySub');
+      if (eqEl && m.total_equity != null) {
+        const eq = Number(m.total_equity);
+        eqEl.textContent = `$${eq.toFixed(2)}`;
+        eqEl.className = 'kpi-val ' + (eq >= 100 ? 'val-green' : 'val-yellow');
+        if (eqSub) {
+          const locked = Number(m.locked_margin || 0);
+          const unrl = Number(m.unrealized_pnl || 0);
+          const unrlSign = unrl > 0 ? '+' : '';
+          eqSub.textContent = `Locked: $${locked.toFixed(2)} · Unrealized: ${unrlSign}$${unrl.toFixed(2)}`;
+        }
+      }
+      const fcEl = document.getElementById('kpiFreeCash');
+      if (fcEl && m.free_cash != null) {
+        fcEl.textContent = `$${Number(m.free_cash).toFixed(2)}`;
+      }
+      const pnlEl = document.getElementById('kpiNetPnlUsdt');
+      const pnlSub = document.getElementById('kpiNetPnlSub');
+      if (pnlEl && m.net_pnl_usdt != null) {
+        const pnl = Number(m.net_pnl_usdt);
+        const sign = pnl > 0 ? '+' : '';
+        pnlEl.textContent = `${sign}$${pnl.toFixed(2)}`;
+        pnlEl.className = 'kpi-val ' + (pnl > 0 ? 'val-green' : (pnl < 0 ? 'val-red' : 'val-muted'));
+        if (pnlSub && m.total_fees_paid != null) {
+          pnlSub.textContent = `Tổng phí đã trả: $${Number(m.total_fees_paid).toFixed(4)}`;
+        }
+      }
+      const roiEl = document.getElementById('kpiAvgRoiMargin');
+      if (roiEl && m.avg_roi_margin_pct != null) {
+        const roi = Number(m.avg_roi_margin_pct);
+        const sign = roi > 0 ? '+' : '';
+        roiEl.textContent = `${sign}${roi.toFixed(2)}%`;
+        roiEl.className = 'kpi-val ' + (roi > 0 ? 'val-green' : (roi < 0 ? 'val-red' : 'val-muted'));
+      }
+      const liqEl = document.getElementById('kpiLiquidatedCount');
+      const peSub = document.getElementById('kpiPendingExpiredSub');
+      if (liqEl && m.liquidated_count != null) {
+        const lc = Number(m.liquidated_count);
+        liqEl.textContent = `${lc}`;
+        liqEl.className = 'kpi-val ' + (lc > 0 ? 'val-red' : 'val-green');
+      }
+      if (peSub && m.pending_expired_count != null) {
+        peSub.textContent = `Pending Expired: ${Number(m.pending_expired_count)}`;
+      }
+    }
+
     function renderPerformance(data) {
       if (!data || !data.metrics) return;
       const m = data.metrics;
+      renderWalletSummary(m);
 
       // Update timestamp
       const timeEl = document.getElementById('perfLastUpdated');
@@ -8259,7 +8695,7 @@ HTML_DASHBOARD = r"""<!DOCTYPE html>
       }
 
       if (!filtered || filtered.length === 0) {
-        tbody.innerHTML = `<tr><td colspan="9" style="text-align:center;color:var(--text-muted);padding:24px;">Không có khuyến nghị nào phù hợp với bộ lọc.</td></tr>`;
+        tbody.innerHTML = `<tr><td colspan="11" style="text-align:center;color:var(--text-muted);padding:24px;">Không có khuyến nghị nào phù hợp với bộ lọc.</td></tr>`;
         return;
       }
 
@@ -8269,8 +8705,9 @@ HTML_DASHBOARD = r"""<!DOCTYPE html>
         'partial_tp1':   { icon: '🟢', label: 'Đạt TP1, còn vị thế', bg: 'rgba(16,185,129,0.15)', col: '#10b981' },
         'partial_tp2':   { icon: '🟢', label: 'Đạt TP2, còn vị thế', bg: 'rgba(16,185,129,0.20)', col: '#10b981' },
         'closed_tp3':    { icon: '✅', label: 'Hoàn tất TP3',   bg: 'rgba(16,185,129,0.25)', col: '#10b981' },
-        'closed_sl':     { icon: '🔴', label: 'Chạm Stop Loss', bg: 'rgba(239,68,68,0.15)', col: '#ef4444' },
-        'expired':       { icon: '⌛', label: 'Hết thời hạn',   bg: 'rgba(148,163,184,0.15)', col: '#94a3b8' },
+        'closed_sl':     { icon: '🛡️', label: 'SL Hòa Vốn (TP1)', bg: 'rgba(59,130,246,0.18)', col: '#60a5fa' },
+        'liquidated':    { icon: '💥', label: 'Thanh lý (Liquidated)', bg: 'rgba(220,38,38,0.22)', col: '#f87171' },
+        'expired':       { icon: '⌛', label: 'Hết hạn chờ (Pending)', bg: 'rgba(148,163,184,0.15)', col: '#94a3b8' },
         'invalidated':   { icon: '🚫', label: 'Bị vô hiệu trước Entry', bg: 'rgba(239,68,68,0.1)', col: '#ef4444' },
         'ambiguous':     { icon: '⚠️', label: 'Không xác định TP/SL nến', bg: 'rgba(245,158,11,0.2)', col: '#f59e0b' },
       };
@@ -8278,10 +8715,24 @@ HTML_DASHBOARD = r"""<!DOCTYPE html>
       tbody.innerHTML = filtered.map(t => {
         const st = statusMap[t.status] || { icon: '⚪', label: t.status, bg: 'rgba(255,255,255,0.05)', col: '#fff' };
         const dirCol = t.direction === 'BUY' ? 'var(--green)' : 'var(--red)';
-        const rVal = t.realized_r || 0.0;
-        const rSign = rVal > 0 ? '+' : '';
-        const rCol = rVal > 0 ? 'var(--green)' : (rVal < 0 ? 'var(--red)' : 'var(--text-muted)');
-        const entryStr = t.actual_entry ? Number(t.actual_entry).toLocaleString() : (t.planned_entry ? Number(t.planned_entry).toLocaleString() : '--');
+        const avgPx = t.avg_entry != null ? t.avg_entry : (t.actual_entry != null ? t.actual_entry : t.planned_entry);
+        const entryStr = avgPx != null ? Number(avgPx).toLocaleString(undefined, {minimumFractionDigits: 2, maximumFractionDigits: 4}) : '--';
+        const dcaCnt = Number(t.dca_count || 0);
+        const dcaHtml = dcaCnt > 0
+          ? `<span class="conf-tag conf-mid">DCA #${dcaCnt}</span>`
+          : `<span style="color:var(--text-muted);font-size:0.78rem;">0</span>`;
+        const slHtml = (t.sl_active && t.sl_price != null)
+          ? `<span style="color:var(--green);font-size:0.78rem;font-weight:600;">🛡️ $${Number(t.sl_price).toLocaleString(undefined, {minimumFractionDigits: 2, maximumFractionDigits: 4})}</span>`
+          : `<span style="color:var(--text-muted);font-size:0.75rem;">Chưa bật</span>`;
+
+        const hasUsdt = t.net_pnl_usdt != null;
+        const netUsdt = hasUsdt ? Number(t.net_pnl_usdt) : 0.0;
+        const roiPct = Number(t.roi_margin_pct != null ? t.roi_margin_pct : (t.realized_margin_pnl_pct || 0.0));
+        const rVal = Number(t.realized_r || 0.0);
+        const pnlSign = netUsdt > 0 ? '+' : '';
+        const roiSign = roiPct > 0 ? '+' : '';
+        const rCol = netUsdt > 0 ? 'var(--green)' : (netUsdt < 0 ? 'var(--red)' : 'var(--text-muted)');
+        const pnlStr = `${pnlSign}$${netUsdt.toFixed(2)} (${roiSign}${roiPct.toFixed(1)}%)`;
 
         return `
           <tr>
@@ -8291,8 +8742,10 @@ HTML_DASHBOARD = r"""<!DOCTYPE html>
             <td><strong style="color:${dirCol};">${t.direction}</strong></td>
             <td><span style="font-size:0.8rem;">${t.confidence} (${t.confidence_score}/5)</span></td>
             <td style="text-align:right;font-family:monospace;font-weight:600;">$${entryStr}</td>
+            <td style="text-align:center;">${dcaHtml}</td>
+            <td>${slHtml}</td>
             <td style="font-size:0.8rem;color:#cbd5e1;max-width:260px;">${t.result_note || '--'}</td>
-            <td style="text-align:right;font-family:monospace;font-weight:700;color:${rCol};">${rSign}${rVal.toFixed(2)}R</td>
+            <td style="text-align:right;font-family:monospace;font-weight:700;color:${rCol};white-space:nowrap;" title="Realized R: ${rVal.toFixed(2)}R">${pnlStr}</td>
             <td>
               <span class="status-badge-track" style="background:${st.bg};color:${st.col};border:1px solid ${st.col}40;">
                 ${st.icon} ${st.label}
@@ -8324,6 +8777,11 @@ HTML_DASHBOARD = r"""<!DOCTYPE html>
 </html>
 
 """
+
+
+def render_dashboard_html() -> str:
+    """Single Source of Truth helper returning the X5-DCA Web Dashboard HTML."""
+    return HTML_DASHBOARD
 
 
 class DashboardServer:
@@ -8364,7 +8822,7 @@ class DashboardServer:
             )
 
     async def handle_index(self, request: web.Request) -> web.Response:
-        return web.Response(text=HTML_DASHBOARD, content_type="text/html", charset="utf-8")
+        return web.Response(text=render_dashboard_html(), content_type="text/html", charset="utf-8")
 
     async def handle_candles(self, request: web.Request) -> web.Response:
         """
@@ -8476,6 +8934,15 @@ class DashboardServer:
             if tracker
             else None
         )
+        active_tracks = []
+        if tracker and hasattr(tracker, "_active_tracks"):
+            active_tracks = [
+                tr.to_dict()
+                for tr in sorted(
+                    tracker._active_tracks.values(),
+                    key=lambda item: (str(item.asset), str(item.timeframe), int(item.created_at_ts)),
+                )
+            ]
 
         data = {
             "status": "online",
@@ -8492,6 +8959,7 @@ class DashboardServer:
             "signals": list(self._orchestrator._recent_signals),
             "advice": advice_payload,
             "tracker_summary": tracker_summary,
+            "active_tracks": active_tracks,
         }
         for a in CONFIG.get("assets", {}):
             data[a] = {}
@@ -9521,6 +9989,7 @@ class IndicatorOrchestrator:
                                     candle=bar_c,
                                     latest_advice=step_advices.get((a, tf)),
                                 )
+                                self._consume_tracker_lifecycle_events()
                                 processed_open.add((a, tf))
                                 if self.outcome_tracker._stream_write_failed.get((a, tf), False):
                                     halted_tfs_by_asset[a].add(tf)
@@ -9529,6 +9998,7 @@ class IndicatorOrchestrator:
                                 self.outcome_tracker.backfill_active_tracks(
                                     a, tf, [bar_c], stop_on_unsynced_unfilled_limit=True
                                 )
+                                self._consume_tracker_lifecycle_events()
                                 processed_open.add((a, tf))
                                 if not self.outcome_tracker.last_backfill_ok:
                                     db_halted_tfs_by_asset[a].add(tf)
@@ -9546,6 +10016,7 @@ class IndicatorOrchestrator:
                                         candle=bar_c,
                                         latest_advice=step_advices.get((a, tf)),
                                     )
+                                    self._consume_tracker_lifecycle_events()
                                     if self.outcome_tracker._stream_write_failed.get((a, tf), False):
                                         halted_tfs_by_asset[a].add(tf)
                                         db_halted_tfs_by_asset[a].add(tf)
@@ -9967,19 +10438,25 @@ class IndicatorOrchestrator:
             self._retry_wakeup_event.set()
 
     def _is_stream_or_key_busy(self, sig: Signal) -> bool:
-        """True when the same signal key or (if cooldown enabled) the same stream already has an active dispatch."""
+        """True when the same signal key or (if cooldown enabled for rule signals) the same stream already has an active dispatch."""
         dedup_key = (sig.asset, sig.timeframe, sig.signal_type)
         stream_key = (sig.asset, sig.timeframe)
+        is_x5_alert = sig.signal_type in X5DCA_ALERT_SIGNAL_TYPES
         cooldown = float(getattr(self._notifier, "_cooldown_seconds", 0.0)) if self._notifier is not None else 0.0
         if self._notifier is not None:
             if dedup_key in getattr(self._notifier, "_inflight_keys", ()):
                 return True
-            if cooldown > 0.0 and stream_key in getattr(self._notifier, "_inflight_streams", ()):
+            if not is_x5_alert and cooldown > 0.0 and stream_key in getattr(self._notifier, "_inflight_streams", ()):
                 return True
         for k in (self._inflight_signal_keys | self._scheduled_dispatch_keys):
             if (k[0], k[1], k[2]) == dedup_key:
                 return True
-            if cooldown > 0.0 and (k[0], k[1]) == stream_key:
+            if (
+                not is_x5_alert
+                and cooldown > 0.0
+                and k[2] not in X5DCA_ALERT_SIGNAL_TYPES
+                and (k[0], k[1]) == stream_key
+            ):
                 return True
         return False
 
@@ -10305,6 +10782,71 @@ class IndicatorOrchestrator:
             self._scheduled_dispatch_keys.discard(deliv_key)
             if outcome != "inflight" and self._retry_wakeup_event is not None:
                 self._retry_wakeup_event.set()
+
+    def _consume_tracker_lifecycle_events(self) -> list[dict]:
+        """Safely retrieve and clear committed lifecycle events even when tracker is a test stub."""
+        tr = getattr(self, "outcome_tracker", None)
+        if tr is not None and hasattr(tr, "consume_lifecycle_events"):
+            return tr.consume_lifecycle_events()
+        return []
+
+    def _record_and_schedule_x5_signal(self, sig: Signal, dispatch_alerts: bool = True) -> None:
+        stream_q = self._recent_signals_by_stream.setdefault((sig.asset, sig.timeframe), deque(maxlen=50))
+        existing_keys = {(s.get("signal_type"), s.get("ts")) for s in stream_q}
+        if (sig.signal_type, sig.ts) not in existing_keys:
+            sig_dict = sig.to_dict()
+            self._recent_signals.appendleft(sig_dict)
+            stream_q.appendleft(sig_dict)
+        if dispatch_alerts and (self._notifier is not None or self._tg is not None):
+            deliv_key = (sig.asset, sig.timeframe, sig.signal_type, int(sig.ts))
+            self._schedule_signal_dispatch(sig, deliv_key)
+
+    def _dispatch_tracker_lifecycle_events(
+        self,
+        events: list[dict],
+        dispatch_alerts: bool = True,
+    ) -> list[Signal]:
+        """Schedule non-blocking Discord lifecycle alerts (DCA_FILLED, BREAKEVEN_SL_ACTIVATED, LIQUIDATED)."""
+        if not dispatch_alerts or not events:
+            return []
+        signals: list[Signal] = []
+        for ev in events:
+            sig = Signal(
+                asset=str(ev["asset"]),
+                timeframe=str(ev["timeframe"]),
+                signal_type=str(ev["event_type"]),
+                message=DiscordNotifier.format_lifecycle_event(ev),
+                price=float(ev.get("price", 0.0) or 0.0),
+                ts=int(ev["candle_ts"]),
+                embed=DiscordNotifier.format_lifecycle_embed(ev),
+            )
+            signals.append(sig)
+            self._record_and_schedule_x5_signal(sig, dispatch_alerts=True)
+        return signals
+
+    def dispatch_advice_alert(
+        self,
+        asset: str,
+        tf: str,
+        advice: TradeAdvice,
+        candle_ts: int,
+        dispatch_alerts: bool = True,
+    ) -> Optional[Signal]:
+        """Schedule non-blocking Discord entry advice alert formatted for X5-DCA."""
+        if not dispatch_alerts or getattr(advice, "action", "WAIT") not in ("BUY", "SELL"):
+            return None
+        ref_px = getattr(advice, "entry_price", None) or getattr(advice, "entry_zone", None) or 0.0
+        sig = Signal(
+            asset=asset,
+            timeframe=tf,
+            signal_type=f"ADVICE_{advice.action}",
+            message=DiscordNotifier.format_advice_alert(asset, tf, advice),
+            price=float(ref_px),
+            ts=int(candle_ts),
+            embed=DiscordNotifier.format_advice_embed(asset, tf, advice),
+        )
+        self._record_and_schedule_x5_signal(sig, dispatch_alerts=True)
+        return sig
 
     def _evaluate_rules_for_candle(
         self,
@@ -10678,8 +11220,13 @@ class IndicatorOrchestrator:
                         )
                         processed_open_live.add((a, tf))
                         if self.outcome_tracker._stream_write_failed.get((a, tf), False):
+                            self._consume_tracker_lifecycle_events()
                             halted_tfs_by_asset[a].add(tf)
                             db_halted_tfs_by_asset[a].add(tf)
+                        else:
+                            lc_events = self._consume_tracker_lifecycle_events()
+                            should_dispatch_lc = (ts_step > self._startup_history_cutoff_ts.get((a, tf), 0))
+                            self._dispatch_tracker_lifecycle_events(lc_events, dispatch_alerts=should_dispatch_lc)
 
             # Pass 3b: Pending entry fills, new track creation, and stream checkpoints
             for a, tf, next_c in step_items_sorted:
@@ -10695,11 +11242,15 @@ class IndicatorOrchestrator:
                             latest_advice=adv_next,
                         )
                         if self.outcome_tracker._stream_write_failed.get((a, tf), False):
+                            self._consume_tracker_lifecycle_events()
                             halted_tfs_by_asset[a].add(tf)
                             db_halted_tfs_by_asset[a].add(tf)
                             continue
+                        lc_events = self._consume_tracker_lifecycle_events()
+                        should_dispatch_lc = (ts_step > self._startup_history_cutoff_ts.get((a, tf), 0))
+                        self._dispatch_tracker_lifecycle_events(lc_events, dispatch_alerts=should_dispatch_lc)
                     if adv_next:
-                        self.outcome_tracker.maybe_create_track(
+                        created_tr = self.outcome_tracker.maybe_create_track(
                             asset=a,
                             timeframe=tf,
                             advice=adv_next,
@@ -10710,6 +11261,8 @@ class IndicatorOrchestrator:
                             halted_tfs_by_asset[a].add(tf)
                             db_halted_tfs_by_asset[a].add(tf)
                             continue
+                        if created_tr is not None and ts_step > self._startup_history_cutoff_ts.get((a, tf), 0):
+                            self.dispatch_advice_alert(a, tf, adv_next, ts_step, dispatch_alerts=True)
                 self._last_processed_close_ts[(a, tf)] = ts_step
                 self._prune_retry_queue_for_stream(a, tf, ts_step)
 
