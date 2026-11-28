@@ -232,3 +232,91 @@ class TestSYN04AnalyticalOracle:
         # Tính equity cuối của sim1 tại Close
         eq1 = sim1.get_total_equity({"BTCUSDT": 82.0, "ETHUSDT": 1950.0})
         assert abs(eq1 - 14.297260062500) <= 1e-8
+
+
+class TestX5DCAEdgeAndVariantCoverage:
+    def test_dca_trigger_and_fill_slippage_short(self):
+        """SELL position triggers DCA at +16% price move with adverse -0.02% slippage and updates avg_entry."""
+        cfg = SimConfig(ENABLE_X5_DCA=True)
+        sim = X5DCASimulator(cfg)
+        pos = sim.open_position("S1", "BTCUSDT", "1h", Direction.SELL, 100.0, 100.0, 1000)
+        assert pos is not None
+
+        # Trigger = 100 + 0.80 * (15 / 0.75) = 116.0
+        trigger = sim.calc_dca_trigger(pos)
+        assert math.isclose(trigger, 116.0, rel_tol=1e-9)
+
+        # Liq proxy ~ 119.5; push high=117.0 (< 119.5) and close=105.0 (loss < 80% -> reset=True)
+        sim.step_candle(Candle(ts=2000, open=105.0, high=117.0, low=104.0, close=105.0))
+        assert pos.dca_count == 1
+        assert pos.dca_trigger_reset is True
+        dca_fill = 116.0 * (1.0 - 0.0002)
+        expected_qty = 0.75 + (18.75 / dca_fill)
+        assert math.isclose(pos.qty, expected_qty, rel_tol=1e-9)
+        assert math.isclose(pos.avg_entry, 93.75 / expected_qty, rel_tol=1e-9)
+
+    def test_reset_tp_ladder_on_dca_closes_full_qty_and_preserves_last_avg_entry(self):
+        """When RESET_TP_LADDER_ON_DCA=True, DCA updates ladder_base_qty and TP3 closes 100%, keeping last_avg_entry."""
+        cfg = SimConfig(ENABLE_X5_DCA=True, ENABLE_TP1_BREAKEVEN_SL=True, RESET_TP_LADDER_ON_DCA=True)
+        sim = X5DCASimulator(cfg)
+        pos = sim.open_position("P1", "BTCUSDT", "1h", Direction.BUY, 100.0, 100.0, 1000)
+        assert pos is not None
+
+        # Bar triggers DCA@84 and sweeps all the way through post-DCA TP3 (~96.3347 * 1.02)
+        sim.step_candle(Candle(ts=2000, open=90.0, high=101.0, low=83.0, close=100.5))
+        assert pos.dca_count == 1
+        assert pos.status == PositionStatus.CLOSED_TP
+        assert pos.qty == 0.0
+        expected_qty = 0.75 + (18.75 / (84.0 * 1.0002))
+        expected_avg = 93.75 / expected_qty
+        assert math.isclose(pos.avg_entry, expected_avg, rel_tol=1e-9)
+        assert math.isclose(pos.last_avg_entry, expected_avg, rel_tol=1e-9)
+
+    def test_tp1_breakeven_sl_gap_and_same_bar_retrace(self):
+        """Gap past BE SL at open exits at gap open; hitting TP1 then closing below avg exits BE SL same bar."""
+        cfg = SimConfig(ENABLE_X5_DCA=True, ENABLE_TP1_BREAKEVEN_SL=True)
+        sim = X5DCASimulator(cfg)
+        pos = sim.open_position("P1", "BTCUSDT", "1h", Direction.BUY, 100.0, 100.0, 1000)
+        # Same bar hits TP1 (101.0) without hitting TP2 (101.5) and closes at 99.5 < BE SL (100.0)
+        sim.step_candle(Candle(ts=2000, open=100.2, high=101.2, low=99.4, close=99.5))
+        assert pos.sl_active is True
+        assert pos.status == PositionStatus.CLOSED_SL
+        assert pos.qty == 0.0
+
+        # Next position hits TP1 first, then next bar opens below BE SL -> gap close
+        sim2 = X5DCASimulator(cfg)
+        pos2 = sim2.open_position("P2", "BTCUSDT", "1h", Direction.BUY, 100.0, 100.0, 1000)
+        sim2.step_candle(Candle(ts=2000, open=100.0, high=101.2, low=99.8, close=101.1))
+        assert pos2.is_open and pos2.sl_active
+        sim2.step_candle(Candle(ts=3000, open=98.0, high=98.5, low=97.5, close=98.0))
+        assert pos2.status == PositionStatus.CLOSED_SL
+
+    def test_slot_limit_concurrent_same_asset_and_insufficient_cash(self):
+        """Simulator enforces MAX_ACTIVE_POSITIONS, per-(asset,direction) uniqueness, and free_cash gate."""
+        cfg = SimConfig(MAX_ACTIVE_POSITIONS=2)
+        sim = X5DCASimulator(cfg)
+        assert sim.open_position("P1", "BTC", "1h", Direction.BUY, 100.0, 100.0, 1000) is not None
+        assert sim.open_position("P1_DUP", "BTC", "4h", Direction.BUY, 100.0, 100.0, 1000) is None
+        assert sim.audit_logs[-1].startswith("REJECTED_CONCURRENT_SAME_ASSET")
+
+        assert sim.open_position("P2", "ETH", "1h", Direction.BUY, 100.0, 100.0, 1000) is not None
+        assert sim.open_position("P3", "XAU", "1h", Direction.BUY, 100.0, 100.0, 1000) is None
+        assert sim.audit_logs[-1].startswith("REJECTED_SLOT_LIMIT")
+
+        sim_low = X5DCASimulator(SimConfig(INITIAL_EQUITY=10.0))
+        assert sim_low.open_position("P4", "BTC", "1h", Direction.BUY, 100.0, 100.0, 1000) is None
+        assert sim_low.audit_logs[-1].startswith("REJECTED_INSUFFICIENT_FUNDS")
+
+    def test_invalid_non_positive_or_non_finite_prices_safely_rejected(self):
+        """Zero/negative/NaN prices in open_position or step_candle never raise ZeroDivisionError or corrupt cash."""
+        sim = X5DCASimulator(SimConfig(ENABLE_X5_DCA=True))
+        assert sim.open_position("Z1", "BTC", "1h", Direction.BUY, 100.0, 0.0, 1000) is None
+        assert sim.open_position("N1", "BTC", "1h", Direction.BUY, float("nan"), 100.0, 1000) is None
+        assert math.isclose(sim.free_cash, 100.0, rel_tol=1e-9)
+
+        pos = sim.open_position("OK1", "BTC", "1h", Direction.BUY, 100.0, 100.0, 1000)
+        assert pos is not None
+        cash_before = sim.free_cash
+        sim.step_candle(Candle(ts=2000, open=0.0, high=101.0, low=99.0, close=100.0, asset="BTC", timeframe="1h"))
+        assert pos.is_open
+        assert math.isclose(sim.free_cash, cash_before, rel_tol=1e-12)

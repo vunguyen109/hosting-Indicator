@@ -1170,6 +1170,31 @@ def calc_x5dca_reference_levels(
     return round(sim.calc_dca_trigger(pos), 4), round(sim.calc_liquidation_proxy(pos), 4)
 
 
+def calc_x5dca_tp_levels(
+    base_price: Optional[float],
+    direction: str,
+    sim_cfg: Optional[X5SimConfig] = None,
+) -> list[dict]:
+    """Single Source of Truth 3-tier TP ladder matching X5DCASimulator TP_TIERS / TP_PCTS."""
+    if base_price is None or not math.isfinite(float(base_price)) or float(base_price) <= 0.0:
+        return []
+    if direction not in ("BUY", "SELL"):
+        return []
+    sc = sim_cfg or build_x5dca_sim_config()
+    is_buy = (direction == "BUY")
+    labels = ("TP1", "TP2", "TP3")
+    levels: list[dict] = []
+    for idx, (delta, pct) in enumerate(zip(sc.TP_TIERS, sc.TP_PCTS)):
+        px = float(base_price) * (1.0 + float(delta)) if is_buy else float(base_price) * (1.0 - float(delta))
+        levels.append({
+            "label": labels[idx] if idx < len(labels) else f"TP{idx + 1}",
+            "price": round(px, 4),
+            "close_pct": float(pct),
+            "margin_profit_pct": round(float(delta) * sc.LEVERAGE * 100.0, 2),
+        })
+    return levels
+
+
 TIMEFRAME_ORDER = {"1h": 1, "4h": 2}
 
 
@@ -1239,14 +1264,20 @@ def build_advice_payload(advice: TradeAdvice) -> dict:
         entry = getattr(advice, "entry_price", None) or getattr(advice, "entry_zone", None)
         if entry is not None:
             payload["entry_price"] = float(entry)
-        if getattr(advice, "take_profit_1", None) is not None:
-            payload["tp1_price"] = float(advice.take_profit_1)
-        if getattr(advice, "take_profit_2", None) is not None:
-            payload["tp2_price"] = float(advice.take_profit_2)
-        if getattr(advice, "tp_levels", None) and len(advice.tp_levels) > 2:
-            payload["tp3_price"] = float(advice.tp_levels[2]["price"])
-        elif "tp3_price" not in payload and getattr(advice, "tp_levels", None) and len(advice.tp_levels) > 0:
-            payload["tp3_price"] = float(advice.tp_levels[-1]["price"])
+        tp_lvls = getattr(advice, "tp_levels", None) or []
+        tp1_val = tp_lvls[0].get("price") if len(tp_lvls) > 0 and isinstance(tp_lvls[0], dict) else getattr(advice, "take_profit_1", None)
+        tp2_val = tp_lvls[1].get("price") if len(tp_lvls) > 1 and isinstance(tp_lvls[1], dict) else getattr(advice, "take_profit_2", None)
+        tp3_val = tp_lvls[2].get("price") if len(tp_lvls) > 2 and isinstance(tp_lvls[2], dict) else None
+        if getattr(advice, "take_profit_1", None) is not None and len(tp_lvls) == 0:
+            tp1_val = advice.take_profit_1
+        if getattr(advice, "take_profit_2", None) is not None and len(tp_lvls) <= 1:
+            tp2_val = advice.take_profit_2
+        if tp1_val is not None:
+            payload["tp1_price"] = float(tp1_val)
+        if tp2_val is not None:
+            payload["tp2_price"] = float(tp2_val)
+        if tp3_val is not None:
+            payload["tp3_price"] = float(tp3_val)
         if getattr(advice, "stop_loss", None) is not None:
             payload["sl_price"] = float(advice.stop_loss)
         if getattr(advice, "dca_trigger_price", None) is not None:
@@ -1324,15 +1355,33 @@ def make_advice(action="BUY", confidence="HIGH", **kwargs) -> TradeAdvice:
             dca_trig = auto_dca
         if liq_proxy is None:
             liq_proxy = auto_liq
-    tp1 = kwargs.get("take_profit_1", kwargs.get("tp1", round(float(entry) * (1.01 if action == "BUY" else 0.99), 4) if entry else 101.0))
-    tp2 = kwargs.get("take_profit_2", kwargs.get("tp2", round(float(entry) * (1.02 if action == "BUY" else 0.98), 4) if entry else 102.0))
-    tp3 = kwargs.get("take_profit_3", kwargs.get("tp3", round(float(entry) * (1.02 if action == "BUY" else 0.98), 4) if entry else 102.0))
-    tp1_5 = round(float(entry) * (1.015 if action == "BUY" else 0.985), 4) if entry else tp2
-    tp_levels = kwargs.get("tp_levels", [
-        {"label": "TP1", "price": tp1, "close_pct": 0.4, "margin_profit_pct": 5.0},
-        {"label": "TP2", "price": tp1_5, "close_pct": 0.35, "margin_profit_pct": 7.5},
-        {"label": "TP3", "price": tp3, "close_pct": 0.25, "margin_profit_pct": 10.0},
-    ])
+    shared_levels = calc_x5dca_tp_levels(float(entry), action) if (entry and action in ("BUY", "SELL")) else []
+    default_tp1 = shared_levels[0]["price"] if len(shared_levels) > 0 else 101.0
+    default_tp2 = shared_levels[1]["price"] if len(shared_levels) > 1 else 101.5
+    default_tp3 = shared_levels[2]["price"] if len(shared_levels) > 2 else 102.0
+    tp1 = kwargs.get("take_profit_1", kwargs.get("tp1", default_tp1))
+    tp2 = kwargs.get("take_profit_2", kwargs.get("tp2", default_tp2))
+    tp3 = kwargs.get("take_profit_3", kwargs.get("tp3", default_tp3))
+    has_custom_tp = any(
+        k in kwargs for k in ("take_profit_1", "tp1", "take_profit_2", "tp2", "take_profit_3", "tp3")
+    )
+    tp_levels = kwargs.get(
+        "tp_levels",
+        [
+            {"label": "TP1", "price": tp1, "close_pct": 0.4, "margin_profit_pct": 5.0},
+            {"label": "TP2", "price": tp2, "close_pct": 0.35, "margin_profit_pct": 7.5},
+            {"label": "TP3", "price": tp3, "close_pct": 0.25, "margin_profit_pct": 10.0},
+        ]
+        if has_custom_tp
+        else (
+            shared_levels
+            or [
+                {"label": "TP1", "price": tp1, "close_pct": 0.4, "margin_profit_pct": 5.0},
+                {"label": "TP2", "price": tp2, "close_pct": 0.35, "margin_profit_pct": 7.5},
+                {"label": "TP3", "price": tp3, "close_pct": 0.25, "margin_profit_pct": 10.0},
+            ]
+        ),
+    )
     reasoning = kwargs.get("reasoning", ["Test reasoning"])
 
     return TradeAdvice(
@@ -1450,7 +1499,7 @@ def check_advice_validity(
     if atr is None:
         atr = 0.0
 
-    if advice.action not in ("BUY", "SELL") or atr <= 0:
+    if advice.action not in ("BUY", "SELL"):
         return {
             "status": AdviceValidityStatus.FRESH.value,
             "reason": None,
@@ -1458,19 +1507,16 @@ def check_advice_validity(
         }
 
     reference_price = advice.entry_price or advice.entry_zone
-    if reference_price is None:
-        return {
-            "status": AdviceValidityStatus.FRESH.value,
-            "reason": None,
-            "price_drift_atr": 0.0,
-        }
-
-    drift = current_price - reference_price
-    drift_in_atr = abs(drift) / atr
+    drift = (current_price - reference_price) if reference_price is not None else 0.0
+    drift_in_atr = (
+        abs(drift) / atr
+        if (reference_price is not None and atr > 0)
+        else 0.0
+    )
 
     is_sell = advice.action == "SELL"
 
-    # 1. Kiểm tra INVALIDATED trước — điều kiện nghiêm trọng nhất:
+    # 1. Kiểm tra INVALIDATED trước — kể cả khi ATR == 0 (Snapshot thiếu ATR):
     # giá đã di chuyển ngược chiều vượt qua ngưỡng Liquidation proxy X5-DCA (hoặc stop_loss nếu fixture thủ công)
     liq_price = getattr(advice, "liquidation_proxy_price", None)
     if liq_price is not None:
@@ -1505,6 +1551,13 @@ def check_advice_validity(
                 ),
                 "price_drift_atr": round(drift_in_atr, 2),
             }
+
+    if atr <= 0 or reference_price is None:
+        return {
+            "status": AdviceValidityStatus.FRESH.value,
+            "reason": None,
+            "price_drift_atr": 0.0,
+        }
 
     # 2. Xử lý riêng cho entry_type == "wait_pullback" (v1.3)
     if advice.entry_type == "wait_pullback" and advice.entry_zone is not None and current_ema_fast is not None:
@@ -1998,21 +2051,19 @@ class ConfluenceDecisionEngine:
             )
 
             tp_labels = ("TP1 - Chốt lời sớm", "TP2 - Mục tiêu chính", "TP3 - Mục tiêu tối đa")
-            for idx, (delta, close_frac) in enumerate(zip(sim_cfg.TP_TIERS, sim_cfg.TP_PCTS)):
+            base_tp_levels = calc_x5dca_tp_levels(ref_price, action.value, sim_cfg)
+            for idx, (delta, tpl) in enumerate(zip(sim_cfg.TP_TIERS, base_tp_levels)):
                 price_distance = ref_price * float(delta)
-                tp_price = (ref_price + price_distance) if action == Action.BUY else (ref_price - price_distance)
-                price_move_pct_needed = float(delta) * 100.0
-                margin_target = round(float(delta) * leverage * 100.0, 2)
                 holding = self.estimate_holding_period(price_distance, atr, timeframe)
                 label = tp_labels[idx] if idx < len(tp_labels) else f"TP{idx + 1}"
 
                 tp_levels_result.append({
                     "label": label,
-                    "price": round(tp_price, 4),
-                    "price_move_pct": round(price_move_pct_needed, 2),
-                    "margin_profit_pct": margin_target,
+                    "price": tpl["price"],
+                    "price_move_pct": round(float(delta) * 100.0, 2),
+                    "margin_profit_pct": tpl["margin_profit_pct"],
                     "rr_ratio": 0.0,
-                    "close_pct": int(round(float(close_frac) * 100)),
+                    "close_pct": int(round(float(tpl["close_pct"]) * 100)),
                     "holding_estimate": holding["time_label"],
                 })
 
@@ -2032,7 +2083,7 @@ class ConfluenceDecisionEngine:
 
             if tp_levels_result:
                 tp1 = tp_levels_result[0]["price"]
-                tp2 = tp_levels_result[-1]["price"]
+                tp2 = tp_levels_result[1]["price"] if len(tp_levels_result) > 1 else tp_levels_result[0]["price"]
                 tp2_rule = (
                     f"Chốt lời từng phần: {tp_levels_result[0]['label']} ({tp_levels_result[0]['close_pct']}%), "
                     f"{tp_levels_result[1]['label']} ({tp_levels_result[1]['close_pct']}%), "
@@ -2314,19 +2365,31 @@ class SignalOutcomeTracker:
         self._pending_persist_free_cash: Optional[bool] = None
         self._stream_write_failed: dict[tuple[str, str], bool] = {}
         self._stream_create_status: dict[tuple[str, str], str] = {}
-        self._init_db()
-        self._load_active_tracks()
+        self._init_ok: bool = False
+        self._latest_mark_prices: dict[str, float] = {}
+        self._latest_mark_ts: dict[str, int] = {}
+        self._cached_metrics_key: Optional[tuple] = None
+        self._ensure_initialized()
 
     @contextlib.contextmanager
-    def _get_connection(self):
-        conn = sqlite3.connect(self.db_path, timeout=10.0)
+    def _get_connection(self, isolation_level: Any = ""):
+        conn = sqlite3.connect(self.db_path, timeout=10.0, isolation_level=isolation_level)
         conn.row_factory = sqlite3.Row
         try:
             yield conn
         finally:
             conn.close()
 
-    def _init_db(self) -> None:
+    def _ensure_initialized(self) -> bool:
+        """Retry full DB initialization + active track recovery until cleanly initialized."""
+        if self._init_ok:
+            return True
+        init_ok = bool(self._init_db())
+        load_ok = bool(self._load_active_tracks()) if init_ok else False
+        self._init_ok = bool(init_ok and load_ok)
+        return self._init_ok
+
+    def _init_db(self) -> bool:
         db_dir = os.path.dirname(self.db_path)
         if db_dir and not os.path.exists(db_dir):
             try:
@@ -2335,34 +2398,28 @@ class SignalOutcomeTracker:
                 logger.error(f"[Tracker] Could not create directory for SQLite: {e}")
 
         try:
-            with self._get_connection() as conn:
+            with self._get_connection(isolation_level=None) as conn:
                 cursor = conn.cursor()
                 cursor.execute("PRAGMA journal_mode=WAL;")
                 cursor.execute("PRAGMA synchronous=NORMAL;")
-                cursor.execute("""
-                    CREATE TABLE IF NOT EXISTS tracker_meta (
-                        key TEXT PRIMARY KEY,
-                        value TEXT NOT NULL
-                    );
-                """)
+                cursor.execute("BEGIN IMMEDIATE;")
+                try:
+                    cursor.execute("""
+                        CREATE TABLE IF NOT EXISTS tracker_meta (
+                            key TEXT PRIMARY KEY,
+                            value TEXT NOT NULL
+                        );
+                    """)
 
-                # R4: One-time idempotent reset migration eliminating legacy 1.5x ATR SL rows & NOT NULL constraint
-                v2_meta = cursor.execute(
-                    "SELECT value FROM tracker_meta WHERE key = 'x5dca_v2_migration_done'"
-                ).fetchone()
-                if v2_meta is None:
-                    cursor.execute("DROP TABLE IF EXISTS signal_tracks;")
-                    cursor.execute(
-                        "INSERT OR REPLACE INTO tracker_meta(key, value) VALUES ('x5dca_free_cash', ?)",
-                        (repr(float(self._sim_cfg.INITIAL_EQUITY)),),
-                    )
-                    cursor.execute(
-                        "INSERT OR REPLACE INTO tracker_meta(key, value) VALUES ('x5dca_v2_migration_done', ?)",
-                        (str(int(time.time())),),
-                    )
+                    # R4: One-time idempotent reset migration eliminating legacy 1.5x ATR SL rows & NOT NULL constraint
+                    v2_meta = cursor.execute(
+                        "SELECT value FROM tracker_meta WHERE key = 'x5dca_v2_migration_done'"
+                    ).fetchone()
+                    if v2_meta is None:
+                        cursor.execute("DROP TABLE IF EXISTS signal_tracks;")
 
-                cursor.execute("""
-                    CREATE TABLE IF NOT EXISTS signal_tracks (
+                    cursor.execute("""
+                        CREATE TABLE IF NOT EXISTS signal_tracks (
                         track_id TEXT PRIMARY KEY,
                         created_at_ts INTEGER NOT NULL,
                         asset TEXT NOT NULL,
@@ -2426,206 +2483,227 @@ class SignalOutcomeTracker:
                     );
                 """)
 
-                # Idempotent column migrations for pre-existing databases
-                existing_cols = {
-                    row["name"]
-                    for row in cursor.execute("PRAGMA table_info(signal_tracks)").fetchall()
-                }
-                migrations = [
-                    ("data_quality", "TEXT NOT NULL DEFAULT 'clean'"),
-                    ("signal_candle_ts", "INTEGER"),
-                    ("last_evaluated_candle_ts", "INTEGER"),
-                    ("pending_bars_elapsed", "INTEGER DEFAULT 0"),
-                    ("open_bars_elapsed", "INTEGER DEFAULT 0"),
-                    ("same_bar_ambiguous", "INTEGER DEFAULT 0"),
-                    ("conservative_r", "REAL"),
-                    ("optimistic_r", "REAL"),
-                    ("avg_entry", "REAL"),
-                    ("qty", "REAL DEFAULT 0"),
-                    ("ladder_base_qty", "REAL DEFAULT 0"),
-                    ("initial_notional", "REAL DEFAULT 0"),
-                    ("current_notional", "REAL DEFAULT 0"),
-                    ("initial_margin", "REAL DEFAULT 0"),
-                    ("margin_balance", "REAL DEFAULT 0"),
-                    ("total_dca_margin_added", "REAL DEFAULT 0"),
-                    ("dca_count", "INTEGER DEFAULT 0"),
-                    ("last_dca_candle_ts", "INTEGER"),
-                    ("dca_trigger_reset", "INTEGER DEFAULT 1"),
-                    ("sl_active", "INTEGER DEFAULT 0"),
-                    ("sl_price", "REAL"),
-                    ("gross_realized_pnl", "REAL DEFAULT 0"),
-                    ("fees_paid", "REAL DEFAULT 0"),
-                    ("forfeited_margin", "REAL DEFAULT 0"),
-                    ("margin_refund", "REAL DEFAULT 0"),
-                    ("insurance_deficit", "REAL DEFAULT 0"),
-                    ("net_pnl_usdt", "REAL DEFAULT 0"),
-                    ("roi_margin_pct", "REAL DEFAULT 0"),
-                    ("funding_net", "REAL DEFAULT 0"),
-                    ("dca_trigger_price", "REAL"),
-                    ("liquidation_proxy_price", "REAL"),
-                ]
-                for col_name, col_def in migrations:
-                    if col_name not in existing_cols:
-                        cursor.execute(f"ALTER TABLE signal_tracks ADD COLUMN {col_name} {col_def};")
+                    # Idempotent column migrations for pre-existing databases
+                    existing_cols = {
+                        row["name"]
+                        for row in cursor.execute("PRAGMA table_info(signal_tracks)").fetchall()
+                    }
+                    migrations = [
+                        ("data_quality", "TEXT NOT NULL DEFAULT 'clean'"),
+                        ("signal_candle_ts", "INTEGER"),
+                        ("last_evaluated_candle_ts", "INTEGER"),
+                        ("pending_bars_elapsed", "INTEGER DEFAULT 0"),
+                        ("open_bars_elapsed", "INTEGER DEFAULT 0"),
+                        ("same_bar_ambiguous", "INTEGER DEFAULT 0"),
+                        ("conservative_r", "REAL"),
+                        ("optimistic_r", "REAL"),
+                        ("avg_entry", "REAL"),
+                        ("qty", "REAL DEFAULT 0"),
+                        ("ladder_base_qty", "REAL DEFAULT 0"),
+                        ("initial_notional", "REAL DEFAULT 0"),
+                        ("current_notional", "REAL DEFAULT 0"),
+                        ("initial_margin", "REAL DEFAULT 0"),
+                        ("margin_balance", "REAL DEFAULT 0"),
+                        ("total_dca_margin_added", "REAL DEFAULT 0"),
+                        ("dca_count", "INTEGER DEFAULT 0"),
+                        ("last_dca_candle_ts", "INTEGER"),
+                        ("dca_trigger_reset", "INTEGER DEFAULT 1"),
+                        ("sl_active", "INTEGER DEFAULT 0"),
+                        ("sl_price", "REAL"),
+                        ("gross_realized_pnl", "REAL DEFAULT 0"),
+                        ("fees_paid", "REAL DEFAULT 0"),
+                        ("forfeited_margin", "REAL DEFAULT 0"),
+                        ("margin_refund", "REAL DEFAULT 0"),
+                        ("insurance_deficit", "REAL DEFAULT 0"),
+                        ("net_pnl_usdt", "REAL DEFAULT 0"),
+                        ("roi_margin_pct", "REAL DEFAULT 0"),
+                        ("funding_net", "REAL DEFAULT 0"),
+                        ("dca_trigger_price", "REAL"),
+                        ("liquidation_proxy_price", "REAL"),
+                    ]
+                    for col_name, col_def in migrations:
+                        if col_name not in existing_cols:
+                            cursor.execute(f"ALTER TABLE signal_tracks ADD COLUMN {col_name} {col_def};")
 
-                cursor.execute("""
-                    CREATE INDEX IF NOT EXISTS idx_signal_tracks_asset_tf
-                    ON signal_tracks(asset, timeframe);
-                """)
-                cursor.execute("""
-                    CREATE INDEX IF NOT EXISTS idx_signal_tracks_status
-                    ON signal_tracks(status);
-                """)
-                cursor.execute("""
-                    CREATE INDEX IF NOT EXISTS idx_signal_tracks_created
-                    ON signal_tracks(created_at_ts);
-                """)
-                # One-time idempotent TZ-suspect marking for pre-WP-2 XAU/OIL historical records
-                meta_row = cursor.execute(
-                    "SELECT value FROM tracker_meta WHERE key = 'wp2_tz_migration_ts'"
-                ).fetchone()
-                if meta_row is None:
-                    cutoff_ts = int(time.time())
-                    cursor.execute(
-                        """
-                        UPDATE signal_tracks
-                        SET data_quality = 'suspect_tz'
-                        WHERE asset IN ('XAU', 'OIL')
-                          AND created_at_ts < ?
-                          AND (data_quality IS NULL OR data_quality = 'clean')
-                        """,
-                        (cutoff_ts,),
-                    )
-                    cursor.execute(
-                        "INSERT OR REPLACE INTO tracker_meta(key, value) VALUES ('wp2_tz_migration_ts', ?)",
-                        (str(cutoff_ts),),
-                    )
-
-                # Normalize legacy Binance close_ms//1000 timestamps (-1s offset, e.g. 3599 -> 3600, 7199 -> 7200)
-                # in both SQL columns and payload_json BEFORE backfilling unique keys & checkpoints.
-                legacy_rows = cursor.execute(
-                    """
-                    SELECT track_id, asset, timeframe, created_at_ts, entry_filled_at_ts,
-                           closed_at_ts, signal_candle_ts, last_evaluated_candle_ts, payload_json
-                    FROM signal_tracks
-                    """
-                ).fetchall()
-                for lr in legacy_rows:
-                    a_name = lr["asset"]
-                    tf_name = lr["timeframe"]
-                    n_created = _normalize_legacy_binance_ts(a_name, tf_name, lr["created_at_ts"])
-                    n_filled = _normalize_legacy_binance_ts(a_name, tf_name, lr["entry_filled_at_ts"])
-                    n_closed = _normalize_legacy_binance_ts(a_name, tf_name, lr["closed_at_ts"])
-                    n_sig = _normalize_legacy_binance_ts(a_name, tf_name, lr["signal_candle_ts"])
-                    n_eval = _normalize_legacy_binance_ts(a_name, tf_name, lr["last_evaluated_candle_ts"])
-
-                    payload_changed = False
-                    raw_pj = lr["payload_json"]
-                    try:
-                        pj = json.loads(raw_pj) if raw_pj else {}
-                        if isinstance(pj, dict):
-                            for ts_k in (
-                                "created_at_ts", "entry_filled_at_ts", "tp1_hit_at_ts",
-                                "tp2_hit_at_ts", "tp3_hit_at_ts", "sl_hit_at_ts",
-                                "closed_at_ts", "signal_candle_ts", "last_evaluated_candle_ts",
-                            ):
-                                if pj.get(ts_k) is not None:
-                                    nv = _normalize_legacy_binance_ts(a_name, tf_name, pj[ts_k])
-                                    if nv != pj[ts_k]:
-                                        pj[ts_k] = nv
-                                        payload_changed = True
-                            if payload_changed:
-                                raw_pj = json.dumps(pj, ensure_ascii=False)
-                    except Exception:
-                        pass
-
-                    if (
-                        n_created != lr["created_at_ts"]
-                        or n_filled != lr["entry_filled_at_ts"]
-                        or n_closed != lr["closed_at_ts"]
-                        or n_sig != lr["signal_candle_ts"]
-                        or n_eval != lr["last_evaluated_candle_ts"]
-                        or payload_changed
-                    ):
-                        # Avoid unique conflict if normalized signal_candle_ts already exists on another row
-                        if n_sig is not None and n_sig != lr["signal_candle_ts"]:
-                            dup = cursor.execute(
-                                """
-                                SELECT 1 FROM signal_tracks
-                                WHERE asset = ? AND timeframe = ? AND signal_candle_ts = ? AND track_id != ?
-                                """,
-                                (a_name, tf_name, n_sig, lr["track_id"]),
-                            ).fetchone()
-                            if dup is not None:
-                                n_sig = None
+                    cursor.execute("""
+                        CREATE INDEX IF NOT EXISTS idx_signal_tracks_asset_tf
+                        ON signal_tracks(asset, timeframe);
+                    """)
+                    cursor.execute("""
+                        CREATE INDEX IF NOT EXISTS idx_signal_tracks_status
+                        ON signal_tracks(status);
+                    """)
+                    cursor.execute("""
+                        CREATE INDEX IF NOT EXISTS idx_signal_tracks_created
+                        ON signal_tracks(created_at_ts);
+                    """)
+                    # One-time idempotent TZ-suspect marking for pre-WP-2 XAU/OIL historical records
+                    meta_row = cursor.execute(
+                        "SELECT value FROM tracker_meta WHERE key = 'wp2_tz_migration_ts'"
+                    ).fetchone()
+                    if meta_row is None:
+                        cutoff_ts = int(time.time())
                         cursor.execute(
                             """
                             UPDATE signal_tracks
-                            SET created_at_ts = ?,
-                                entry_filled_at_ts = ?,
-                                closed_at_ts = ?,
-                                signal_candle_ts = ?,
-                                last_evaluated_candle_ts = ?,
-                                payload_json = ?
-                            WHERE track_id = ?
+                            SET data_quality = 'suspect_tz'
+                            WHERE asset IN ('XAU', 'OIL')
+                              AND created_at_ts < ?
+                              AND (data_quality IS NULL OR data_quality = 'clean')
                             """,
-                            (n_created, n_filled, n_closed, n_sig, n_eval, raw_pj, lr["track_id"]),
+                            (cutoff_ts,),
+                        )
+                        cursor.execute(
+                            "INSERT OR REPLACE INTO tracker_meta(key, value) VALUES ('wp2_tz_migration_ts', ?)",
+                            (str(cutoff_ts),),
                         )
 
-                # Backfill signal_candle_ts for reliable clean legacy rows (deduplicating before unique index)
-                cursor.execute(
-                    """
-                    UPDATE signal_tracks
-                    SET signal_candle_ts = created_at_ts
-                    WHERE signal_candle_ts IS NULL
-                      AND (data_quality IS NULL OR data_quality = 'clean')
-                      AND rowid IN (
-                          SELECT MIN(rowid)
-                          FROM signal_tracks
-                          WHERE (data_quality IS NULL OR data_quality = 'clean')
-                          GROUP BY asset, timeframe, COALESCE(signal_candle_ts, created_at_ts)
-                      )
-                      AND NOT EXISTS (
-                          SELECT 1 FROM signal_tracks s2
-                          WHERE s2.asset = signal_tracks.asset
-                            AND s2.timeframe = signal_tracks.timeframe
-                            AND s2.signal_candle_ts = signal_tracks.created_at_ts
-                      );
-                    """
-                )
-                # Backfill minimum safe last_evaluated_candle_ts for legacy rows missing checkpoint
-                cursor.execute(
-                    """
-                    UPDATE signal_tracks
-                    SET last_evaluated_candle_ts = MAX(
-                        COALESCE(closed_at_ts, 0),
-                        COALESCE(entry_filled_at_ts, 0),
-                        created_at_ts
-                    )
-                    WHERE last_evaluated_candle_ts IS NULL;
-                    """
-                )
+                    # Normalize legacy Binance close_ms//1000 timestamps (-1s offset, e.g. 3599 -> 3600, 7199 -> 7200)
+                    # in both SQL columns and payload_json BEFORE backfilling unique keys & checkpoints.
+                    legacy_rows = cursor.execute(
+                        """
+                        SELECT track_id, asset, timeframe, created_at_ts, entry_filled_at_ts,
+                               closed_at_ts, signal_candle_ts, last_evaluated_candle_ts, payload_json
+                        FROM signal_tracks
+                        """
+                    ).fetchall()
+                    for lr in legacy_rows:
+                        a_name = lr["asset"]
+                        tf_name = lr["timeframe"]
+                        n_created = _normalize_legacy_binance_ts(a_name, tf_name, lr["created_at_ts"])
+                        n_filled = _normalize_legacy_binance_ts(a_name, tf_name, lr["entry_filled_at_ts"])
+                        n_closed = _normalize_legacy_binance_ts(a_name, tf_name, lr["closed_at_ts"])
+                        n_sig = _normalize_legacy_binance_ts(a_name, tf_name, lr["signal_candle_ts"])
+                        n_eval = _normalize_legacy_binance_ts(a_name, tf_name, lr["last_evaluated_candle_ts"])
 
-                cursor.execute("""
-                    CREATE UNIQUE INDEX IF NOT EXISTS idx_signal_tracks_unique_candle
-                    ON signal_tracks(asset, timeframe, signal_candle_ts)
-                    WHERE signal_candle_ts IS NOT NULL;
-                """)
-                cash_row = cursor.execute(
-                    "SELECT value FROM tracker_meta WHERE key = 'x5dca_free_cash'"
-                ).fetchone()
-                if cash_row is not None:
-                    self.free_cash = float(cash_row["value"])
-                else:
-                    self.free_cash = float(self._sim_cfg.INITIAL_EQUITY)
+                        payload_changed = False
+                        raw_pj = lr["payload_json"]
+                        try:
+                            pj = json.loads(raw_pj) if raw_pj else {}
+                            if isinstance(pj, dict):
+                                for ts_k in (
+                                    "created_at_ts", "entry_filled_at_ts", "tp1_hit_at_ts",
+                                    "tp2_hit_at_ts", "tp3_hit_at_ts", "sl_hit_at_ts",
+                                    "closed_at_ts", "signal_candle_ts", "last_evaluated_candle_ts",
+                                ):
+                                    if pj.get(ts_k) is not None:
+                                        nv = _normalize_legacy_binance_ts(a_name, tf_name, pj[ts_k])
+                                        if nv != pj[ts_k]:
+                                            pj[ts_k] = nv
+                                            payload_changed = True
+                                if payload_changed:
+                                    raw_pj = json.dumps(pj, ensure_ascii=False)
+                        except Exception:
+                            pass
+
+                        if (
+                            n_created != lr["created_at_ts"]
+                            or n_filled != lr["entry_filled_at_ts"]
+                            or n_closed != lr["closed_at_ts"]
+                            or n_sig != lr["signal_candle_ts"]
+                            or n_eval != lr["last_evaluated_candle_ts"]
+                            or payload_changed
+                        ):
+                            # Avoid unique conflict if normalized signal_candle_ts already exists on another row
+                            if n_sig is not None and n_sig != lr["signal_candle_ts"]:
+                                dup = cursor.execute(
+                                    """
+                                    SELECT 1 FROM signal_tracks
+                                    WHERE asset = ? AND timeframe = ? AND signal_candle_ts = ? AND track_id != ?
+                                    """,
+                                    (a_name, tf_name, n_sig, lr["track_id"]),
+                                ).fetchone()
+                                if dup is not None:
+                                    n_sig = None
+                            cursor.execute(
+                                """
+                                UPDATE signal_tracks
+                                SET created_at_ts = ?,
+                                    entry_filled_at_ts = ?,
+                                    closed_at_ts = ?,
+                                    signal_candle_ts = ?,
+                                    last_evaluated_candle_ts = ?,
+                                    payload_json = ?
+                                WHERE track_id = ?
+                                """,
+                                (n_created, n_filled, n_closed, n_sig, n_eval, raw_pj, lr["track_id"]),
+                            )
+
+                    # Backfill signal_candle_ts for reliable clean legacy rows (deduplicating before unique index)
                     cursor.execute(
-                        "INSERT OR REPLACE INTO tracker_meta(key, value) VALUES ('x5dca_free_cash', ?)",
-                        (repr(self.free_cash),),
+                        """
+                        UPDATE signal_tracks
+                        SET signal_candle_ts = created_at_ts
+                        WHERE signal_candle_ts IS NULL
+                          AND (data_quality IS NULL OR data_quality = 'clean')
+                          AND rowid IN (
+                              SELECT MIN(rowid)
+                              FROM signal_tracks
+                              WHERE (data_quality IS NULL OR data_quality = 'clean')
+                              GROUP BY asset, timeframe, COALESCE(signal_candle_ts, created_at_ts)
+                          )
+                          AND NOT EXISTS (
+                              SELECT 1 FROM signal_tracks s2
+                              WHERE s2.asset = signal_tracks.asset
+                                AND s2.timeframe = signal_tracks.timeframe
+                                AND s2.signal_candle_ts = signal_tracks.created_at_ts
+                          );
+                        """
                     )
-                conn.commit()
+                    # Backfill minimum safe last_evaluated_candle_ts for legacy rows missing checkpoint
+                    cursor.execute(
+                        """
+                        UPDATE signal_tracks
+                        SET last_evaluated_candle_ts = MAX(
+                            COALESCE(closed_at_ts, 0),
+                            COALESCE(entry_filled_at_ts, 0),
+                            created_at_ts
+                        )
+                        WHERE last_evaluated_candle_ts IS NULL;
+                        """
+                    )
+
+                    cursor.execute("""
+                        CREATE UNIQUE INDEX IF NOT EXISTS idx_signal_tracks_unique_candle
+                        ON signal_tracks(asset, timeframe, signal_candle_ts)
+                        WHERE signal_candle_ts IS NOT NULL;
+                    """)
+                    if v2_meta is None:
+                        loaded_free_cash = float(self._sim_cfg.INITIAL_EQUITY)
+                        cursor.execute(
+                            "INSERT OR REPLACE INTO tracker_meta(key, value) VALUES ('x5dca_free_cash', ?)",
+                            (repr(loaded_free_cash),),
+                        )
+                        cursor.execute(
+                            "INSERT OR REPLACE INTO tracker_meta(key, value) VALUES ('x5dca_v2_migration_done', ?)",
+                            (str(int(time.time())),),
+                        )
+                    else:
+                        cash_row = cursor.execute(
+                            "SELECT value FROM tracker_meta WHERE key = 'x5dca_free_cash'"
+                        ).fetchone()
+                        if cash_row is not None:
+                            loaded_free_cash = float(cash_row["value"])
+                        else:
+                            loaded_free_cash = float(self._sim_cfg.INITIAL_EQUITY)
+                            cursor.execute(
+                                "INSERT OR REPLACE INTO tracker_meta(key, value) VALUES ('x5dca_free_cash', ?)",
+                                (repr(loaded_free_cash),),
+                            )
+                    cursor.execute("COMMIT;")
+                    self.free_cash = loaded_free_cash
+                except Exception:
+                    try:
+                        if conn.in_transaction:
+                            cursor.execute("ROLLBACK;")
+                    except Exception:
+                        pass
+                    raise
             logger.info(f"[Tracker] SQLite initialized successfully at {self.db_path} (free_cash={self.free_cash:.4f})")
+            return True
         except Exception as exc:
             logger.error(f"[Tracker] Database initialization failed: {exc}")
+            return False
 
     def mark_historical_tz_suspect(self, cutoff_ts: int) -> int:
         """Explicitly mark XAU/OIL tracks created before cutoff_ts as data_quality='suspect_tz'."""
@@ -2646,7 +2724,7 @@ class SignalOutcomeTracker:
             self._cached_metrics = None
             return updated
 
-    def _load_active_tracks(self) -> None:
+    def _load_active_tracks(self) -> bool:
         """Load pending and open tracks from database into memory upon startup."""
         active_statuses = (
             TrackStatus.PENDING_ENTRY.value,
@@ -2654,6 +2732,7 @@ class SignalOutcomeTracker:
             TrackStatus.PARTIAL_TP1.value,
             TrackStatus.PARTIAL_TP2.value,
         )
+        loaded_tracks: dict[str, SignalTrack] = {}
         try:
             with self._get_connection() as conn:
                 cursor = conn.cursor()
@@ -2796,12 +2875,15 @@ class SignalOutcomeTracker:
                             liquidation_proxy_price=_x5_col_or_payload("liquidation_proxy_price", None),
                         )
                         key = f"{track.asset}_{track.timeframe}"
-                        self._active_tracks[key] = track
+                        loaded_tracks[key] = track
                     except Exception as parse_err:
                         logger.error(f"[Tracker] Error parsing track JSON: {parse_err}")
+            self._active_tracks = loaded_tracks
             logger.info(f"[Tracker] Loaded {len(self._active_tracks)} active tracks from DB.")
+            return True
         except Exception as exc:
             logger.error(f"[Tracker] Failed to load active tracks: {exc}")
+            return False
 
     def quarantine_suspect_tz_track(self, asset: str, timeframe: str, reason: str) -> bool:
         """
@@ -3092,6 +3174,12 @@ class SignalOutcomeTracker:
         """Conditionally create a new SignalTrack if advice passes criteria."""
         self._stream_create_status[(asset, timeframe)] = "skipped"
         self._stream_write_failed[(asset, timeframe)] = False
+        if not self._ensure_initialized():
+            self._stream_create_status[(asset, timeframe)] = "error"
+            self._stream_write_failed[(asset, timeframe)] = True
+            self._last_write_failed = True
+            logger.error(f"[Tracker] Refusing maybe_create_track for [{asset} {timeframe}] while DB initialization is unhealthy.")
+            return None
         is_candidate = self.should_create_track(advice, asset, timeframe)
 
         # [OUTCOME_TRACKER_DEBUG] Prompt 1 / Check 1.6 — diagnostic only.
@@ -3145,6 +3233,9 @@ class SignalOutcomeTracker:
             return None
 
         planned_entry = float(advice.entry_price or advice.entry_zone)
+        if not math.isfinite(planned_entry) or planned_entry <= 0.0:
+            logger.warning(f"[Tracker] Rejecting track with non-positive/non-finite planned_entry={planned_entry} for [{asset} {timeframe}].")
+            return None
         stop_loss = float(advice.stop_loss) if advice.stop_loss is not None else None
         dca_trig = getattr(advice, "dca_trigger_price", None)
         liq_proxy = getattr(advice, "liquidation_proxy_price", None)
@@ -3286,6 +3377,11 @@ class SignalOutcomeTracker:
         touch a pending limit order's planned_entry so delayed MTF advice is applied before advancing.
         """
         self.last_backfill_ok = True
+        if not self._ensure_initialized():
+            self.last_backfill_ok = False
+            self._last_write_failed = True
+            self._stream_write_failed[(asset, timeframe)] = True
+            return []
         stream_key = f"{asset}_{timeframe}"
         if stream_key not in self._active_tracks or not closed_candles:
             return []
@@ -3331,19 +3427,7 @@ class SignalOutcomeTracker:
 
     def _build_track_tp_levels(self, base_price: float, direction: str) -> list[dict]:
         """Build 3-tier TP ladder from X5SimConfig relative to base_price (avg_entry or planned_entry)."""
-        sc = self._sim_cfg
-        is_buy = (direction == "BUY")
-        labels = ("TP1", "TP2", "TP3")
-        levels: list[dict] = []
-        for idx, (delta, pct) in enumerate(zip(sc.TP_TIERS, sc.TP_PCTS)):
-            px = float(base_price) * (1.0 + float(delta)) if is_buy else float(base_price) * (1.0 - float(delta))
-            levels.append({
-                "label": labels[idx] if idx < len(labels) else f"TP{idx + 1}",
-                "price": round(px, 4),
-                "close_pct": float(pct),
-                "margin_profit_pct": round(float(delta) * sc.LEVERAGE * 100.0, 2),
-            })
-        return levels
+        return calc_x5dca_tp_levels(base_price, direction, self._sim_cfg)
 
     def _track_to_x5_position(self, track: SignalTrack) -> X5Position:
         """Convert persisted SignalTrack fields into an X5Position for X5DCASimulator."""
@@ -3420,9 +3504,14 @@ class SignalOutcomeTracker:
     ) -> None:
         """Synchronize X5Position and PositionLedger back onto SignalTrack."""
         if pos.qty > 0:
-            track.avg_entry = float(pos.avg_entry)
-        elif track.avg_entry is None:
-            track.avg_entry = float(pos.entry_price)
+            effective_avg = float(pos.avg_entry)
+        elif pos.last_avg_entry is not None and float(pos.last_avg_entry) > 0.0:
+            effective_avg = float(pos.last_avg_entry)
+        elif track.avg_entry is not None and float(track.avg_entry) > 0.0:
+            effective_avg = float(track.avg_entry)
+        else:
+            effective_avg = float(pos.entry_price)
+        track.avg_entry = effective_avg
 
         track.qty = float(pos.qty)
         track.ladder_base_qty = float(pos.ladder_base_qty)
@@ -3465,12 +3554,14 @@ class SignalOutcomeTracker:
         track.realized_margin_pnl_pct = round(roi_pct, 2)
         track.realized_r = round(net_pnl / pos.ledger.initial_margin, 4) if pos.ledger.initial_margin > 0 else 0.0
 
+        if effective_avg > 0.0:
+            track.tp_levels = self._build_track_tp_levels(effective_avg, track.direction)
+
         if pos.is_open:
             track.dca_trigger_price = (
                 None if (pos.sl_active or not sim.config.ENABLE_X5_DCA) else round(sim.calc_dca_trigger(pos), 4)
             )
             track.liquidation_proxy_price = round(sim.calc_liquidation_proxy(pos), 4)
-            track.tp_levels = self._build_track_tp_levels(pos.avg_entry, track.direction)
         else:
             track.dca_trigger_price = None
             track.liquidation_proxy_price = None
@@ -3492,9 +3583,39 @@ class SignalOutcomeTracker:
         self._last_write_failed = False
         self._stream_write_failed[(asset, timeframe)] = False
 
+        if not self._ensure_initialized():
+            self._last_write_failed = True
+            self._stream_write_failed[(asset, timeframe)] = True
+            logger.error(f"[Tracker] Refusing process_closed_candle for [{asset} {timeframe}] while DB initialization is unhealthy.")
+            return None
+
         enabled_tfs = self.config.get("TRACKER_ENABLED_TIMEFRAMES", ["1h", "4h"])
         if timeframe not in enabled_tfs:
             return None
+
+        # Validate positive finite OHLC before touching checkpoints, marks, or free_cash
+        try:
+            ohlc_vals = (float(candle.open), float(candle.high), float(candle.low), float(candle.close))
+            valid_ohlc = all(math.isfinite(v) and v > 0.0 for v in ohlc_vals)
+        except Exception:
+            valid_ohlc = False
+        if not valid_ohlc:
+            logger.warning(
+                f"[Tracker] Invalid non-positive/non-finite candle OHLC for [{asset} {timeframe}] "
+                f"ts={getattr(candle, 'ts', None)}: O={getattr(candle, 'open', None)} "
+                f"H={getattr(candle, 'high', None)} L={getattr(candle, 'low', None)} C={getattr(candle, 'close', None)}. Skipping without advancing checkpoint."
+            )
+            self._last_write_failed = True
+            self._stream_write_failed[(asset, timeframe)] = True
+            return None
+
+        if int(candle.ts) >= self._latest_mark_ts.get(asset, -1):
+            prev_mark = self._latest_mark_prices.get(asset)
+            new_mark = float(candle.close)
+            self._latest_mark_prices[asset] = new_mark
+            self._latest_mark_ts[asset] = int(candle.ts)
+            if prev_mark is None or abs(prev_mark - new_mark) > 1e-12:
+                self._cached_metrics = None
 
         stream_key = f"{asset}_{timeframe}"
         track = self._active_tracks.get(stream_key)
@@ -3559,6 +3680,17 @@ class SignalOutcomeTracker:
                     actual_entry = max(track.planned_entry, float(candle.open))
 
             if filled:
+                if not math.isfinite(float(actual_entry)) or float(actual_entry) <= 0.0:
+                    track.__dict__.update(prev_state)
+                    track.tp_hit_flags = prev_tp_flags
+                    track.tp_levels = prev_tp_levels
+                    self.free_cash = prev_free_cash
+                    self._last_write_failed = True
+                    self._stream_write_failed[(asset, timeframe)] = True
+                    logger.warning(
+                        f"[Tracker] Invalid fill price {actual_entry} for [{asset} {timeframe}] at ts={int(candle.ts)}; checkpoint preserved."
+                    )
+                    return None
                 sim = X5DCASimulator(self._sim_cfg)
                 sim.free_cash = float(self.free_cash)
                 for other_tr in self._active_tracks.values():
@@ -3658,6 +3790,15 @@ class SignalOutcomeTracker:
             self.free_cash = float(sim.free_cash)
             self._apply_x5_position_to_track(track, pos, sim, int(candle.ts), pre_tp_flags)
 
+            dca_reject_logs = [
+                lg for lg in sim.audit_logs if lg.startswith("DCA_REJECTED_INSUFFICIENT_FUNDS")
+            ]
+            for lg in dca_reject_logs:
+                logger.warning(
+                    f"[Tracker] Track {track.track_id[:8]} [{track.asset} {track.timeframe}] "
+                    f"ts={int(candle.ts)}: {lg} (free_cash={self.free_cash:.4f})"
+                )
+
             if not pos.is_open:
                 track.closed_at_ts = int(candle.ts)
                 if pos.status == X5PositionStatus.CLOSED_TP:
@@ -3680,6 +3821,8 @@ class SignalOutcomeTracker:
                         f"Thanh lý vị thế (Liquidated; refund={track.margin_refund:.4f}, "
                         f"deficit={track.insurance_deficit:.4f}, Net={track.net_pnl_usdt:+.4f} USDT)."
                     )
+                if dca_reject_logs:
+                    track.result_note = f"{track.result_note} | DCA bị từ chối ({dca_reject_logs[-1]})"
                 return _commit_or_rollback(finish=True, persist_free_cash=True)
 
             if pos.tp_hit_flags[1]:
@@ -3692,6 +3835,8 @@ class SignalOutcomeTracker:
             notes: list[str] = []
             if pos.dca_count > pre_dca_count:
                 notes.append(f"DCA #{pos.dca_count} (avg={pos.avg_entry:.4f})")
+            if dca_reject_logs:
+                notes.append(f"DCA bị từ chối do thiếu vốn ({dca_reject_logs[-1]}, free_cash={self.free_cash:.4f})")
             if pos.sl_active and not pre_sl_active:
                 notes.append(f"TP1 kích hoạt Breakeven SL @ {pos.sl_price:.4f}")
             elif pos.tp_hit_flags[1] and not pre_tp_flags[1]:
@@ -3769,6 +3914,15 @@ class SignalOutcomeTracker:
         Defaults to data_quality='clean' only. Separates pending_expired_count from closed_count.
         """
         now = time.time()
+        effective_marks: dict[str, float] = {
+            k: float(v) for k, v in self._latest_mark_prices.items() if math.isfinite(float(v)) and float(v) > 0.0
+        }
+        if mark_prices:
+            for mk_k, mk_v in mark_prices.items():
+                if mk_v is not None and math.isfinite(float(mk_v)) and float(mk_v) > 0.0:
+                    effective_marks[str(mk_k).strip().upper()] = float(mk_v)
+        marks_key = tuple(sorted((k, round(v, 8)) for k, v in effective_marks.items()))
+
         is_default = (
             asset == "ALL"
             and timeframe == "ALL"
@@ -3776,7 +3930,12 @@ class SignalOutcomeTracker:
             and not include_suspect
             and mark_prices is None
         )
-        if is_default and self._cached_metrics and (now - self._cached_metrics_ts) < 900:
+        if (
+            is_default
+            and self._cached_metrics
+            and self._cached_metrics_key == marks_key
+            and (now - self._cached_metrics_ts) < 900
+        ):
             return self._cached_metrics
 
         try:
@@ -3800,12 +3959,6 @@ class SignalOutcomeTracker:
                 cursor.execute(query, params)
                 rows = cursor.fetchall()
 
-                cash_row = cursor.execute(
-                    "SELECT value FROM tracker_meta WHERE key = 'x5dca_free_cash'"
-                ).fetchone()
-                db_free_cash = float(cash_row["value"]) if cash_row is not None else float(self.free_cash)
-
-                total_tracks = len(rows)
                 open_statuses = (
                     TrackStatus.OPEN.value,
                     TrackStatus.PARTIAL_TP1.value,
@@ -3817,8 +3970,44 @@ class SignalOutcomeTracker:
                     "closed_tp",
                     TrackStatus.CLOSED_SL.value,
                     TrackStatus.LIQUIDATED.value,
-                    TrackStatus.EXPIRED.value,
                 )
+
+                cash_row = cursor.execute(
+                    "SELECT value FROM tracker_meta WHERE key = 'x5dca_free_cash'"
+                ).fetchone()
+                db_free_cash = float(cash_row["value"]) if cash_row is not None else float(self.free_cash)
+
+                # Invariant 2: Account wallet fields (locked_margin, unrealized_pnl, total_equity)
+                # MUST come from ALL open positions in the same SQLite snapshot regardless of trade filters.
+                wallet_open_rows = cursor.execute(
+                    f"""
+                    SELECT asset, direction, actual_entry, avg_entry, qty, margin_balance, payload_json
+                    FROM signal_tracks
+                    WHERE status IN ({','.join(['?']*len(open_statuses))})
+                    """,
+                    open_statuses,
+                ).fetchall()
+                portfolio_locked_margin = 0.0
+                portfolio_unrealized_pnl = 0.0
+                for wr in wallet_open_rows:
+                    w_keys = wr.keys()
+                    w_payload = {}
+                    try:
+                        w_payload = json.loads(wr["payload_json"]) if wr["payload_json"] else {}
+                    except Exception:
+                        pass
+                    m_bal = float(wr["margin_balance"] if ("margin_balance" in w_keys and wr["margin_balance"] is not None) else w_payload.get("margin_balance", 0.0) or 0.0)
+                    q_val = float(wr["qty"] if ("qty" in w_keys and wr["qty"] is not None) else w_payload.get("qty", 0.0) or 0.0)
+                    avg_e = float(wr["avg_entry"] if ("avg_entry" in w_keys and wr["avg_entry"] is not None) else w_payload.get("avg_entry", wr["actual_entry"] or 0.0) or 0.0)
+                    portfolio_locked_margin += m_bal
+                    if q_val > 0.0 and avg_e > 0.0:
+                        mp = effective_marks.get(str(wr["asset"]).upper(), avg_e)
+                        if wr["direction"] == "BUY":
+                            portfolio_unrealized_pnl += q_val * (float(mp) - avg_e)
+                        else:
+                            portfolio_unrealized_pnl += q_val * (avg_e - float(mp))
+
+                total_tracks = len(rows)
 
                 active_count = 0
                 pending_count = 0
@@ -3830,6 +4019,7 @@ class SignalOutcomeTracker:
                 breakeven_count = 0
                 expired_count = 0
                 pending_expired_count = 0
+                filled_expired_count = 0
                 invalidated_count = 0
                 ambiguous_count = 0
                 liquidated_count = 0
@@ -3841,8 +4031,6 @@ class SignalOutcomeTracker:
                 total_fees_paid = 0.0
                 sum_roi_margin_pct = 0.0
 
-                locked_margin = 0.0
-                unrealized_pnl = 0.0
                 dca_triggered_trades = 0
                 total_dca_count = 0
                 tp1_breakeven_sl_count = 0
@@ -3901,33 +4089,25 @@ class SignalOutcomeTracker:
                             pending_count += 1
                         else:
                             open_count += 1
-                            m_bal = float(_r_or_p("margin_balance", 0.0) or 0.0)
-                            q_val = float(_r_or_p("qty", 0.0) or 0.0)
-                            avg_e = float(_r_or_p("avg_entry", actual_entry or 0.0) or 0.0)
-                            locked_margin += m_bal
-                            if q_val > 0.0 and avg_e > 0.0:
-                                mp = (mark_prices or {}).get(r["asset"], avg_e)
-                                if r["direction"] == "BUY":
-                                    unrealized_pnl += q_val * (float(mp) - avg_e)
-                                else:
-                                    unrealized_pnl += q_val * (avg_e - float(mp))
 
                     if actual_entry is not None:
                         filled_tracks += 1
                         total_fees_paid += row_fees
+                        total_net_pnl_usdt += row_net_pnl
                         total_dca_count += row_dca_cnt
                         if row_dca_cnt > 0:
                             dca_triggered_trades += 1
 
-                    # Separate unfilled pending-expired tracks from closed_count denominator
+                    # Separate pending_expired, filled_expired (fixture closes), and ambiguous from terminal closed_count (R5)
                     if st == TrackStatus.EXPIRED.value and actual_entry is None:
                         pending_expired_count += 1
+                        expired_count += 1
+                    elif st == TrackStatus.EXPIRED.value and actual_entry is not None:
+                        filled_expired_count += 1
                         expired_count += 1
                     elif st == TrackStatus.INVALIDATED.value:
                         invalidated_count += 1
                     elif actual_entry is not None and st in closed_terminal_statuses:
-                        if st == TrackStatus.EXPIRED.value:
-                            expired_count += 1
                         if st == TrackStatus.LIQUIDATED.value:
                             liquidated_count += 1
                         if st == TrackStatus.CLOSED_SL.value and (row_sl_active or payload.get("tp1_hit_at_ts")):
@@ -3936,7 +4116,6 @@ class SignalOutcomeTracker:
                         non_ambiguous_closed_count += 1
                         closed_count += 1
                         total_realized_r += rr
-                        total_net_pnl_usdt += row_net_pnl
                         sum_roi_margin_pct += row_roi
 
                         win_metric = row_net_pnl if abs(row_net_pnl) > 1e-12 else rr
@@ -3966,7 +4145,6 @@ class SignalOutcomeTracker:
 
                     elif actual_entry is not None and st == TrackStatus.AMBIGUOUS.value:
                         ambiguous_count += 1
-                        closed_count += 1
                         raw_c = r["conservative_r"] if "conservative_r" in r_keys and r["conservative_r"] is not None else payload.get("conservative_r")
                         raw_o = r["optimistic_r"] if "optimistic_r" in r_keys and r["optimistic_r"] is not None else payload.get("optimistic_r")
                         if raw_c is not None and raw_o is not None:
@@ -3995,14 +4173,15 @@ class SignalOutcomeTracker:
                 profit_factor = round(sum_win_r / sum_loss_r, 2) if sum_loss_r > 0 else None
                 expectancy_r = round(total_realized_r / non_ambiguous_closed_count, 2) if non_ambiguous_closed_count > 0 else 0.0
                 avg_roi_margin_pct = round(sum_roi_margin_pct / non_ambiguous_closed_count, 2) if non_ambiguous_closed_count > 0 else 0.0
-                total_equity = db_free_cash + locked_margin + unrealized_pnl
+                total_equity = db_free_cash + portfolio_locked_margin + portfolio_unrealized_pnl
 
                 bounds_sample_count = non_ambiguous_closed_count + bounds_ambiguous_count
                 conservative_win_rate = round(((win_count + cons_amb_wins) / bounds_sample_count * 100.0), 1) if bounds_sample_count > 0 else 0.0
                 conservative_expectancy_r = round((total_realized_r + cons_amb_r) / bounds_sample_count, 2) if bounds_sample_count > 0 else 0.0
                 optimistic_win_rate = round(((win_count + opt_amb_wins) / bounds_sample_count * 100.0), 1) if bounds_sample_count > 0 else 0.0
                 optimistic_expectancy_r = round((total_realized_r + opt_amb_r) / bounds_sample_count, 2) if bounds_sample_count > 0 else 0.0
-                ambiguous_rate_pct = round((ambiguous_count / closed_count * 100.0), 1) if closed_count > 0 else 0.0
+                ambig_denom = closed_count + ambiguous_count
+                ambiguous_rate_pct = round((ambiguous_count / ambig_denom * 100.0), 1) if ambig_denom > 0 else 0.0
 
                 warning = None
                 if closed_count < 30:
@@ -4022,6 +4201,7 @@ class SignalOutcomeTracker:
                     "breakeven_count": breakeven_count,
                     "expired_count": expired_count,
                     "pending_expired_count": pending_expired_count,
+                    "filled_expired_count": filled_expired_count,
                     "invalidated_count": invalidated_count,
                     "ambiguous_count": ambiguous_count,
                     "ambiguous_rate_pct": ambiguous_rate_pct,
@@ -4045,7 +4225,8 @@ class SignalOutcomeTracker:
                     "max_drawdown_r": round(max_drawdown, 2),
                     "equity_curve_r": equity_curve[-500:],
                     "free_cash": round(db_free_cash, 4),
-                    "locked_margin": round(locked_margin, 4),
+                    "locked_margin": round(portfolio_locked_margin, 4),
+                    "unrealized_pnl": round(portfolio_unrealized_pnl, 4),
                     "total_equity": round(total_equity, 4),
                     "net_pnl_usdt": round(total_net_pnl_usdt, 4),
                     "total_fees_paid": round(total_fees_paid, 4),
@@ -4058,6 +4239,7 @@ class SignalOutcomeTracker:
 
                 if is_default:
                     self._cached_metrics = metrics
+                    self._cached_metrics_key = marks_key
                     self._cached_metrics_ts = now
 
                 return metrics
@@ -4065,7 +4247,7 @@ class SignalOutcomeTracker:
             logger.error(f"[Tracker] Error calculating metrics: {exc}")
             return {
                 "total_tracks": 0, "active_tracks": 0, "closed_count": 0,
-                "win_count": 0, "loss_count": 0, "pending_expired_count": 0,
+                "win_count": 0, "loss_count": 0, "pending_expired_count": 0, "filled_expired_count": 0,
                 "ambiguous_count": 0, "ambiguous_rate_pct": 0.0,
                 "liquidated_count": 0,
                 "entry_fill_rate_pct": 0.0,
@@ -4074,7 +4256,7 @@ class SignalOutcomeTracker:
                 "optimistic_win_rate": 0.0, "optimistic_expectancy_r": 0.0,
                 "profit_factor": None, "expectancy_r": 0.0,
                 "total_r": 0.0, "max_drawdown_r": 0.0, "equity_curve_r": [],
-                "free_cash": round(float(self.free_cash), 4), "locked_margin": 0.0,
+                "free_cash": round(float(self.free_cash), 4), "locked_margin": 0.0, "unrealized_pnl": 0.0,
                 "total_equity": round(float(self.free_cash), 4),
                 "net_pnl_usdt": 0.0, "total_fees_paid": 0.0, "avg_roi_margin_pct": 0.0,
                 "dca_triggered_trades": 0, "total_dca_count": 0, "tp1_breakeven_sl_count": 0,
@@ -4138,9 +4320,9 @@ class SignalOutcomeTracker:
             logger.error(f"[Tracker] Error retrieving recent tracks: {exc}")
             return []
 
-    def get_summary(self) -> dict:
+    def get_summary(self, mark_prices: Optional[dict[str, float]] = None) -> dict:
         """Lightweight summary to embed inside /api/snapshot without extra query overhead."""
-        m = self.get_metrics("ALL", "ALL", "ALL")
+        m = self.get_metrics("ALL", "ALL", "ALL", mark_prices=mark_prices)
         return {
             "active_tracks": m.get("active_tracks", 0),
             "closed_count": m.get("closed_count", 0),
@@ -4150,6 +4332,7 @@ class SignalOutcomeTracker:
             "win_rate": m.get("win_rate", 0.0),
             "free_cash": m.get("free_cash", 0.0),
             "locked_margin": m.get("locked_margin", 0.0),
+            "unrealized_pnl": m.get("unrealized_pnl", 0.0),
             "total_equity": m.get("total_equity", 0.0),
             "net_pnl_usdt": m.get("net_pnl_usdt", 0.0),
             "liquidated_count": m.get("liquidated_count", 0),
@@ -4618,6 +4801,142 @@ class DiscordNotifier:
             await self._session.close()
 
 
+def _simulate_fixed_atr_geometry_entry(
+    candles_utc: list[Candle],
+    sig_idx: int,
+    spec: dict,
+    sl_mult: float,
+    tp1_mult: float,
+    tp2_mult: float,
+    pct1: float,
+    pct2: float,
+    timeframe: str = "1h",
+) -> Optional[dict]:
+    """
+    Isolated Q1 fixed-ATR evaluator for legacy comparison baselines in compare_tp_sl_geometries().
+    Evaluates strict SL/TP1/TP2 distances, gap fills, same-bar ambiguity bounds, and fixture-end close.
+    """
+    direction = spec["direction"]
+    entry_type = spec.get("entry_type", "now")
+    planned = float(spec["planned_entry"])
+    atr_val = float(spec["atr"])
+    pending_limit = int(CONFIG.get("TRACK_PENDING_EXPIRY_CANDLES", {}).get(timeframe, 5))
+
+    pending_bars = 0
+    filled_entry: Optional[float] = None
+    entry_bar_ts: Optional[int] = None
+    start_fut_idx = sig_idx + 1
+
+    # Step 1: Resolve entry fill
+    eval_start_idx = start_fut_idx
+    for idx in range(start_fut_idx, len(candles_utc)):
+        c = candles_utc[idx]
+        pending_bars += 1
+        if entry_type == "now":
+            filled_entry = float(c.open)
+            entry_bar_ts = int(c.ts)
+            eval_start_idx = idx + 1  # entry-bar suppression
+            break
+        elif entry_type == "wait_pullback":
+            if direction == "BUY" and float(c.low) <= planned:
+                filled_entry = min(planned, float(c.open))
+                entry_bar_ts = int(c.ts)
+                eval_start_idx = idx + 1
+                break
+            elif direction == "SELL" and float(c.high) >= planned:
+                filled_entry = max(planned, float(c.open))
+                entry_bar_ts = int(c.ts)
+                eval_start_idx = idx + 1
+                break
+        if pending_bars >= pending_limit:
+            return {"status": TrackStatus.EXPIRED.value, "filled": False, "realized_r": 0.0, "conservative_r": None, "optimistic_r": None}
+
+    if filled_entry is None:
+        return {"status": TrackStatus.EXPIRED.value, "filled": False, "realized_r": 0.0, "conservative_r": None, "optimistic_r": None}
+
+    risk = max(sl_mult * atr_val, 1e-12)
+    if direction == "BUY":
+        sl_p = filled_entry - sl_mult * atr_val
+        tp1_p = filled_entry + tp1_mult * atr_val
+        tp2_p = filled_entry + tp2_mult * atr_val
+    else:
+        sl_p = filled_entry + sl_mult * atr_val
+        tp1_p = filled_entry - tp1_mult * atr_val
+        tp2_p = filled_entry - tp2_mult * atr_val
+
+    tp1_hit = False
+    remaining = 1.0
+    realized_r = 0.0
+    norm_pct1 = pct1 / (pct1 + pct2) if (pct1 + pct2) > 0 else 0.5
+    norm_pct2 = 1.0 - norm_pct1
+
+    for idx in range(eval_start_idx, len(candles_utc)):
+        c = candles_utc[idx]
+        if int(c.ts) == entry_bar_ts:
+            continue
+        o, h, l = float(c.open), float(c.high), float(c.low)
+        is_buy = (direction == "BUY")
+
+        sl_gap = (o <= sl_p) if is_buy else (o >= sl_p)
+        tp1_gap = (not tp1_hit) and ((o >= tp1_p) if is_buy else (o <= tp1_p))
+        tp2_gap = (o >= tp2_p) if is_buy else (o <= tp2_p)
+
+        if sl_gap:
+            sl_exit_r = ((o - filled_entry) / risk) if is_buy else ((filled_entry - o) / risk)
+            realized_r += remaining * sl_exit_r
+            return {"status": TrackStatus.CLOSED_SL.value, "filled": True, "realized_r": realized_r, "conservative_r": None, "optimistic_r": None}
+        if tp2_gap:
+            if not tp1_hit:
+                tp1_r = ((o - filled_entry) / risk) if is_buy else ((filled_entry - o) / risk)
+                realized_r += norm_pct1 * tp1_r
+                remaining -= norm_pct1
+            tp2_r = ((o - filled_entry) / risk) if is_buy else ((filled_entry - o) / risk)
+            realized_r += remaining * tp2_r
+            return {"status": TrackStatus.CLOSED_TP3.value, "filled": True, "realized_r": realized_r, "conservative_r": None, "optimistic_r": None}
+        if tp1_gap and not tp1_hit:
+            tp1_r = ((o - filled_entry) / risk) if is_buy else ((filled_entry - o) / risk)
+            realized_r += norm_pct1 * tp1_r
+            remaining -= norm_pct1
+            tp1_hit = True
+
+        sl_touch = (l <= sl_p) if is_buy else (h >= sl_p)
+        tp1_touch = (not tp1_hit) and ((h >= tp1_p) if is_buy else (l <= tp1_p))
+        tp2_touch = (h >= tp2_p) if is_buy else (l <= tp2_p)
+
+        if sl_touch and (tp1_touch or tp2_touch):
+            cons_r = realized_r + remaining * (-1.0)
+            if not tp1_hit and tp2_touch:
+                opt_r = realized_r + norm_pct1 * (tp1_mult / sl_mult) + norm_pct2 * (tp2_mult / sl_mult)
+            elif not tp1_hit and tp1_touch:
+                opt_r = realized_r + norm_pct1 * (tp1_mult / sl_mult) + (remaining - norm_pct1) * (-1.0)
+            else:
+                opt_r = realized_r + remaining * (tp2_mult / sl_mult)
+            return {
+                "status": TrackStatus.AMBIGUOUS.value,
+                "filled": True,
+                "realized_r": 0.0,
+                "conservative_r": round(cons_r, 4),
+                "optimistic_r": round(opt_r, 4),
+            }
+
+        if sl_touch:
+            realized_r += remaining * (-1.0)
+            return {"status": TrackStatus.CLOSED_SL.value, "filled": True, "realized_r": realized_r, "conservative_r": None, "optimistic_r": None}
+        if tp1_touch and not tp1_hit:
+            realized_r += norm_pct1 * (tp1_mult / sl_mult)
+            remaining = max(0.0, remaining - norm_pct1)
+            tp1_hit = True
+        if tp2_touch:
+            realized_r += remaining * (tp2_mult / sl_mult)
+            return {"status": TrackStatus.CLOSED_TP3.value, "filled": True, "realized_r": realized_r, "conservative_r": None, "optimistic_r": None}
+
+    # End-of-fixture mark-to-market close (tracked separately from terminal closed_count)
+    final_close = float(candles_utc[-1].close) if candles_utc else filled_entry
+    mtm_r = ((final_close - filled_entry) / risk) if direction == "BUY" else ((filled_entry - final_close) / risk)
+    realized_r += remaining * mtm_r
+    return {"status": TrackStatus.EXPIRED.value, "filled": True, "realized_r": round(realized_r, 4), "conservative_r": None, "optimistic_r": None}
+
+
 def compare_tp_sl_geometries(
     candles_utc: list[Candle],
     entries: list[dict],
@@ -4627,18 +4946,11 @@ def compare_tp_sl_geometries(
 ) -> dict[str, dict]:
     """
     Q1: Fair comparison of TP/SL geometries using identical UTC closed-candle fixtures,
-    identical Gói 3 fill/gap/expiry/ambiguous policies, and identical closed_count denominator.
+    identical fill/gap/expiry/ambiguous policies, and separated terminal vs fixture-MTM counters.
 
-    Each entry in `entries` specifies:
-      - candle_index (int): index in candles_utc where signal closed
-      - direction ("BUY" | "SELL")
-      - entry_type ("now" | "wait_pullback")
-      - planned_entry (float)
-      - atr (float)
-    Each geometry in `geometries` specifies:
-      - name (str), sl_atr (float), tp1_atr (float), tp2_atr (float),
-        optional tp1_close_pct (float, default 0.5), tp2_close_pct (float, default 0.5),
-        or mode='live_decide' (supports entry_type='now' only; raises ValueError for pullback fixtures).
+    Each geometry supports either:
+      - mode='live_decide': evaluates actual ConfluenceDecisionEngine + X5DCASimulator lifecycle (entry_type='now' only)
+      - mode='fixed_atr' (default): evaluates specified sl_atr/tp1_atr/tp2_atr ratios distinctly
     """
     if geometries is None:
         geometries = [
@@ -4659,12 +4971,96 @@ def compare_tp_sl_geometries(
         pct2 = float(geom.get("tp2_close_pct", 1.0 - pct1))
         per_signal_records[name] = {}
 
+        if mode != "live_decide":
+            # Evaluate per-geometry ATR rules faithfully without mutating production X5-DCA tracker defaults
+            closed_cnt = 0
+            raw_cnt = 0
+            pending_exp_cnt = 0
+            fixture_exp_cnt = 0
+            ambig_cnt = 0
+            bounds_ambig_cnt = 0
+            win_cnt = 0
+            sum_win_r = 0.0
+            sum_loss_r = 0.0
+            total_r = 0.0
+            cons_amb_r = 0.0
+            cons_amb_wins = 0
+            opt_amb_r = 0.0
+            opt_amb_wins = 0
+
+            for idx, spec in enumerate(entries):
+                c_idx = int(spec["candle_index"])
+                if c_idx < 0 or c_idx >= len(candles_utc):
+                    continue
+                outcome = _simulate_fixed_atr_geometry_entry(
+                    candles_utc, c_idx, spec, sl_mult, tp1_mult, tp2_mult, pct1, pct2, timeframe=timeframe
+                )
+                if not outcome or not outcome["filled"]:
+                    pending_exp_cnt += 1
+                    continue
+                st = outcome["status"]
+                rr = float(outcome["realized_r"])
+                per_signal_records[name][idx] = (st, rr)
+                if st == TrackStatus.AMBIGUOUS.value:
+                    ambig_cnt += 1
+                    if outcome["conservative_r"] is not None and outcome["optimistic_r"] is not None:
+                        bounds_ambig_cnt += 1
+                        cr = float(outcome["conservative_r"])
+                        or_ = float(outcome["optimistic_r"])
+                        cons_amb_r += cr
+                        if cr > 0:
+                            cons_amb_wins += 1
+                        opt_amb_r += or_
+                        if or_ > 0:
+                            opt_amb_wins += 1
+                    continue
+                if st == TrackStatus.EXPIRED.value:
+                    fixture_exp_cnt += 1
+                    continue
+                closed_cnt += 1
+                raw_cnt += 1
+                total_r += rr
+                if rr > 0:
+                    win_cnt += 1
+                    sum_win_r += rr
+                elif rr < 0:
+                    sum_loss_r += abs(rr)
+
+            bounds_cnt = raw_cnt + bounds_ambig_cnt
+            raw_wr = round((win_cnt / raw_cnt * 100.0), 1) if raw_cnt > 0 else 0.0
+            raw_exp = round(total_r / raw_cnt, 2) if raw_cnt > 0 else 0.0
+            cons_wr = round(((win_cnt + cons_amb_wins) / bounds_cnt * 100.0), 1) if bounds_cnt > 0 else 0.0
+            cons_exp = round((total_r + cons_amb_r) / bounds_cnt, 2) if bounds_cnt > 0 else 0.0
+            opt_wr = round(((win_cnt + opt_amb_wins) / bounds_cnt * 100.0), 1) if bounds_cnt > 0 else 0.0
+            opt_exp = round((total_r + opt_amb_r) / bounds_cnt, 2) if bounds_cnt > 0 else 0.0
+            pf = round(sum_win_r / sum_loss_r, 2) if sum_loss_r > 0 else None
+            amb_denom = closed_cnt + ambig_cnt
+            results[name] = {
+                "geometry": geom,
+                "closed_count": closed_cnt,
+                "fixture_expired_count": fixture_exp_cnt,
+                "evaluated_sample_count": closed_cnt + fixture_exp_cnt,
+                "raw_sample_count": raw_cnt,
+                "bounds_sample_count": bounds_cnt,
+                "pending_expired_count": pending_exp_cnt,
+                "ambiguous_count": ambig_cnt,
+                "ambiguous_rate_pct": round((ambig_cnt / amb_denom * 100.0), 1) if amb_denom > 0 else 0.0,
+                "raw_win_rate": raw_wr,
+                "raw_expectancy_r": raw_exp,
+                "conservative_win_rate": cons_wr,
+                "conservative_expectancy_r": cons_exp,
+                "optimistic_win_rate": opt_wr,
+                "optimistic_expectancy_r": opt_exp,
+                "profit_factor": pf,
+            }
+            continue
+
         with tempfile.TemporaryDirectory() as tmp_dir:
             db_path = os.path.join(tmp_dir, f"q1_{name}.db")
             cfg = dict(CONFIG)
             cfg["TRACKER_DEFAULT_LEVERAGE"] = leverage
             tracker = SignalOutcomeTracker(db_path=db_path, config=cfg)
-            cde_live = ConfluenceDecisionEngine(cfg) if mode == "live_decide" else None
+            cde_live = ConfluenceDecisionEngine(cfg)
 
             for idx, spec in enumerate(entries):
                 c_idx = int(spec["candle_index"])
@@ -4675,57 +5071,31 @@ def compare_tp_sl_geometries(
                 planned = float(spec["planned_entry"])
                 atr_val = float(spec["atr"])
                 sim_asset = f"SIM_{idx}"
-                if cde_live is not None:
-                    req_entry_type = spec.get("entry_type", "now")
-                    if req_entry_type != "now":
-                        raise ValueError(
-                            f"compare_tp_sl_geometries mode='live_decide' only supports entry_type='now', got {req_entry_type!r}."
-                        )
-                    snap = {
-                        "asset": sim_asset,
-                        "timeframe": timeframe,
-                        "ts": int(sig_candle.ts),
-                        "close": planned,
-                        "ema_fast": planned + 2.0 if direction == "BUY" else planned - 2.0,
-                        "ema_slow": planned - 1.0 if direction == "BUY" else planned + 1.0,
-                        "rsi": 55.0 if direction == "BUY" else 45.0,
-                        "atr": atr_val,
-                        "atr_ma": atr_val,
-                        "bb_upper": planned + 3.0 * atr_val,
-                        "bb_lower": planned - 2.0 * atr_val if direction == "BUY" else planned - 3.0 * atr_val,
-                        "recent_candles": candles_utc[: c_idx + 1],
-                    }
-                    other_snap = {
-                        "ema_fast": snap["ema_fast"],
-                        "ema_slow": snap["ema_slow"],
-                        "atr": atr_val,
-                    }
-                    adv = cde_live.decide(sim_asset, timeframe, snap, other_tf_snapshot=other_snap, recent_signals=[])
-                else:
-                    if direction == "BUY":
-                        sl_p = planned - sl_mult * atr_val
-                        tp1_p = planned + tp1_mult * atr_val
-                        tp2_p = planned + tp2_mult * atr_val
-                    else:
-                        sl_p = planned + sl_mult * atr_val
-                        tp1_p = planned - tp1_mult * atr_val
-                        tp2_p = planned - tp2_mult * atr_val
-
-                    adv = TradeAdvice(
-                        action=direction,
-                        confidence="Cao",
-                        confidence_score=4,
-                        entry_type=spec.get("entry_type", "now"),
-                        entry_price=planned if spec.get("entry_type", "now") == "now" else None,
-                        entry_zone=planned if spec.get("entry_type", "now") == "wait_pullback" else None,
-                        stop_loss=sl_p,
-                        take_profit_1=tp1_p,
-                        take_profit_2=tp2_p,
-                        tp_levels=[
-                            {"label": "TP1", "price": tp1_p, "close_pct": pct1, "margin_profit_pct": 5.0},
-                            {"label": "TP2", "price": tp2_p, "close_pct": pct2, "margin_profit_pct": 10.0},
-                        ],
+                req_entry_type = spec.get("entry_type", "now")
+                if req_entry_type != "now":
+                    raise ValueError(
+                        f"compare_tp_sl_geometries mode='live_decide' only supports entry_type='now', got {req_entry_type!r}."
                     )
+                snap = {
+                    "asset": sim_asset,
+                    "timeframe": timeframe,
+                    "ts": int(sig_candle.ts),
+                    "close": planned,
+                    "ema_fast": planned + 2.0 if direction == "BUY" else planned - 2.0,
+                    "ema_slow": planned - 1.0 if direction == "BUY" else planned + 1.0,
+                    "rsi": 55.0 if direction == "BUY" else 45.0,
+                    "atr": atr_val,
+                    "atr_ma": atr_val,
+                    "bb_upper": planned + 3.0 * atr_val,
+                    "bb_lower": planned - 2.0 * atr_val if direction == "BUY" else planned - 3.0 * atr_val,
+                    "recent_candles": candles_utc[: c_idx + 1],
+                }
+                other_snap = {
+                    "ema_fast": snap["ema_fast"],
+                    "ema_slow": snap["ema_slow"],
+                    "atr": atr_val,
+                }
+                adv = cde_live.decide(sim_asset, timeframe, snap, other_tf_snapshot=other_snap, recent_signals=[])
                 # Use unique synthetic asset tag per signal so overlapping entries evaluate independently
                 tr = tracker.maybe_create_track(sim_asset, timeframe, adv, candle_ts=int(sig_candle.ts))
                 if not tr:
@@ -4735,7 +5105,7 @@ def compare_tp_sl_geometries(
                         break
                     tracker.process_closed_candle(sim_asset, timeframe, fut_c)
 
-                # Uniform end-of-fixture mark-to-market close so all geometries share identical closed_count
+                # Uniform end-of-fixture mark-to-market close tracked cleanly as filled fixture expiry
                 rem_track = tracker._active_tracks.get(f"{sim_asset}_{timeframe}")
                 if rem_track is not None and rem_track.actual_entry is not None and candles_utc:
                     final_c = candles_utc[-1]
@@ -4761,6 +5131,8 @@ def compare_tp_sl_geometries(
             results[name] = {
                 "geometry": geom,
                 "closed_count": summary["closed_count"],
+                "fixture_expired_count": summary.get("filled_expired_count", 0),
+                "evaluated_sample_count": summary["closed_count"] + summary.get("filled_expired_count", 0),
                 "raw_sample_count": summary["raw_sample_count"],
                 "bounds_sample_count": summary["bounds_sample_count"],
                 "pending_expired_count": summary["pending_expired_count"],
@@ -7994,7 +8366,8 @@ class DashboardServer:
                 advice_payload[a][tf] = adv_dict
 
         tracker = getattr(self._orchestrator, "outcome_tracker", None)
-        tracker_summary = tracker.get_summary() if tracker else None
+        mark_prices = self._collect_latest_mark_prices()
+        tracker_summary = tracker.get_summary(mark_prices=mark_prices) if tracker else None
 
         data = {
             "status": "online",
@@ -8021,6 +8394,34 @@ class DashboardServer:
                     data[a][tf]["advice"] = advice_payload.get(a, {}).get(tf)
         return web.json_response(data)
 
+    def _collect_latest_mark_prices(self) -> dict[str, float]:
+        """Collect latest valid close prices per asset from orchestrator buffers/indicators."""
+        marks: dict[str, float] = {}
+        best_ts: dict[str, int] = {}
+        bufs_by_asset = getattr(self._orchestrator, "_bufs", {}) or {}
+        for a_name, tf_map in bufs_by_asset.items():
+            for buf in (tf_map or {}).values():
+                latest_c = getattr(buf, "latest", None)
+                if latest_c is not None and math.isfinite(float(latest_c.close)) and float(latest_c.close) > 0.0:
+                    c_ts = int(getattr(latest_c, "ts", 0) or 0)
+                    key = str(a_name).upper()
+                    if c_ts >= best_ts.get(key, -1):
+                        best_ts[key] = c_ts
+                        marks[key] = float(latest_c.close)
+        inds_by_asset = getattr(self._orchestrator, "_latest_indicators", {}) or {}
+        for a_name, tf_map in inds_by_asset.items():
+            for ind in (tf_map or {}).values():
+                if not isinstance(ind, dict):
+                    continue
+                px = ind.get("close")
+                if px is not None and math.isfinite(float(px)) and float(px) > 0.0:
+                    c_ts = int(ind.get("ts") or 0)
+                    key = str(a_name).upper()
+                    if c_ts >= best_ts.get(key, -1):
+                        best_ts[key] = c_ts
+                        marks[key] = float(px)
+        return marks
+
     async def handle_performance(self, request: web.Request) -> web.Response:
         """
         Paper-tracking / Forward-testing performance analytics endpoint.
@@ -8042,7 +8443,12 @@ class DashboardServer:
         except ValueError:
             limit = 20
 
-        metrics = tracker.get_metrics(asset=asset, timeframe=tf, confidence=confidence)
+        metrics = tracker.get_metrics(
+            asset=asset,
+            timeframe=tf,
+            confidence=confidence,
+            mark_prices=self._collect_latest_mark_prices(),
+        )
         recent_tracks = tracker.get_recent_tracks(asset=asset, timeframe=tf, confidence=confidence, limit=limit)
 
         data = {
@@ -8756,240 +9162,329 @@ class IndicatorOrchestrator:
         synced_staged: dict[str, list[Candle]],
         prev_cps: dict[str, int],
     ) -> None:
+        """Single-asset wrapper delegating to the chronological portfolio replay helper."""
+        self._replay_synced_and_backfill_portfolio(
+            [(asset, asset_tfs, raw_staged, synced_staged, prev_cps)]
+        )
+
+    def _replay_synced_and_backfill_portfolio(
+        self,
+        asset_specs: list[tuple[str, list[str], dict[str, list[Candle]], dict[str, list[Candle]], dict[str, int]]],
+    ) -> None:
         """
-        Shared D1/D2/D4 catch-up pipeline for startup (_init_buffers) and hot-reload (reload_asset_buffers):
-        1. Replays all unprocessed synchronized bars chronologically by ascending close timestamp across the
-           asset's timeframes (updating indicators, RuleEngine with dispatch_alerts=False, MTF advice,
-           process_closed_candle, maybe_create_track, and stream checkpoints identically to live polling).
-        2. Evaluates any remaining unsynced tail candles for active tracks, deferring before any unsynced
-           candle that does not touch a pending limit order so late MTF advice runs before later bars fill.
+        Shared chronological catch-up pipeline across one or many portfolio assets (startup & reload):
+        1. Prepares per-asset replay bars and prefix buffers using exact per-asset MTF rules.
+        2. Merges all unprocessed synchronized bars by ascending close timestamp across the portfolio.
+           At identical close timestamps, processes open-position exits/lifecycles before pending entry fills
+           in canonical (asset_rank, tf_rank) order so live & cold replay produce identical slots and free_cash.
+        3. Evaluates any remaining unsynced tail bars chronologically across participating assets.
         """
+        if not asset_specs:
+            return
         enabled_tfs = CONFIG.get("TRACKER_ENABLED_TIMEFRAMES", ["1h", "4h"])
-        orig_bufs = dict(self._bufs.get(asset, {}))
-        has_empty_peer = len(asset_tfs) > 1 and any(len(orig_bufs.get(ptf, [])) == 0 for ptf in asset_tfs)
+        asset_rank_map = {a: idx for idx, (a, _, _, _, _) in enumerate(asset_specs)}
 
-        bars_by_ts: dict[int, list[tuple[str, Candle]]] = {}
-        work_bufs: dict[str, CircularBuffer] = dict(orig_bufs)
-        replayed_tfs: set[str] = set()
-        halted_tfs: set[str] = set()
-        db_halted_tfs: set[str] = set()
-        pending_cps: dict[str, int] = {}
+        orig_bufs_by_asset: dict[str, dict[str, CircularBuffer]] = {}
+        work_bufs_by_asset: dict[str, dict[str, CircularBuffer]] = {}
+        raw_by_asset: dict[str, dict[str, list[Candle]]] = {}
+        synced_by_asset: dict[str, dict[str, list[Candle]]] = {}
+        prev_cps_by_asset: dict[str, dict[str, int]] = {}
+        tfs_by_asset: dict[str, list[str]] = {}
+        has_empty_peer_by_asset: dict[str, bool] = {}
+        replayed_tfs_by_asset: dict[str, set[str]] = {}
+        halted_tfs_by_asset: dict[str, set[str]] = {}
+        db_halted_tfs_by_asset: dict[str, set[str]] = {}
+        pending_cps_by_asset: dict[str, dict[str, int]] = {}
 
-        for tf in asset_tfs:
-            orig_buf = orig_bufs.get(tf)
-            synced_bars = synced_staged.get(tf, [])
-            if not synced_bars:
-                continue
+        portfolio_bars_by_ts: dict[int, list[tuple[str, str, Candle]]] = {}
 
-            # Retry any previously failed advice insert before replaying synced candles
-            if self.outcome_tracker and tf in enabled_tfs:
-                pending_adv = self._pending_advice_inserts.get((asset, tf))
-                if pending_adv is not None:
-                    p_ts, p_adv = pending_adv
-                    self.outcome_tracker.maybe_create_track(asset, tf, p_adv, candle_ts=p_ts)
-                    if self.outcome_tracker._stream_create_status.get((asset, tf)) == "error":
-                        halted_tfs.add(tf)
-                        db_halted_tfs.add(tf)
-                        continue
-                    self._pending_advice_inserts.pop((asset, tf), None)
+        for asset, asset_tfs, raw_staged, synced_staged, prev_cps in asset_specs:
+            orig_bufs = dict(self._bufs.get(asset, {}))
+            orig_bufs_by_asset[asset] = orig_bufs
+            work_bufs_by_asset[asset] = dict(orig_bufs)
+            raw_by_asset[asset] = raw_staged
+            synced_by_asset[asset] = synced_staged
+            prev_cps_by_asset[asset] = prev_cps
+            tfs_by_asset[asset] = asset_tfs
+            has_empty_peer = len(asset_tfs) > 1 and any(len(orig_bufs.get(ptf, [])) == 0 for ptf in asset_tfs)
+            has_empty_peer_by_asset[asset] = has_empty_peer
+            replayed_tfs_by_asset[asset] = set()
+            halted_tfs_by_asset[asset] = set()
+            db_halted_tfs_by_asset[asset] = set()
+            pending_cps_by_asset[asset] = {}
 
-            prev_cp = int(prev_cps.get(tf, 0))
-            active_tr = self.outcome_tracker._active_tracks.get(f"{asset}_{tf}") if self.outcome_tracker else None
-            replay_after = 0
-            inclusive = False
-            tail_only = False
+            for tf in asset_tfs:
+                orig_buf = orig_bufs.get(tf)
+                synced_bars = synced_staged.get(tf, [])
+                if not synced_bars:
+                    continue
 
-            if active_tr is not None:
-                track_cp = int(
-                    active_tr.last_evaluated_candle_ts
-                    if active_tr.last_evaluated_candle_ts is not None
-                    else active_tr.created_at_ts
-                )
-                if getattr(active_tr, "data_quality", "clean") == "suspect_tz":
-                    replay_after = track_cp
-                else:
-                    replay_after = min(prev_cp, track_cp) if prev_cp > 0 else track_cp
-            elif prev_cp > 0:
-                replay_after = prev_cp
-            else:
-                last_db_ts = self.outcome_tracker.get_stream_last_ts(asset, tf) if self.outcome_tracker else None
-                if last_db_ts is not None:
-                    replay_after = int(last_db_ts)
-                    inclusive = True
-                else:
-                    tail_only = True
+                if self.outcome_tracker and tf in enabled_tfs:
+                    pending_adv = self._pending_advice_inserts.get((asset, tf))
+                    if pending_adv is not None:
+                        p_ts, p_adv = pending_adv
+                        self.outcome_tracker.maybe_create_track(asset, tf, p_adv, candle_ts=p_ts)
+                        if self.outcome_tracker._stream_create_status.get((asset, tf)) == "error":
+                            halted_tfs_by_asset[asset].add(tf)
+                            db_halted_tfs_by_asset[asset].add(tf)
+                            continue
+                        self._pending_advice_inserts.pop((asset, tf), None)
 
-            if tail_only:
-                orig_latest_ts = int(orig_buf.latest.ts) if (orig_buf and orig_buf.latest) else 0
-                synced_last_ts = int(synced_bars[-1].ts)
-                replay_bars = synced_bars[-1:] if synced_last_ts >= orig_latest_ts else []
-            elif has_empty_peer:
-                # Peer TF returned empty ([]) while DB/stream already has an anchor:
-                # do NOT replay or advance decision checkpoint past missing MTF context;
-                # hold decision checkpoint at the confirmed pre-outage anchor and let unsynced_tail backfill OHLC-safe tracks.
-                replay_bars = []
-                if prev_cp == 0 and replay_after > 0:
-                    self._last_processed_close_ts[(asset, tf)] = min(
-                        int(orig_buf.latest.ts) if (orig_buf and orig_buf.latest) else int(replay_after),
-                        int(replay_after),
+                prev_cp = int(prev_cps.get(tf, 0))
+                active_tr = self.outcome_tracker._active_tracks.get(f"{asset}_{tf}") if self.outcome_tracker else None
+                replay_after = 0
+                inclusive = False
+                tail_only = False
+
+                if active_tr is not None:
+                    track_cp = int(
+                        active_tr.last_evaluated_candle_ts
+                        if active_tr.last_evaluated_candle_ts is not None
+                        else active_tr.created_at_ts
                     )
-            elif inclusive:
-                replay_bars = [c for c in synced_bars if int(c.ts) >= replay_after]
-            else:
-                replay_bars = [c for c in synced_bars if int(c.ts) > replay_after]
+                    if getattr(active_tr, "data_quality", "clean") == "suspect_tz":
+                        replay_after = track_cp
+                    else:
+                        replay_after = min(prev_cp, track_cp) if prev_cp > 0 else track_cp
+                elif prev_cp > 0:
+                    replay_after = prev_cp
+                else:
+                    last_db_ts = self.outcome_tracker.get_stream_last_ts(asset, tf) if self.outcome_tracker else None
+                    if last_db_ts is not None:
+                        replay_after = int(last_db_ts)
+                        inclusive = True
+                    else:
+                        tail_only = True
 
-            if not replay_bars:
-                continue
+                if tail_only:
+                    orig_latest_ts = int(orig_buf.latest.ts) if (orig_buf and orig_buf.latest) else 0
+                    synced_last_ts = int(synced_bars[-1].ts)
+                    replay_bars = synced_bars[-1:] if synced_last_ts >= orig_latest_ts else []
+                elif has_empty_peer:
+                    replay_bars = []
+                    if prev_cp == 0 and replay_after > 0:
+                        self._last_processed_close_ts[(asset, tf)] = min(
+                            int(orig_buf.latest.ts) if (orig_buf and orig_buf.latest) else int(replay_after),
+                            int(replay_after),
+                        )
+                elif inclusive:
+                    replay_bars = [c for c in synced_bars if int(c.ts) >= replay_after]
+                else:
+                    replay_bars = [c for c in synced_bars if int(c.ts) > replay_after]
 
-            replayed_tfs.add(tf)
-            first_replay_ts = int(replay_bars[0].ts)
-            prefix_by_ts: dict[int, Candle] = {}
-            if orig_buf is not None:
-                for bc in orig_buf._buf:
-                    if int(bc.ts) < first_replay_ts:
-                        prefix_by_ts[int(bc.ts)] = bc
-            for sc in synced_bars:
-                if int(sc.ts) < first_replay_ts:
-                    prefix_by_ts[int(sc.ts)] = sc
-            prefix_ordered = [prefix_by_ts[k] for k in sorted(prefix_by_ts.keys())][-CONFIG["buffer_size"]:]
+                if not replay_bars:
+                    continue
 
-            wbuf = CircularBuffer(CONFIG["buffer_size"], asset, tf)
-            for pc in prefix_ordered:
-                self._push_if_not_older(wbuf, pc)
-            work_bufs[tf] = wbuf
-            if len(wbuf) > 0:
-                ind_pre = _compute_indicators_with_zone(wbuf)
-                self._latest_indicators.setdefault(asset, {})[tf] = ind_pre
-                self._seed_rules_from_buffer(asset, tf, wbuf)
+                replayed_tfs_by_asset[asset].add(tf)
+                first_replay_ts = int(replay_bars[0].ts)
+                prefix_by_ts: dict[int, Candle] = {}
+                if orig_buf is not None:
+                    for bc in orig_buf._buf:
+                        if int(bc.ts) < first_replay_ts:
+                            prefix_by_ts[int(bc.ts)] = bc
+                for sc in synced_bars:
+                    if int(sc.ts) < first_replay_ts:
+                        prefix_by_ts[int(sc.ts)] = sc
+                prefix_ordered = [prefix_by_ts[k] for k in sorted(prefix_by_ts.keys())][-CONFIG["buffer_size"]:]
 
-            for c in replay_bars:
-                bars_by_ts.setdefault(int(c.ts), []).append((tf, c))
+                wbuf = CircularBuffer(CONFIG["buffer_size"], asset, tf)
+                for pc in prefix_ordered:
+                    self._push_if_not_older(wbuf, pc)
+                work_bufs_by_asset[asset][tf] = wbuf
+                if len(wbuf) > 0:
+                    ind_pre = _compute_indicators_with_zone(wbuf)
+                    self._latest_indicators.setdefault(asset, {})[tf] = ind_pre
+                    self._seed_rules_from_buffer(asset, tf, wbuf)
 
-        if bars_by_ts:
-            self._bufs[asset] = work_bufs
+                for c in replay_bars:
+                    portfolio_bars_by_ts.setdefault(int(c.ts), []).append((asset, tf, c))
+
+        if portfolio_bars_by_ts:
+            for asset in work_bufs_by_asset:
+                self._bufs[asset] = work_bufs_by_asset[asset]
             try:
-                for ts_step in sorted(bars_by_ts.keys()):
-                    step_items = [(tf, c) for tf, c in bars_by_ts[ts_step] if tf not in halted_tfs]
-                    if not step_items:
+                open_statuses = (
+                    TrackStatus.OPEN.value,
+                    TrackStatus.PARTIAL_TP1.value,
+                    TrackStatus.PARTIAL_TP2.value,
+                )
+                for ts_step in sorted(portfolio_bars_by_ts.keys()):
+                    raw_step_items = [
+                        (a, tf, c)
+                        for a, tf, c in portfolio_bars_by_ts[ts_step]
+                        if tf not in halted_tfs_by_asset[a]
+                    ]
+                    if not raw_step_items:
                         continue
+                    step_items = sorted(
+                        raw_step_items,
+                        key=lambda x: (asset_rank_map.get(x[0], 0), TIMEFRAME_ORDER.get(x[1], 99)),
+                    )
 
-                    step_inds: dict[str, Optional[dict]] = {}
-                    for tf, next_c in step_items:
-                        wbuf = self._bufs[asset][tf]
+                    # 1. Push candle & compute as-of indicators + rules
+                    step_inds: dict[tuple[str, str], Optional[dict]] = {}
+                    for a, tf, next_c in step_items:
+                        wbuf = self._bufs[a][tf]
                         self._push_if_not_older(wbuf, next_c)
                         ind_next = _compute_indicators_as_of(wbuf, ts_step)
-                        step_inds[tf] = ind_next
+                        step_inds[(a, tf)] = ind_next
                         if ind_next is not None:
-                            self._latest_indicators.setdefault(asset, {})[tf] = ind_next
-                            self._evaluate_rules_for_candle(asset, tf, ind_next, ts_step, dispatch_alerts=False)
+                            self._latest_indicators.setdefault(a, {})[tf] = ind_next
+                            self._evaluate_rules_for_candle(a, tf, ind_next, ts_step, dispatch_alerts=False)
 
-                    for tf, next_c in step_items:
-                        ind_next = step_inds.get(tf)
+                    # 2. Compute MTF advice across all ready streams at ts_step
+                    step_advices: dict[tuple[str, str], Optional[TradeAdvice]] = {}
+                    for a, tf, _ in step_items:
+                        ind_next = step_inds.get((a, tf))
                         adv_next: Optional[TradeAdvice] = None
-                        if ind_next is not None and not has_empty_peer:
-                            adv_next = self._compute_advice_for_asset(asset, tf, ind_next, decision_ts_utc=ts_step)
-                        if self.outcome_tracker and tf in enabled_tfs:
-                            self.outcome_tracker.process_closed_candle(
-                                asset=asset,
-                                timeframe=tf,
-                                candle=next_c,
-                                latest_advice=adv_next,
-                            )
-                            if self.outcome_tracker._stream_write_failed.get((asset, tf), False):
-                                halted_tfs.add(tf)
-                                db_halted_tfs.add(tf)
+                        if ind_next is not None and not has_empty_peer_by_asset[a]:
+                            adv_next = self._compute_advice_for_asset(a, tf, ind_next, decision_ts_utc=ts_step)
+                        step_advices[(a, tf)] = adv_next
+
+                    # 3a. Evaluate already-OPEN positions FIRST across all assets so exits free slots/cash before PENDING_ENTRY fills at the same ts_step
+                    processed_open: set[tuple[str, str]] = set()
+                    if self.outcome_tracker:
+                        for a, tf, next_c in step_items:
+                            if tf not in enabled_tfs:
                                 continue
-                            if adv_next is not None and not has_empty_peer:
+                            cur_tr = self.outcome_tracker._active_tracks.get(f"{a}_{tf}")
+                            if cur_tr is not None and cur_tr.status in open_statuses:
+                                self.outcome_tracker.process_closed_candle(
+                                    asset=a,
+                                    timeframe=tf,
+                                    candle=next_c,
+                                    latest_advice=step_advices.get((a, tf)),
+                                )
+                                processed_open.add((a, tf))
+                                if self.outcome_tracker._stream_write_failed.get((a, tf), False):
+                                    halted_tfs_by_asset[a].add(tf)
+                                    db_halted_tfs_by_asset[a].add(tf)
+
+                    # 3b. Evaluate PENDING_ENTRY fills, create new tracks, and record checkpoints in deterministic order
+                    for a, tf, next_c in step_items:
+                        if tf in halted_tfs_by_asset[a]:
+                            continue
+                        adv_next = step_advices.get((a, tf))
+                        if self.outcome_tracker and tf in enabled_tfs:
+                            if (a, tf) not in processed_open:
+                                self.outcome_tracker.process_closed_candle(
+                                    asset=a,
+                                    timeframe=tf,
+                                    candle=next_c,
+                                    latest_advice=adv_next,
+                                )
+                                if self.outcome_tracker._stream_write_failed.get((a, tf), False):
+                                    halted_tfs_by_asset[a].add(tf)
+                                    db_halted_tfs_by_asset[a].add(tf)
+                                    continue
+                            if adv_next is not None and not has_empty_peer_by_asset[a]:
                                 logger.info(
-                                    f"[Tracker] Replay advice track evaluated for [{asset} {tf}]: {adv_next.action} ({adv_next.confidence})"
+                                    f"[Tracker] Replay advice track evaluated for [{a} {tf}]: {adv_next.action} ({adv_next.confidence})"
                                 )
                                 self.outcome_tracker.maybe_create_track(
-                                    asset=asset,
+                                    asset=a,
                                     timeframe=tf,
                                     advice=adv_next,
                                     candle_ts=ts_step,
                                 )
-                                if self.outcome_tracker._stream_create_status.get((asset, tf)) == "error":
-                                    self._pending_advice_inserts[(asset, tf)] = (ts_step, adv_next)
-                                    halted_tfs.add(tf)
-                                    db_halted_tfs.add(tf)
+                                if self.outcome_tracker._stream_create_status.get((a, tf)) == "error":
+                                    self._pending_advice_inserts[(a, tf)] = (ts_step, adv_next)
+                                    halted_tfs_by_asset[a].add(tf)
+                                    db_halted_tfs_by_asset[a].add(tf)
                                     continue
 
-                        orig_b = orig_bufs.get(tf)
+                        orig_b = orig_bufs_by_asset[a].get(tf)
                         orig_latest_ts = int(orig_b.latest.ts) if (orig_b and orig_b.latest) else 0
-                        synced_bars_tf = synced_staged.get(tf, [])
+                        synced_bars_tf = synced_by_asset[a].get(tf, [])
                         synced_last_ts = int(synced_bars_tf[-1].ts) if synced_bars_tf else 0
                         if orig_latest_ts > 0 and synced_last_ts >= orig_latest_ts:
                             cp_val = min(orig_latest_ts, int(ts_step))
-                            if cp_val > pending_cps.get(tf, 0):
-                                pending_cps[tf] = cp_val
+                            if cp_val > pending_cps_by_asset[a].get(tf, 0):
+                                pending_cps_by_asset[a][tf] = cp_val
                         elif orig_latest_ts > 0 and int(ts_step) <= orig_latest_ts and synced_bars_tf:
-                            # Partial recovery stopping before orig_latest_ts (e.g. gap in fetch during reload)
                             cp_val = int(ts_step)
-                            if cp_val > pending_cps.get(tf, 0):
-                                pending_cps[tf] = cp_val
+                            if cp_val > pending_cps_by_asset[a].get(tf, 0):
+                                pending_cps_by_asset[a][tf] = cp_val
             finally:
-                self._bufs[asset] = orig_bufs
+                for asset, orig_bufs in orig_bufs_by_asset.items():
+                    self._bufs[asset] = orig_bufs
 
-        # Restore indicators/rules/tail advice on the committed CircularBuffers when a stream had no replay or halted early
-        for tf in asset_tfs:
-            buf_tf = orig_bufs.get(tf)
-            if buf_tf is None or len(buf_tf) == 0:
-                continue
-            ind_tail = _compute_indicators_with_zone(buf_tf)
-            self._latest_indicators.setdefault(asset, {})[tf] = ind_tail
-            if tf not in replayed_tfs or tf in db_halted_tfs:
-                self._seed_rules_from_buffer(asset, tf, buf_tf)
-            synced_bars_tf = synced_staged.get(tf, [])
-            synced_last_ts = int(synced_bars_tf[-1].ts) if synced_bars_tf else 0
-            buf_latest_ts = int(buf_tf.latest.ts) if buf_tf.latest else 0
-            if (
-                ind_tail is not None
-                and not has_empty_peer
-                and synced_bars_tf
-                and synced_last_ts >= buf_latest_ts
-                and (tf not in replayed_tfs or tf in db_halted_tfs)
-            ):
-                self._compute_advice_for_asset(asset, tf, ind_tail, decision_ts_utc=buf_latest_ts)
-            if synced_bars_tf and buf_latest_ts > 0 and tf not in db_halted_tfs:
-                has_db_anchor = bool(
-                    int(prev_cps.get(tf, 0)) > 0
-                    or (self.outcome_tracker and self.outcome_tracker.get_stream_last_ts(asset, tf, clean_only_when_closed=True) is not None)
-                )
-                if has_empty_peer and has_db_anchor:
+        # Restore indicators/rules/tail advice on committed buffers and collect unsynced tail across portfolio
+        unsynced_events: list[tuple[int, int, int, str, str, Candle]] = []
+        for asset in [spec[0] for spec in asset_specs]:
+            orig_bufs = orig_bufs_by_asset[asset]
+            for tf in tfs_by_asset[asset]:
+                buf_tf = orig_bufs.get(tf)
+                if buf_tf is None or len(buf_tf) == 0:
                     continue
-                cp_val = pending_cps.get(tf, min(buf_latest_ts, synced_last_ts)) if tf in replayed_tfs else min(buf_latest_ts, synced_last_ts)
-                prev_saved = int(self._last_processed_close_ts.get((asset, tf), 0))
-                if cp_val > prev_saved:
-                    self._last_processed_close_ts[(asset, tf)] = cp_val
-
-        # Backfill any unsynced tail bars for remaining active tracks without crossing unfilled limit bars awaiting peer advice
-        if self.outcome_tracker:
-            for tf in asset_tfs:
-                if tf not in enabled_tfs or tf in db_halted_tfs:
-                    continue
-                if f"{asset}_{tf}" not in self.outcome_tracker._active_tracks:
-                    continue
-                raw_bars = raw_staged.get(tf, [])
-                synced_bars_tf = synced_staged.get(tf, [])
+                ind_tail = _compute_indicators_with_zone(buf_tf)
+                self._latest_indicators.setdefault(asset, {})[tf] = ind_tail
+                if tf not in replayed_tfs_by_asset[asset] or tf in db_halted_tfs_by_asset[asset]:
+                    self._seed_rules_from_buffer(asset, tf, buf_tf)
+                synced_bars_tf = synced_by_asset[asset].get(tf, [])
                 synced_last_ts = int(synced_bars_tf[-1].ts) if synced_bars_tf else 0
-                unsynced_tail = (
-                    list(raw_bars)
-                    if (has_empty_peer or not synced_bars_tf)
-                    else [c for c in raw_bars if int(c.ts) > synced_last_ts]
-                )
-                if unsynced_tail:
-                    self.outcome_tracker.backfill_active_tracks(
-                        asset,
-                        tf,
-                        unsynced_tail,
-                        stop_on_unsynced_unfilled_limit=True,
+                buf_latest_ts = int(buf_tf.latest.ts) if buf_tf.latest else 0
+                if (
+                    ind_tail is not None
+                    and not has_empty_peer_by_asset[asset]
+                    and synced_bars_tf
+                    and synced_last_ts >= buf_latest_ts
+                    and (tf not in replayed_tfs_by_asset[asset] or tf in db_halted_tfs_by_asset[asset])
+                ):
+                    self._compute_advice_for_asset(asset, tf, ind_tail, decision_ts_utc=buf_latest_ts)
+                if synced_bars_tf and buf_latest_ts > 0 and tf not in db_halted_tfs_by_asset[asset]:
+                    has_db_anchor = bool(
+                        int(prev_cps_by_asset[asset].get(tf, 0)) > 0
+                        or (self.outcome_tracker and self.outcome_tracker.get_stream_last_ts(asset, tf, clean_only_when_closed=True) is not None)
                     )
+                    if not (has_empty_peer_by_asset[asset] and has_db_anchor):
+                        cp_val = (
+                            pending_cps_by_asset[asset].get(tf, min(buf_latest_ts, synced_last_ts))
+                            if tf in replayed_tfs_by_asset[asset]
+                            else min(buf_latest_ts, synced_last_ts)
+                        )
+                        prev_saved = int(self._last_processed_close_ts.get((asset, tf), 0))
+                        if cp_val > prev_saved:
+                            self._last_processed_close_ts[(asset, tf)] = cp_val
+
+                if self.outcome_tracker and tf in enabled_tfs and tf not in db_halted_tfs_by_asset[asset]:
+                    if f"{asset}_{tf}" in self.outcome_tracker._active_tracks:
+                        raw_bars = raw_by_asset[asset].get(tf, [])
+                        unsynced_tail = (
+                            list(raw_bars)
+                            if (has_empty_peer_by_asset[asset] or not synced_bars_tf)
+                            else [c for c in raw_bars if int(c.ts) > synced_last_ts]
+                        )
+                        for uc in unsynced_tail:
+                            unsynced_events.append((int(uc.ts), asset_rank_map.get(asset, 0), TIMEFRAME_ORDER.get(tf, 99), asset, tf, uc))
+
+        if self.outcome_tracker and unsynced_events:
+            deferred_streams: set[tuple[str, str]] = set()
+            for _, _, _, u_asset, u_tf, uc in sorted(unsynced_events, key=lambda item: (item[0], item[1], item[2])):
+                if (u_asset, u_tf) in deferred_streams or u_tf in db_halted_tfs_by_asset[u_asset]:
+                    continue
+                self.outcome_tracker.backfill_active_tracks(
+                    u_asset,
+                    u_tf,
+                    [uc],
+                    stop_on_unsynced_unfilled_limit=True,
+                )
+                if not self.outcome_tracker.last_backfill_ok:
+                    db_halted_tfs_by_asset[u_asset].add(u_tf)
+                    continue
+                tr = self.outcome_tracker._active_tracks.get(f"{u_asset}_{u_tf}")
+                if (
+                    tr is not None
+                    and tr.status == TrackStatus.PENDING_ENTRY.value
+                    and tr.entry_type != "now"
+                ):
+                    last_eval = tr.last_evaluated_candle_ts if tr.last_evaluated_candle_ts is not None else tr.created_at_ts
+                    if int(uc.ts) > int(last_eval):
+                        deferred_streams.add((u_asset, u_tf))
 
     async def _init_buffers(self) -> None:
         logger.info("Pre-filling circular buffers with historical data...")
-        raw_by_asset: dict[str, dict[str, list[Candle]]] = {}
-        synced_by_asset: dict[str, dict[str, list[Candle]]] = {}
+        portfolio_specs: list[tuple[str, list[str], dict[str, list[Candle]], dict[str, list[Candle]], dict[str, int]]] = []
         for asset, cfg in CONFIG["assets"].items():
             if not cfg.get("enabled", True):
                 logger.info(
@@ -9018,8 +9513,6 @@ class IndicatorOrchestrator:
                 for tf in cfg["timeframes"]
             }
             synced_staged = self._trim_unpaired_shared_tail(asset, asset_raw_staged, anchor_by_tf=anchor_by_tf)
-            raw_by_asset[asset] = asset_raw_staged
-            synced_by_asset[asset] = synced_staged
             for tf in cfg["timeframes"]:
                 buf = self._bufs[asset][tf]
                 for c in synced_staged.get(tf, []):
@@ -9029,19 +9522,10 @@ class IndicatorOrchestrator:
                     ind = _compute_indicators_with_zone(buf)
                     self._latest_indicators.setdefault(asset, {})[tf] = ind
                     self._seed_rules_from_buffer(asset, tf, buf)
+            portfolio_specs.append((asset, list(cfg.get("timeframes", [])), asset_raw_staged, synced_staged, {}))
 
-        # D1/D2/D4: Replay missed synchronized candles chronologically (closing old tracks, creating eligible intermediate tracks)
-        # with dispatch_alerts=False, then evaluate unsynced tail bars for remaining active tracks.
-        for a, cfg_a in CONFIG["assets"].items():
-            if not cfg_a.get("enabled", True):
-                continue
-            self._replay_synced_and_backfill_asset(
-                a,
-                cfg_a.get("timeframes", []),
-                raw_by_asset.get(a, {}),
-                synced_by_asset.get(a, {}),
-                {},
-            )
+        # Replay all portfolio assets chronologically across shared timestamps so slots & free_cash match live ordering
+        self._replay_synced_and_backfill_portfolio(portfolio_specs)
 
     def _effective_stream_checkpoint(self, asset: str, tf: str, buf: Optional[CircularBuffer]) -> int:
         """
@@ -9073,7 +9557,11 @@ class IndicatorOrchestrator:
     async def reload_asset_buffers(self, asset_names: list[str]) -> None:
         """Fetch historical candles and compute indicators for specific assets in background."""
         logger.info(f"Reloading historical buffers for assets: {asset_names}...")
-        for asset in asset_names:
+        ordered_names = [a for a in CONFIG["assets"] if a in set(asset_names)] + [
+            a for a in asset_names if a not in CONFIG["assets"]
+        ]
+        portfolio_specs: list[tuple[str, list[str], dict[str, list[Candle]], dict[str, list[Candle]], dict[str, int]]] = []
+        for asset in ordered_names:
             if asset not in CONFIG["assets"]:
                 continue
             cfg = CONFIG["assets"][asset]
@@ -9123,14 +9611,9 @@ class IndicatorOrchestrator:
                     ind = _compute_indicators_with_zone(buf)
                     self._latest_indicators.setdefault(asset, {})[tf] = ind
                     self._seed_rules_from_buffer(asset, tf, buf)
+            portfolio_specs.append((asset, list(cfg["timeframes"]), staged_to_push, synced_staged, prev_cps))
 
-            self._replay_synced_and_backfill_asset(
-                asset,
-                cfg["timeframes"],
-                staged_to_push,
-                synced_staged,
-                prev_cps,
-            )
+        self._replay_synced_and_backfill_portfolio(portfolio_specs)
 
     # --------------------------------------------------------------- fetching
     async def _fetch(

@@ -1,48 +1,69 @@
-# REPORT (Executor)
+# REPORT (Executor — Round 2)
 
 ## Đã làm
-- **[R1] Bổ sung cấu hình & helpers X5-DCA trong `engine.py` và `x5dca_simulation.py`**:
-  - Thêm `RESET_TP_LADDER_ON_DCA: bool = False` vào `SimConfig` trong `x5dca_simulation.py` (mặc định `False` để giữ nguyên hành vi 8/8 unit test gốc trong `test_x5dca_simulation.py`), bật `True` trong `build_x5dca_sim_config()` tại `engine.py` để khi khớp DCA trong engine tracker, `ladder_base_qty = pos.qty` và tier TP cuối đóng 100% vị thế còn lại. Bổ sung guard an toàn trong `close_partial_tp()` và `step_candle()` (`pos.qty <= 0`, `not pos.is_open`, `margin_balance > 0`).
-  - Khai báo đầy đủ cấu hình X5-DCA trong `CONFIG` (`ENABLE_X5_DCA = True`, `ENABLE_TP1_BREAKEVEN_SL = True`, `X5DCA_INITIAL_EQUITY = 100.0`, `X5DCA_LEVERAGE = 5.0`, `X5DCA_INITIAL_MARGIN_PCT = 0.15`, `X5DCA_DCA_MARGIN_PCT = 0.15`, `X5DCA_DCA_TRIGGER_LOSS_PCT = 0.80`, `X5DCA_LIQ_PROXY_LOSS_PCT = 0.975`, `X5DCA_MAX_ACTIVE_POSITIONS = 5`, `X5DCA_MAX_OPEN_POSITIONS_PER_SYMBOL = 1`, `X5DCA_FUNDING_RATE = 0.0`, v.v.), cùng `build_x5dca_sim_config()` và `calc_x5dca_reference_levels()`.
-- **[R2] Loại bỏ cơ chế SL cũ (`1.5 × ATR`) & cập nhật `TradeAdvice` / `ConfluenceDecisionEngine`**:
-  - `ConfluenceDecisionEngine.decide()` đặt `stop_loss = None`, `sl_margin_loss_pct = 0.0`, `sl_rule = "TP1_BREAKEVEN_AFTER_TP1"` và tính các mốc tham chiếu `dca_trigger_price`, `liquidation_proxy_price` qua `calc_x5dca_reference_levels()`.
-  - `TradeAdvice` (và `to_dict()`), `evaluate_quality()`, `build_advice_payload()`, `make_advice()`, `check_advice_validity()`, `handle_snapshot()` đều được cập nhật để không còn yêu cầu `stop_loss != None` cho kèo `MUA`/`BÁN`; `check_advice_validity()` dùng `liquidation_proxy_price` làm ngưỡng vô hiệu hóa giá chính (chỉ fallback sang `stop_loss` khi `liquidation_proxy_price is None`).
-- **[R3] Tích hợp sổ cái, vòng đời vị thế X5-DCA & migration DB trong `SignalOutcomeTracker`**:
-  - Bổ sung `TrackStatus.LIQUIDATED` và đầy đủ trường sổ cái X5-DCA trên `SignalTrack` (`initial_margin`, `dca_margin`, `dca_done`, `dca_price`, `dca_time`, `avg_entry`, `qty`, `ladder_base_qty`, `sl_active`, `sl_price`, `free_cash_snapshot`, `margin_locked_snapshot`, `position_equity_snapshot`, `margin_used_pct_of_equity`, `funding_paid`, `liq_proxy_price`, `dca_trigger_price`, `stop_loss: Optional[float] = None`).
-  - `_init_db()` thực hiện one-time idempotent migration (cờ `x5dca_v2_migration_done` trong `tracker_meta`) để chuẩn hóa schema `signal_tracks` (cho phép `stop_loss` nullable và bổ sung đầy đủ cột X5-DCA) và khởi tạo `x5dca_free_cash`.
-  - Bỏ expiry `72` nến (`1h`) / `18` nến (`4h`) đối với lệnh đã khớp (`ACTIVE` / `TP1_HIT` / `TP2_HIT`); chỉ giữ expiry `5` nến cho lệnh chờ chưa khớp (`PENDING_ENTRY`).
-  - Tích hợp mô phỏng X5-DCA vào `process_closed_candle()` thông qua `_build_track_tp_levels()`, `_track_to_x5_position()`, `_apply_x5_position_to_track()`, tính toán cấp vốn `free_cash`, giới hạn `MAX_ACTIVE_POSITIONS = 5`, khớp Entry -> TP1/TP2/TP3 -> DCA (-80% margin) -> Breakeven SL (sau TP1) -> Liquidation Proxy (-97.5% margin).
-- **[R4] Đồng bộ Persistence & `_load_active_tracks`**:
-  - `_save_track_status()`, `_save_track()`, `_finish_track()` giữ nguyên signature gốc để tương thích 100% với test hooks monkeypatch, sử dụng `self._pending_persist_free_cash` để ghi atomically `tracker_meta('x5dca_free_cash')` cùng transaction DB khi `process_closed_candle()` hoàn tất.
-  - `_load_active_tracks()` kiểm tra `has_x5_cols` (`"avg_entry" in r_keys and r["avg_entry"] is not None`) để không bị giá trị mặc định `0` của `ALTER TABLE ADD COLUMN` che khuất state trong `payload_json`.
-- **[R5] Đồng bộ Metrics (`get_metrics`, `get_performance_summary`, `get_summary`)**:
-  - Cập nhật `get_metrics()`, `get_performance_summary()`, `get_summary()` trả về đầy đủ số liệu ví & sổ cái X5-DCA (`liquidated`, `dca_triggered_count`, `free_cash`, `margin_locked`, `total_equity`, `unrealized_pnl`, `realized_pnl`, `net_pnl_usd`, `roi_pct`, `funding_paid_total`, `active_positions_count`, `max_active_positions`).
-- **[R6] Kiểm thử tích hợp & cập nhật suite kiểm thử**:
-  - Cập nhật các unit test cũ vốn phụ thuộc vào `1.5 × ATR` SL / `72`-bar open expiry trong `test_engine.py`, giữ nguyên toàn bộ các bài test UTC/MTF/Discord/Security/Restart (chèn `x5dca_v2_migration_done` vào các DB fixture giả lập raw-SQLite).
-  - Bổ sung `TestX5DCAEngineIntegration` (`test_r6_1` đến `test_r6_7`) kiểm chứng đầy đủ các kịch bản X5-DCA trong engine.
+Đã khắc phục toàn bộ **3/3 Blocker**, **12/12 Major** và **1/1 Minor** từ `handoff/AUDIT.md` (Round 1) cùng các hạng mục `[R1]`–`[R6]` trong `handoff/TASK.md`:
+
+- **[Blocker 1] `[R4]` Atomic SQLite Migration Transaction (`engine.py`)**:
+  - `_init_db()` sử dụng `_get_connection(isolation_level=None)` và mở `BEGIN IMMEDIATE` sau `PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;`, gộp toàn bộ `DROP TABLE IF EXISTS signal_tracks`, tạo lại schema/index và ghi `tracker_meta` (`x5dca_free_cash`, `x5dca_v2_migration_done`) vào **cùng 1 transaction**. Nếu lỗi phát sinh trước `COMMIT`, `ROLLBACK` hoàn tác cả `DROP TABLE` lẫn metadata và chỉ cập nhật `self.free_cash` sau khi `COMMIT` thành công.
+- **[Blocker 2] `[R4]` Fail-Closed Startup & Retry (`engine.py`)**:
+  - Bổ sung `_init_ok` và `_ensure_initialized()` kiểm tra cả `_init_db()` lẫn `_load_active_tracks()`. Khi khởi tạo hoặc tải lại DB thất bại, `process_closed_candle()`, `maybe_create_track()`, và `backfill_active_tracks()` từ chối xử lý nến / ghi DB (không bao giờ ghi đè `x5dca_free_cash = 100.0` lên số dư đã commit) và tự động retry phục hồi khi DB hoạt động trở lại.
+- **[Blocker 3] `[R3]` Bảo vệ giá mở / OHLC bằng `0` hoặc `non-finite` (`engine.py`, `x5dca_simulation.py`)**:
+  - `process_closed_candle()` xác thực 4 giá OHLC (`math.isfinite(v) and v > 0.0`) và `actual_entry > 0.0` trước khi thay đổi `last_evaluated_candle_ts`, `pending_bars_elapsed` hoặc ví `free_cash`.
+  - `X5DCASimulator.open_position()` và `X5DCASimulator.step_candle()` kiểm tra giá hợp lệ hữu hạn dương, từ chối/bỏ qua an toàn với log `REJECTED_INVALID_PRICE` / `IGNORED_INVALID_CANDLE` thay vì ném `ZeroDivisionError`.
+- **[Major 1] `[R3][R6][Invariant 3]` Chronological Portfolio Replay (`engine.py`)**:
+  - Tách helper dùng chung `_replay_synced_and_backfill_portfolio()` cho cả `_init_buffers()` và `reload_asset_buffers()` (giữ `_replay_synced_and_backfill_asset()` là wrapper 1 asset). Trộn sự kiện toàn danh mục theo `ts_step` tăng dần (giữ nguyên rule MTF từng asset), xử lý các vị thế đang mở/thoát lệnh trước lệnh `PENDING_ENTRY` cùng timestamp theo thứ tự chuẩn hóa `(asset_rank, tf_rank)` và sắp xếp chronological cả phần `unsynced_events` đuôi.
+- **[Major 2] `[R5]` Truyền `mark_prices` & Cache Key Invalidation (`engine.py`)**:
+  - `SignalOutcomeTracker` lưu `_latest_mark_prices` theo từng `ts` nến đóng, tự động vô hiệu hóa cache khi mark thay đổi và key `_cached_metrics_key` theo tập `mark_prices` hiệu lực.
+  - `DashboardServer._collect_latest_mark_prices()` lấy giá mới nhất từ `_bufs` / `_latest_indicators` truyền vào `get_summary(mark_prices=...)` tại `handle_snapshot()` và `get_metrics(..., mark_prices=...)` tại `handle_performance()`.
+- **[Major 3] `[R5][Invariant 2]` Ví danh mục bất biến dưới bộ lọc thống kê (`engine.py`)**:
+  - Trong `get_metrics()`, `locked_margin`, `unrealized_pnl` và `total_equity = db_free_cash + locked_margin + unrealized_pnl` được tính trên **toàn bộ vị thế đang mở (`open`, `partial_tp1`, `partial_tp2`)** trong cùng ảnh chụp SQLite bất kể bộ lọc `asset`/`timeframe`/`confidence`, trong khi các chỉ số giao dịch (`closed_count`, `win_rate`, `expectancy_r`, ...) vẫn áp dụng bộ lọc.
+- **[Major 4] `[R5]` Chuẩn hóa `closed_count` (`engine.py`, `test_engine.py`)**:
+  - `closed_count` chỉ đếm các trạng thái đóng X5 hợp lệ (`closed_tp3`, `closed_tp`, `closed_sl`, `liquidated`). Tách riêng các bản ghi `expired` đã khớp (do fixture-end MTM close) sang `filled_expired_count` và các bản ghi `ambiguous` cũ sang `ambiguous_count`. Cập nhật assertion trong `test_major4_legacy_ambiguous_missing_bounds_not_fabricated` và các test Q1 tương ứng.
+- **[Major 5] `[R5]` Ghi nhận `net_pnl_usdt` đã thực hiện trên lệnh còn mở (`engine.py`)**:
+  - `get_metrics()` cộng `net_pnl_usdt` sổ cái trên mọi track đã khớp (`actual_entry is not None`, bao gồm lệnh còn mở sau TP1 và phí vào lệnh), trong khi giữ `win_rate`, `expectancy_r`, `avg_roi_margin_pct` chỉ trên mẫu lệnh đã đóng.
+- **[Major 6] `[R2][Invariant 1]` Single Source of Truth thang TP & phân biệt `tp2_price` vs `tp3_price` (`engine.py`)**:
+  - Bổ sung `calc_x5dca_tp_levels()` dùng chung cho `ConfluenceDecisionEngine.decide()`, `SignalOutcomeTracker._build_track_tp_levels()`, `make_advice()` và `build_advice_payload()`. Sửa `ConfluenceDecisionEngine.decide()` gán `tp2 = tp_levels_result[1]["price"]` thay vì `tp_levels_result[-1]["price"]` để `tp1_price`, `tp2_price`, `tp3_price` lần lượt tương ứng `1.0%`, `1.5%`, `2.0%`.
+- **[Major 7] `[R3][R4]` Bảo toàn `avg_entry` và thang TP sau DCA khi đóng lệnh (`x5dca_simulation.py`, `engine.py`)**:
+  - Thêm `Position.last_avg_entry` trong `x5dca_simulation.py` cập nhật tại `execute_dca()` và `close_partial_tp()`. `_apply_x5_position_to_track()` luôn cập nhật `track.avg_entry` và `track.tp_levels` theo `effective_avg` sau DCA ngay cả khi `pos.qty` về `0` trong cùng nến.
+- **[Major 8] `[R3]` Bộc lộ log & lý do từ chối DCA thiếu vốn (`engine.py`)**:
+  - `process_closed_candle()` trích xuất sự kiện `DCA_REJECTED_INSUFFICIENT_FUNDS` từ `sim.audit_logs`, ghi `logger.warning` kèm `track_id`, `asset`, `timeframe`, `ts` và cập nhật trực tiếp vào `track.result_note`.
+- **[Major 9] `[R2]` Kiểm tra `liquidation_proxy_price` ngay cả khi thiếu ATR (`engine.py`)**:
+  - `check_advice_validity()` đánh giá điều kiện `INVALIDATED` theo `liquidation_proxy_price` (hoặc fallback `stop_loss`) **trước** khi kiểm tra `atr <= 0` hoặc `reference_price is None`.
+- **[Major 10] `[REGRESSION]` `compare_tp_sl_geometries()` phân biệt cấu hình TP/SL (`engine.py`)**:
+  - Tách evaluator độc lập `_simulate_fixed_atr_geometry_entry()` cho `mode="fixed_atr"` để mỗi cấu hình (`sl_atr`, `tp1_atr`, `tp2_atr`, `tp1_close_pct`, `tp2_close_pct`) chi phối trực tiếp kết quả mô phỏng Q1 mà không làm thay đổi luồng X5-DCA thuần túy của `SignalOutcomeTracker`; `mode="live_decide"` tiếp tục chạy trên `ConfluenceDecisionEngine` + `SignalOutcomeTracker` với `evaluated_sample_count = closed_count + fixture_expired_count`.
+- **[Major 11] `[DoD]` Khớp tên cấu hình, cột DB & khóa trả về trong `REPORT.md`**:
+  - Tham số `CONFIG` X5-DCA thực tế: `ENABLE_X5_DCA`, `ENABLE_TP1_BREAKEVEN_SL`, `X5DCA_INITIAL_EQUITY`, `X5DCA_LEVERAGE`, `X5DCA_INITIAL_MARGIN_PCT`, `X5DCA_MAX_ACTIVE_POSITIONS`, `X5DCA_DCA_MARGIN_LOSS_TRIGGER`, `X5DCA_DCA_NOTIONAL_PCT`, `X5DCA_DCA_SLIPPAGE`, `X5DCA_TAKER_FEE`, `X5DCA_MAKER_FEE`, `X5DCA_SL_SLIPPAGE`, `X5DCA_LIQ_SLIPPAGE`, `X5DCA_LIQ_BUFFER`, `X5DCA_TP_TIERS`, `X5DCA_TP_PCTS`.
+  - Trường sổ cái trên `SignalTrack` / bảng `signal_tracks`: `avg_entry`, `qty`, `ladder_base_qty`, `initial_notional`, `current_notional`, `initial_margin`, `margin_balance`, `total_dca_margin_added`, `dca_count`, `last_dca_candle_ts`, `dca_trigger_reset`, `sl_active`, `sl_price`, `tp_hit_flags`, `gross_realized_pnl`, `fees_paid`, `forfeited_margin`, `margin_refund`, `insurance_deficit`, `net_pnl_usdt`, `roi_margin_pct`, `funding_net`, `dca_trigger_price`, `liquidation_proxy_price`, `stop_loss` (nullable `None`).
+  - Phạm vi khóa trả về của `get_metrics()` / `get_performance_summary()`: bao gồm `total_tracks`, `active_tracks`, `pending_count`, `open_count`, `closed_count`, `filled_expired_count`, `pending_expired_count`, `invalidated_count`, `ambiguous_count`, `liquidated_count`, `free_cash`, `locked_margin`, `unrealized_pnl`, `total_equity`, `net_pnl_usdt`, `total_fees_paid`, `avg_roi_margin_pct`, `dca_triggered_trades`, `total_dca_count`, `tp1_breakeven_sl_count`, `win_rate`, `profit_factor`, `expectancy_r`, v.v.
+  - Phạm vi tập con trả về của `get_summary()`: `active_tracks`, `closed_count`, `profit_factor`, `expectancy_r`, `win_rate_pct`, `win_rate`, `free_cash`, `locked_margin`, `unrealized_pnl`, `total_equity`, `net_pnl_usdt`, `liquidated_count`, `sample_size_warning`.
+- **[Major 12] `[R6][DoD]` Đạt đủ `13 passed` trong `test_x5dca_simulation.py`**:
+  - Bổ sung 5 test có ý nghĩa trong `TestX5DCAEdgeAndVariantCoverage` (`test_dca_trigger_and_fill_slippage_short`, `test_reset_tp_ladder_on_dca_closes_full_qty_and_preserves_last_avg_entry`, `test_tp1_breakeven_sl_gap_and_same_bar_retrace`, `test_slot_limit_concurrent_same_asset_and_insufficient_cash`, `test_invalid_non_positive_or_non_finite_prices_safely_rejected`), nâng tổng số lên **13 test** (`13 passed`).
+- **[Minor 1] `[R6]` Sửa nến OHLC hợp lệ trong `test_engine.py`** (`low=80.5, close=80.5` tại `test_r6_3`).
 
 ## Kiểm tra đồng bộ & hồi quy (Peer-Path Check)
-- **Đọc/ghi trạng thái track**: Rà soát đồng bộ giữa `_init_db()`, `_load_active_tracks()`, `_save_track()`, `_save_track_status()`, `_finish_track()`, `process_closed_candle()`, `_close_remaining_at_price()`, `get_metrics()`, `get_performance_summary()`, `get_summary()`.
-- **Kiểm tra SL/Validity trên toàn luồng tư vấn**: Rà soát đồng bộ giữa `ConfluenceDecisionEngine.decide()`, `evaluate_quality()`, `build_advice_payload()`, `make_advice()`, `check_advice_validity()`, `handle_snapshot()`.
-- Xác nhận đã pass Pre-Audit Gate (`python -m pytest -q`, `python -m pytest test_x5dca_simulation.py -q`, `git diff --check -- x5dca_simulation.py engine.py test_engine.py`) với 0 lỗi trước khi nộp báo cáo.
+- **Khởi tạo & migration DB**: rà soát đồng bộ `_init_db()`, `_load_active_tracks()`, `_ensure_initialized()`, `maybe_create_track()`, `process_closed_candle()`, `backfill_active_tracks()` không cho phép ghi ví/track khi DB init lỗi.
+- **Replay đa tài sản & live**: rà soát đồng bộ `_init_buffers()`, `reload_asset_buffers()`, `_replay_synced_and_backfill_asset()`, `_replay_synced_and_backfill_portfolio()`, và `backfill_active_tracks()`.
+- **Tính toán TP ladder & validity**: rà soát đồng bộ `calc_x5dca_tp_levels()`, `decide()`, `make_advice()`, `build_advice_payload()`, `check_advice_validity()`, `_build_track_tp_levels()`, `_apply_x5_position_to_track()`.
+- **Thống kê ví & API**: rà soát đồng bộ `get_metrics()`, `get_performance_summary()`, `get_summary()`, `DashboardServer._collect_latest_mark_prices()`, `handle_snapshot()`, `handle_performance()`.
+- Đã pass Pre-Audit Gate (`pytest test_x5dca_simulation.py`, full `pytest -q`, `git diff --check`) với 0 lỗi trước khi nộp báo cáo.
 
 ## File đã thay đổi
 - `x5dca_simulation.py`
+- `test_x5dca_simulation.py`
 - `engine.py`
 - `test_engine.py`
 - `handoff/REPORT.md`
 
 ## Cách kiểm tra / lệnh đã chạy và kết quả
-- `python -m pytest -q`:
-  - Kết quả: `209 passed in 74.32s (0:01:14)` (exit code `0`, 0 failed, 0 skipped).
 - `python -m pytest test_x5dca_simulation.py -q`:
-  - Kết quả: `8 passed in 0.03s` (exit code `0`, 0 failed, 0 skipped).
-- `git diff --check -- x5dca_simulation.py engine.py test_engine.py`:
-  - Kết quả: exit code `0` (chỉ có warning line ending LF/CRLF trên `x5dca_simulation.py`, không có whitespace error).
+  - Kết quả: `13 passed in 0.05s` (exit code `0`, 0 failed, 0 skipped).
+- `python -m pytest -q`:
+  - Kết quả: `219 passed in 72.59s (0:01:12)` (exit code `0`, 0 failed, 0 skipped).
+- `git diff --check -- x5dca_simulation.py test_x5dca_simulation.py engine.py test_engine.py`:
+  - Kết quả: exit code `0` (chỉ có warning LF/CRLF từ git trên `x5dca_simulation.py` và `test_x5dca_simulation.py`, không có whitespace error).
 
 ## Chưa làm / hạn chế / chưa test
-- Không chỉnh sửa `render_dashboard_html` / giao diện HTML/JS Dashboard và Discord templates (thuộc phạm vi `Non-Goals`, đã tách sang `handoff/TASK_NEXT_X5DCA_UI.md`).
-- Lưu ý minh bạch số lượng test: `handoff/TASK.md` ghi chú tham chiếu `13 passed` cho `test_x5dca_simulation.py`, tuy nhiên file `test_x5dca_simulation.py` thực tế hiện có **8** test case (`8 passed` = 100% pass).
+- Không chỉnh sửa `render_dashboard_html` / HTML/JS Dashboard và Discord templates (thuộc `Non-Goals`, tách sang `handoff/TASK_NEXT_X5DCA_UI.md`).
 
 ## Câu hỏi cho người giám sát
 - Không có.

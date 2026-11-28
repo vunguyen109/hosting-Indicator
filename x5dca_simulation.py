@@ -9,6 +9,7 @@ CẢNH BÁO KIỂM SOÁT:
 """
 
 from __future__ import annotations
+import math
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Dict, List, Optional, Tuple
@@ -82,10 +83,17 @@ class Position:
     # Ledger
     ledger: PositionLedger = field(default_factory=PositionLedger)
     status: PositionStatus = PositionStatus.OPEN
+    last_avg_entry: Optional[float] = None
+
+    def __post_init__(self) -> None:
+        if self.last_avg_entry is None and self.entry_price > 0:
+            self.last_avg_entry = float(self.entry_price)
 
     @property
     def avg_entry(self) -> float:
-        return self.current_notional / self.qty if self.qty > 0 else self.entry_price
+        if self.qty > 0:
+            return self.current_notional / self.qty
+        return self.last_avg_entry if self.last_avg_entry is not None else self.entry_price
 
     @property
     def is_open(self) -> bool:
@@ -197,6 +205,15 @@ class X5DCASimulator:
                 self.log(f"REJECTED_CONCURRENT_SAME_ASSET: {pos_id}")
                 return None
 
+        if not (
+            math.isfinite(float(actual_entry))
+            and float(actual_entry) > 0.0
+            and math.isfinite(float(planned_entry))
+            and float(planned_entry) > 0.0
+        ):
+            self.log(f"REJECTED_INVALID_PRICE: {pos_id}")
+            return None
+
         # Vốn ban đầu (nếu truyền fixed_margin thì dùng fixed_margin, ngược lại dùng 15.0 cố định theo baseline 100 equity)
         margin = fixed_margin if fixed_margin is not None else 15.0
         notional = margin * self.config.LEVERAGE  # e.g. 75.0
@@ -276,6 +293,7 @@ class X5DCASimulator:
         if self.config.RESET_TP_LADDER_ON_DCA:
             pos.ladder_base_qty = pos.qty
         pos.current_notional += dca_notional
+        pos.last_avg_entry = pos.avg_entry
         pos.dca_count += 1
         pos.last_dca_candle_ts = candle_ts
         pos.dca_trigger_reset = False
@@ -343,6 +361,7 @@ class X5DCASimulator:
 
         # Lưu lại avg_entry TRƯỚC KHI đóng partial để gán sl_price nếu là TP1
         pre_tp_avg = pos.avg_entry
+        pos.last_avg_entry = pre_tp_avg
 
         pct = self.config.TP_PCTS[tp_index]
         if self.config.RESET_TP_LADDER_ON_DCA and tp_index == len(self.config.TP_PCTS) - 1:
@@ -458,6 +477,13 @@ class X5DCASimulator:
     # CHU TRÌNH XỬ LÝ NẾN (LIFECYCLE)
     # -------------------------------------------------------------------------
     def step_candle(self, candle: Candle) -> None:
+        if not all(
+            math.isfinite(float(v)) and float(v) > 0.0
+            for v in (candle.open, candle.high, candle.low, candle.close)
+        ):
+            self.log(f"IGNORED_INVALID_CANDLE: {candle.asset}_{candle.timeframe}@{candle.ts}")
+            return
+
         for pos in list(self.positions.values()):
             if not pos.is_open or pos.asset != candle.asset or pos.timeframe != candle.timeframe:
                 continue
