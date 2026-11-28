@@ -10684,6 +10684,91 @@ class TestX5DCAEngineIntegration(unittest.TestCase):
             self.assertEqual(compare_tp_sl_geometries(c_1, lim_entry, geometries=g_one)["base"]["pending_expired_count"], 0)
             self.assertEqual(compare_tp_sl_geometries(c_5, lim_entry, geometries=g_one)["base"]["pending_expired_count"], 1)
 
+    def test_r6_14_round3_audit_regressions_cross_asset_live_replay_parity_and_partial_tp1_empty_payload(self):
+        """[Round 3 Audit Majors 1 & 2] Swapped live/replay co-closing BTC+ETH order preserves 5-slot parity; partial_tp1 with '{}' payload preserves TP1 flag."""
+        import sqlite3 as _sqlite3
+        from engine import make_advice
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            # Major 1: 5 active slots (ETH + SOL + OIL + DOGE + XAU) filled; BTC pending BUY & ETH open BUY close at same ts=10800
+            def _run_case(mode: str, swapped: bool):
+                db_p = os.path.join(tmp_dir, f"c_{mode}_{swapped}.db")
+                tr = SignalOutcomeTracker(db_path=db_p)
+                tr._sim_cfg.MAX_ACTIVE_POSITIONS = 5
+                orch = IndicatorOrchestrator(outcome_tracker=tr)
+                for a in ("ETH", "SOL", "OIL", "DOGE", "XAU"):
+                    tr.maybe_create_track(a, "1h", make_advice("BUY", "Cao", entry_price=100.0), candle_ts=0)
+                    tr.process_closed_candle(a, "1h", Candle(ts=3600, open=100.0, high=100.2, low=99.8, close=100.0))
+                tr.process_closed_candle("ETH", "1h", Candle(ts=7200, open=100.0, high=100.2, low=99.8, close=100.0))
+                tr.maybe_create_track("BTC", "1h", make_advice("BUY", "Cao", entry_price=100.0), candle_ts=7200)
+
+                base_bars = [Candle(ts=10800 - i * 3600, open=100.0, high=100.2, low=99.8, close=100.0) for i in range(60, 0, -1)]
+                btc_bar = Candle(ts=10800, open=100.0, high=100.2, low=99.8, close=100.0)
+                eth_bar = Candle(ts=10800, open=100.0, high=103.0, low=99.8, close=102.5)
+                orch._bufs["BTC"] = {"1h": CircularBuffer(300, "BTC", "1h")}
+                orch._bufs["ETH"] = {"1h": CircularBuffer(300, "ETH", "1h")}
+                for bc in base_bars:
+                    orch._bufs["BTC"]["1h"].push(bc)
+                    orch._bufs["ETH"]["1h"].push(bc)
+                orch._last_processed_close_ts[("BTC", "1h")] = 7200
+                orch._last_processed_close_ts[("ETH", "1h")] = 7200
+                orch._compute_advice_for_asset = lambda *a, **kw: None
+
+                if mode == "live":
+                    due_map = {"ETH": ["1h"], "BTC": ["1h"]} if swapped else {"BTC": ["1h"], "ETH": ["1h"]}
+                    async def _mock_fetch(asset, cfg, tf, limit=300, observed_at_utc=None, start_ts_utc=None):
+                        return [btc_bar] if asset == "BTC" else [eth_bar]
+                    orch._fetch = _mock_fetch
+                    orch._effective_observed_ts = lambda cfg, now_ts=None: 10800
+                    asyncio.run(orch._process_portfolio_close(due_map, target_close_ts=10800))
+                else:
+                    specs = [
+                        ("ETH", ["1h"], {"1h": base_bars + [eth_bar]}, {"1h": base_bars + [eth_bar]}, {"1h": 7200}),
+                        ("BTC", ["1h"], {"1h": base_bars + [btc_bar]}, {"1h": base_bars + [btc_bar]}, {"1h": 7200}),
+                    ]
+                    if not swapped:
+                        specs = list(reversed(specs))
+                    orch._replay_synced_and_backfill_portfolio(specs)
+
+                with tr._get_connection() as cc:
+                    st_btc = cc.execute("SELECT status FROM signal_tracks WHERE asset='BTC'").fetchone()[0]
+                    st_eth = cc.execute("SELECT status FROM signal_tracks WHERE asset='ETH'").fetchone()[0]
+                return st_btc, st_eth, round(tr.free_cash, 8)
+
+            res_live_a = _run_case("live", False)
+            res_live_b = _run_case("live", True)
+            res_rep_a = _run_case("replay", False)
+            res_rep_b = _run_case("replay", True)
+            self.assertEqual(res_live_a, (TrackStatus.OPEN.value, TrackStatus.CLOSED_TP3.value, 25.82853625))
+            self.assertEqual(res_live_b, res_live_a)
+            self.assertEqual(res_rep_a, res_live_a)
+            self.assertEqual(res_rep_b, res_live_a)
+
+            # Major 2: Empty '{}' payload_json on partial_tp1 track restores tp_hit_flags=[True, False, False] and never double-closes TP1
+            def _run_tp1_restart(wipe_payload: bool):
+                db_p = os.path.join(tmp_dir, f"tp1_{wipe_payload}.db")
+                t1 = SignalOutcomeTracker(db_path=db_p)
+                t1.maybe_create_track("BTC", "1h", make_advice("BUY", "Cao", entry_price=100.0), candle_ts=1000)
+                t1.process_closed_candle("BTC", "1h", Candle(ts=4600, open=100.0, high=100.2, low=99.8, close=100.0))
+                r_tp1 = t1.process_closed_candle("BTC", "1h", Candle(ts=8200, open=100.0, high=101.2, low=99.8, close=101.1))
+                self.assertEqual(r_tp1.status, TrackStatus.PARTIAL_TP1.value)
+                self.assertAlmostEqual(r_tp1.qty, 0.45, places=6)
+                del t1
+                if wipe_payload:
+                    c = _sqlite3.connect(db_p)
+                    c.execute("UPDATE signal_tracks SET payload_json = '{}' WHERE asset='BTC'")
+                    c.commit()
+                    c.close()
+                t2 = SignalOutcomeTracker(db_path=db_p)
+                self.assertTrue(t2._init_ok)
+                r_retest = t2.process_closed_candle("BTC", "1h", Candle(ts=11800, open=101.0, high=101.1, low=100.6, close=101.0))
+                return r_retest.status, round(r_retest.qty, 6), round(t2.free_cash, 6)
+
+            intact_res = _run_tp1_restart(False)
+            wiped_res = _run_tp1_restart(True)
+            self.assertEqual(intact_res, (TrackStatus.PARTIAL_TP1.value, 0.45, 91.25644))
+            self.assertEqual(wiped_res, intact_res)
+
 
 if __name__ == "__main__":
     unittest.main()
