@@ -1,4 +1,5 @@
 import asyncio
+import atexit
 import os
 import tempfile
 import unittest
@@ -10,6 +11,12 @@ from engine import (
     AdviceValidityStatus, check_advice_validity,
     TrackStatus, SignalTrack, SignalOutcomeTracker
 )
+
+# Isolate test suite from workspace production DB / state / log paths (Blocker 1)
+_TEST_SANDBOX_DIR = tempfile.TemporaryDirectory(prefix="indicator_test_sandbox_")
+atexit.register(_TEST_SANDBOX_DIR.cleanup)
+CONFIG["TRACKER_DB_PATH"] = os.path.join(_TEST_SANDBOX_DIR.name, "test_signal_tracker.db")
+CONFIG["state_file"] = os.path.join(_TEST_SANDBOX_DIR.name, "test_state.json")
 
 class TestEngine(unittest.TestCase):
     def test_circular_buffer(self):
@@ -10324,8 +10331,7 @@ class TestX5DCAEngineIntegration(unittest.TestCase):
             self.assertIn(("XAU", TrackStatus.EXPIRED.value), replay_rows)
 
             # Also test IndicatorOrchestrator._replay_synced_and_backfill_portfolio interleaves BTC before XAU across assets
-            orch = IndicatorOrchestrator()
-            orch.outcome_tracker = SignalOutcomeTracker(db_path=os.path.join(tmp_dir, "orch_port.db"))
+            orch = IndicatorOrchestrator(outcome_tracker=SignalOutcomeTracker(db_path=os.path.join(tmp_dir, "orch_port.db")))
             orch.outcome_tracker._sim_cfg.MAX_ACTIVE_POSITIONS = 2
             orch._last_processed_close_ts[("BTC", "1h")] = 1000
             orch._last_processed_close_ts[("XAU", "1h")] = 1000
@@ -10383,8 +10389,7 @@ class TestX5DCAEngineIntegration(unittest.TestCase):
             self.assertGreater(s_moved["total_equity"], s_default["total_equity"])
 
             # Dashboard /api/snapshot & /api/performance pass orchestrator buffer mark prices cleanly
-            orch = IndicatorOrchestrator()
-            orch.outcome_tracker = tracker
+            orch = IndicatorOrchestrator(outcome_tracker=tracker)
             orch._bufs["BTC"] = {"1h": CircularBuffer(10, "BTC", "1h")}
             orch._bufs["BTC"]["1h"].push(Candle(ts=15400, open=95.0, high=100.2, low=95.0, close=100.0))
             srv = DashboardServer(orch, "127.0.0.1", 0)
@@ -10477,6 +10482,207 @@ class TestX5DCAEngineIntegration(unittest.TestCase):
         self.assertEqual(q_res["g_1_2"]["closed_count"], 1)
         self.assertEqual(q_res["g_10_20"]["closed_count"], 0)
         self.assertEqual(q_res["g_10_20"]["fixture_expired_count"], 1)
+
+    def test_r6_13_round2_audit_regressions_isolation_readonly_live_replay_parity_and_tp_precision(self):
+        """[Round 2 Audit Blockers 1-2 & Majors 1-6] Covers sandbox isolation, read-only startup recovery, live/replay parity, mark ts priority, empty/corrupt JSON fail-closed, TP exact precision parity, and Q1 pending expiry."""
+        import json
+        import sqlite3 as _sqlite3
+        from unittest.mock import MagicMock
+        from engine import compare_tp_sl_geometries, make_advice
+
+        # Blocker 1: Test suite sandbox prevents touching external workspace DB
+        self.assertIn("indicator_test_sandbox_", CONFIG["TRACKER_DB_PATH"])
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            ext_db = os.path.join(tmp_dir, "external_prod.db")
+            ext_c = _sqlite3.connect(ext_db)
+            ext_c.execute("""
+                CREATE TABLE signal_tracks (
+                    track_id TEXT PRIMARY KEY, created_at_ts INTEGER NOT NULL, asset TEXT NOT NULL,
+                    timeframe TEXT NOT NULL, direction TEXT NOT NULL, confidence TEXT NOT NULL,
+                    confidence_score INTEGER NOT NULL, status TEXT NOT NULL, entry_type TEXT NOT NULL,
+                    planned_entry REAL NOT NULL, actual_entry REAL, stop_loss REAL NOT NULL,
+                    tp1 REAL, tp2 REAL, tp3 REAL, realized_r REAL DEFAULT 0,
+                    realized_margin_pnl_pct REAL DEFAULT 0, entry_filled_at_ts INTEGER,
+                    closed_at_ts INTEGER, expiry_at_ts INTEGER NOT NULL, result_note TEXT, payload_json TEXT NOT NULL
+                )
+            """)
+            ext_c.execute(
+                "INSERT INTO signal_tracks VALUES ('prod1', 1700000000, 'BTC', '1h', 'BUY', 'Cao', 4, 'open', 'now', 100, 100, 95, 101, NULL, NULL, 0, 0, 1700003600, NULL, 0, '', '{}')"
+            )
+            ext_c.commit()
+            ext_c.close()
+            _ = IndicatorOrchestrator()
+            ext_chk = _sqlite3.connect(ext_db)
+            self.assertEqual(ext_chk.execute("SELECT COUNT(*) FROM signal_tracks WHERE track_id='prod1'").fetchone()[0], 1)
+            ext_chk.close()
+
+            # Blocker 2: Orchestrator construction under temporary read-only DB does NOT crash & auto-heals once writable
+            ro_db = os.path.join(tmp_dir, "ro_orch.db")
+            t_seed = SignalOutcomeTracker(db_path=ro_db)
+            t_seed.maybe_create_track("BTC", "1h", make_advice("BUY", "Cao", entry_price=100.0), candle_ts=1000)
+            t_seed.process_closed_candle("BTC", "1h", Candle(ts=4600, open=100.0, high=100.2, low=99.8, close=100.0))
+            del t_seed
+
+            orig_conn_fn = SignalOutcomeTracker._get_connection
+
+            @staticmethod
+            def _ro_conn(self_t, isolation_level=""):
+                conn = _sqlite3.connect(self_t.db_path, timeout=10.0, isolation_level=isolation_level)
+                conn.row_factory = _sqlite3.Row
+                conn.execute("PRAGMA query_only = ON;")
+                return conn
+
+            import contextlib as _ctx
+            try:
+                SignalOutcomeTracker._get_connection = lambda self_t, isolation_level="": _ctx.closing(_ro_conn(self_t, isolation_level))
+                orch_ro = IndicatorOrchestrator(tracker_db_path=ro_db)
+                self.assertFalse(orch_ro.outcome_tracker._init_ok)
+                self.assertIsNone(orch_ro.outcome_tracker.process_closed_candle("BTC", "1h", Candle(ts=8200, open=100.0, high=100.2, low=99.8, close=100.0)))
+            finally:
+                SignalOutcomeTracker._get_connection = orig_conn_fn
+
+            healed = orch_ro.outcome_tracker.process_closed_candle("BTC", "1h", Candle(ts=8200, open=100.0, high=100.2, low=99.8, close=100.0))
+            self.assertIsNotNone(healed)
+            self.assertTrue(orch_ro.outcome_tracker._init_ok)
+            self.assertAlmostEqual(orch_ro.outcome_tracker.free_cash, 84.9625, places=4)
+
+            # Major 1 Scenario A: Same shared close timestamp (1h pending BUY + 4h open BUY hits TP3) matches live & replay
+            def _run_shared_close(mode: str):
+                db_m1 = os.path.join(tmp_dir, f"m1_{mode}.db")
+                tr_m1 = SignalOutcomeTracker(db_path=db_m1)
+                orch_m1 = IndicatorOrchestrator(outcome_tracker=tr_m1)
+                tr_m1.maybe_create_track("BTC", "4h", make_advice("BUY", "Cao", entry_price=100.0), candle_ts=10800)
+                tr_m1.process_closed_candle("BTC", "4h", Candle(ts=14400, open=100.0, high=100.2, low=99.8, close=100.0))
+                tr_m1.maybe_create_track("BTC", "1h", make_advice("BUY", "Cao", entry_price=100.0), candle_ts=25200)
+
+                t288 = 28800
+                bar_4h = Candle(ts=t288, open=100.0, high=103.0, low=99.8, close=102.5)
+                bar_1h = Candle(ts=t288, open=100.0, high=103.0, low=99.8, close=102.5)
+                base_1h = [Candle(ts=t288 - i * 3600, open=100.0, high=100.4, low=99.6, close=100.0) for i in range(60, 0, -1)]
+                base_4h = [Candle(ts=t288 - i * 14400, open=100.0, high=100.4, low=99.6, close=100.0) for i in range(60, 0, -1)]
+                orch_m1._bufs["BTC"] = {
+                    "1h": CircularBuffer(300, "BTC", "1h"),
+                    "4h": CircularBuffer(300, "BTC", "4h"),
+                }
+                for bc in base_1h:
+                    orch_m1._bufs["BTC"]["1h"].push(bc)
+                for bc in base_4h:
+                    orch_m1._bufs["BTC"]["4h"].push(bc)
+                orch_m1._last_processed_close_ts[("BTC", "1h")] = 25200
+                orch_m1._last_processed_close_ts[("BTC", "4h")] = 14400
+                orch_m1._compute_advice_for_asset = lambda *a, **kw: None
+                if mode == "replay":
+                    raw_s = {"1h": base_1h + [bar_1h], "4h": base_4h + [bar_4h]}
+                    orch_m1._replay_synced_and_backfill_asset("BTC", ["1h", "4h"], raw_s, raw_s, {"1h": 25200, "4h": 14400})
+                else:
+                    async def _mock_fetch(asset, cfg, tf, limit=300, observed_at_utc=None, start_ts_utc=None):
+                        return [bar_1h] if tf == "1h" else [bar_4h]
+                    orch_m1._fetch = _mock_fetch
+                    orch_m1._effective_observed_ts = lambda cfg, now_ts=None: t288
+                    asyncio.run(orch_m1._process_asset_close("BTC", ["1h", "4h"], target_close_ts=t288))
+                with tr_m1._get_connection() as cc:
+                    st1h = cc.execute("SELECT status FROM signal_tracks WHERE asset='BTC' AND timeframe='1h'").fetchone()[0]
+                return st1h, round(tr_m1.free_cash, 8)
+
+            self.assertEqual(_run_shared_close("live"), _run_shared_close("replay"))
+            self.assertEqual(_run_shared_close("live"), (TrackStatus.OPEN.value, 85.97853625))
+
+            # Major 1 Scenario B: Unsynced XAU tail bar at T runs chronologically BEFORE synced BTC close at T+3600
+            def _run_unsynced_vs_sync():
+                db_us = os.path.join(tmp_dir, "unsync_tail.db")
+                tr_us = SignalOutcomeTracker(db_path=db_us)
+                orch_us = IndicatorOrchestrator(outcome_tracker=tr_us)
+                # Hold 4 open slots (ETH, SOL, OIL, DOGE) + BTC = 5 slots at T=4600; BTC closes at T=8200
+                tr_us._sim_cfg.MAX_ACTIVE_POSITIONS = 5
+                for idx_a, a in enumerate(("ETH", "SOL", "OIL", "DOGE")):
+                    tr_us.maybe_create_track(a, "1h", make_advice("BUY", "Cao", entry_price=100.0), candle_ts=1000)
+                    tr_us.process_closed_candle(a, "1h", Candle(ts=1000 + 3600, open=100.0, high=100.2, low=99.8, close=100.0))
+                tr_us.maybe_create_track("BTC", "1h", make_advice("BUY", "Cao", entry_price=100.0), candle_ts=1000)
+                tr_us.process_closed_candle("BTC", "1h", Candle(ts=4600, open=100.0, high=100.2, low=99.8, close=100.0))
+                # XAU pending limit at 100 triggers at T=4600 while XAU 4h is empty (unsynced tail!), BTC closes TP3 at T=8200
+                tr_us.maybe_create_track("XAU", "1h", make_advice("BUY", "Cao", entry_price=100.0), candle_ts=1000)
+                orch_us._last_processed_close_ts[("BTC", "1h")] = 4600
+                orch_us._bufs["BTC"] = {"1h": CircularBuffer(300, "BTC", "1h")}
+                orch_us._bufs["XAU"] = {"1h": CircularBuffer(300, "XAU", "1h"), "4h": CircularBuffer(300, "XAU", "4h")}
+                b_pre = [Candle(ts=4600 - i * 3600, open=100.0, high=100.2, low=99.8, close=100.0) for i in range(60, -1, -1)]
+                for bc in b_pre:
+                    orch_us._bufs["BTC"]["1h"].push(bc)
+                xau_raw = [Candle(ts=4600, open=100.0, high=100.2, low=99.8, close=100.0)]
+                orch_us._bufs["XAU"]["1h"].push(xau_raw[0])
+                btc_sync = b_pre + [Candle(ts=8200, open=100.0, high=103.0, low=99.8, close=102.5)]
+                orch_us._compute_advice_for_asset = lambda *a, **kw: None
+                orch_us._replay_synced_and_backfill_portfolio([
+                    ("BTC", ["1h"], {"1h": btc_sync}, {"1h": btc_sync}, {"1h": 4600}),
+                    ("XAU", ["1h", "4h"], {"1h": xau_raw, "4h": []}, {"1h": xau_raw, "4h": []}, {"1h": 1000, "4h": 0}),
+                ])
+                with tr_us._get_connection() as cc:
+                    st_xau = cc.execute("SELECT status FROM signal_tracks WHERE asset='XAU'").fetchone()[0]
+                return st_xau, round(tr_us.free_cash, 8)
+
+            self.assertEqual(_run_unsynced_vs_sync(), (TrackStatus.EXPIRED.value, 40.86603625))
+
+            # Major 2: Older buffer mark (ts=4600 @ 100) NEVER overwrites newer tracker mark (ts=8200 @ 90)
+            tr_mk = SignalOutcomeTracker(db_path=os.path.join(tmp_dir, "mk_prio.db"))
+            tr_mk.maybe_create_track("BTC", "1h", make_advice("BUY", "Cao", entry_price=100.0), candle_ts=1000)
+            tr_mk.process_closed_candle("BTC", "1h", Candle(ts=4600, open=100.0, high=100.2, low=99.8, close=100.0))
+            tr_mk.process_closed_candle("BTC", "1h", Candle(ts=8200, open=100.0, high=100.2, low=89.5, close=90.0))
+            orch_mk = IndicatorOrchestrator(outcome_tracker=tr_mk)
+            orch_mk._bufs["BTC"] = {"1h": CircularBuffer(10, "BTC", "1h")}
+            orch_mk._bufs["BTC"]["1h"].push(Candle(ts=4600, open=100.0, high=100.2, low=99.8, close=100.0))
+            srv_mk = DashboardServer(orch_mk, "127.0.0.1", 0)
+            req_mk = MagicMock()
+            req_mk.query = {"asset": "ALL", "tf": "ALL", "confidence": "ALL", "limit": "20"}
+
+            async def _get_mk():
+                r1 = await srv_mk.handle_snapshot(req_mk)
+                r2 = await srv_mk.handle_performance(req_mk)
+                return json.loads(r1.text), json.loads(r2.text)
+
+            s_d, p_d = asyncio.run(_get_mk())
+            self.assertAlmostEqual(s_d["tracker_summary"]["total_equity"], 92.4625, places=4)
+            self.assertAlmostEqual(p_d["metrics"]["total_equity"], 92.4625, places=4)
+
+            # Major 4: Empty/sparse JSON recovers from SQL cols; malformed non-JSON refuses partial _init_ok
+            db_m4 = os.path.join(tmp_dir, "m4_corrupt.db")
+            t_m4 = SignalOutcomeTracker(db_path=db_m4)
+            t_m4.maybe_create_track("BTC", "1h", make_advice("BUY", "Cao", entry_price=100.0), candle_ts=1000)
+            t_m4.process_closed_candle("BTC", "1h", Candle(ts=4600, open=100.0, high=100.2, low=99.8, close=100.0))
+            del t_m4
+            c4 = _sqlite3.connect(db_m4)
+            c4.execute("UPDATE signal_tracks SET payload_json = '{}' WHERE asset='BTC'")
+            c4.commit()
+            c4.close()
+            t_m4_ok = SignalOutcomeTracker(db_path=db_m4)
+            self.assertTrue(t_m4_ok._init_ok)
+            self.assertIn("BTC_1h", t_m4_ok._active_tracks)
+
+            c4b = _sqlite3.connect(db_m4)
+            c4b.execute("UPDATE signal_tracks SET payload_json = '{bad_json' WHERE asset='BTC'")
+            c4b.commit()
+            c4b.close()
+            t_m4_bad = SignalOutcomeTracker(db_path=db_m4)
+            self.assertFalse(t_m4_bad._init_ok)
+
+            # Major 5: Published TP1 on BUY@100.1234 (101.1246) triggers exact execution at high=101.1246
+            tr_tp = SignalOutcomeTracker(db_path=os.path.join(tmp_dir, "tp_exact.db"))
+            adv_exact = make_advice("BUY", "Cao", entry_price=100.1234)
+            pub_tp1 = adv_exact.tp_levels[0]["price"]
+            self.assertEqual(pub_tp1, 101.1246)
+            tr_tp.maybe_create_track("BTC", "1h", adv_exact, candle_ts=1000)
+            tr_tp.process_closed_candle("BTC", "1h", Candle(ts=4600, open=100.1234, high=100.2, low=100.0, close=100.1234))
+            r_tp_exact = tr_tp.process_closed_candle("BTC", "1h", Candle(ts=8200, open=100.2, high=pub_tp1, low=100.1, close=pub_tp1))
+            self.assertEqual(r_tp_exact.status, TrackStatus.PARTIAL_TP1.value)
+            self.assertTrue(r_tp_exact.tp_hit_flags[0])
+
+            # Major 6: compare_tp_sl_geometries fixed_atr only counts pending_expired_count after 5 unfilled bars
+            c_0 = [Candle(ts=1700000000, open=100.0, high=100.5, low=99.5, close=100.0)]
+            c_1 = c_0 + [Candle(ts=1700003600, open=100.0, high=100.5, low=99.5, close=100.0)]
+            c_5 = c_0 + [Candle(ts=1700000000 + i * 3600, open=100.0, high=100.5, low=99.5, close=100.0) for i in range(1, 6)]
+            lim_entry = [{"candle_index": 0, "direction": "BUY", "entry_type": "wait_pullback", "planned_entry": 90.0, "atr": 1.0}]
+            g_one = [{"name": "base", "sl_atr": 1.0, "tp1_atr": 1.0, "tp2_atr": 2.0}]
+            self.assertEqual(compare_tp_sl_geometries(c_0, lim_entry, geometries=g_one)["base"]["pending_expired_count"], 0)
+            self.assertEqual(compare_tp_sl_geometries(c_1, lim_entry, geometries=g_one)["base"]["pending_expired_count"], 0)
+            self.assertEqual(compare_tp_sl_geometries(c_5, lim_entry, geometries=g_one)["base"]["pending_expired_count"], 1)
 
 
 if __name__ == "__main__":

@@ -130,6 +130,7 @@ class SimConfig:
     # TP Ladder percentages
     TP_TIERS: Tuple[float, float, float] = (0.010, 0.015, 0.020)  # +1.0%, +1.5%, +2.0%
     TP_PCTS: Tuple[float, float, float] = (0.40, 0.35, 0.25)
+    TP_PRICE_DECIMALS: Optional[int] = None
 
 
 class X5DCASimulator:
@@ -146,6 +147,25 @@ class X5DCASimulator:
     # -------------------------------------------------------------------------
     # HÀM TOÁN HỌC & PROXY
     # -------------------------------------------------------------------------
+    @staticmethod
+    def calc_tp_price(
+        base_price: float,
+        direction: "Direction | str",
+        delta: float,
+        decimals: Optional[int] = None,
+    ) -> float:
+        is_buy = (direction == Direction.BUY or direction == "BUY")
+        raw = float(base_price) * (1.0 + float(delta)) if is_buy else float(base_price) * (1.0 - float(delta))
+        return round(raw, int(decimals)) if decimals is not None else raw
+
+    def calc_tp_target(self, pos: Position, tp_index: int) -> float:
+        return self.calc_tp_price(
+            pos.avg_entry,
+            pos.direction,
+            self.config.TP_TIERS[tp_index],
+            self.config.TP_PRICE_DECIMALS,
+        )
+
     def calc_liquidation_proxy(self, pos: Position) -> float:
         if pos.qty <= 0:
             return 0.0
@@ -509,9 +529,9 @@ class X5DCASimulator:
                 continue
 
             # Kiểm tra TP Gap tại Open
-            for i, delta in enumerate(self.config.TP_TIERS):
+            for i, _ in enumerate(self.config.TP_TIERS):
                 if not pos.tp_hit_flags[i]:
-                    target_p = pos.avg_entry * (1.0 + delta) if pos.direction == Direction.BUY else pos.avg_entry * (1.0 - delta)
+                    target_p = self.calc_tp_target(pos, i)
                     tp_gap = (candle.open >= target_p) if pos.direction == Direction.BUY else (candle.open <= target_p)
                     if tp_gap:
                         self.close_partial_tp(pos, i, target_p)
@@ -546,9 +566,9 @@ class X5DCASimulator:
                     continue
 
                 # 2. Nhịp thuận lợi sau (Low -> High)
-                for i, delta in enumerate(self.config.TP_TIERS):
+                for i, _ in enumerate(self.config.TP_TIERS):
                     if not pos.tp_hit_flags[i]:
-                        target_p = pos.avg_entry * (1.0 + delta)
+                        target_p = self.calc_tp_target(pos, i)
                         if candle.high >= target_p:
                             self.close_partial_tp(pos, i, target_p)
 
@@ -576,9 +596,9 @@ class X5DCASimulator:
                     continue
 
                 # Short: High -> Low
-                for i, delta in enumerate(self.config.TP_TIERS):
+                for i, _ in enumerate(self.config.TP_TIERS):
                     if not pos.tp_hit_flags[i]:
-                        target_p = pos.avg_entry * (1.0 - delta)
+                        target_p = self.calc_tp_target(pos, i)
                         if candle.low <= target_p:
                             self.close_partial_tp(pos, i, target_p)
 
