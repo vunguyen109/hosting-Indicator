@@ -5536,9 +5536,11 @@ class TestRound12AuditFixes(unittest.TestCase):
         async def _run():
             with tempfile.TemporaryDirectory() as tmp_dir:
                 orig_assets = CONFIG["assets"]
+                orig_rule_disp = CONFIG.get("DISCORD_RULE_SIGNALS_ENABLED", False)
                 orig_sleep = asyncio.sleep
                 try:
                     CONFIG["assets"] = {"BTC": {**orig_assets["BTC"], "timeframes": ["1h", "4h"]}}
+                    CONFIG["DISCORD_RULE_SIGNALS_ENABLED"] = True
                     async def _no_sleep(_): return None
                     asyncio.sleep = _no_sleep
 
@@ -5575,6 +5577,7 @@ class TestRound12AuditFixes(unittest.TestCase):
                     self.assertTrue(any(ts == t5 for _, ts in spy.sent))
                 finally:
                     CONFIG["assets"] = orig_assets
+                    CONFIG["DISCORD_RULE_SIGNALS_ENABLED"] = orig_rule_disp
                     asyncio.sleep = orig_sleep
 
         asyncio.run(_run())
@@ -5721,9 +5724,11 @@ class TestRound13AuditFixes(unittest.TestCase):
         async def _run():
             with tempfile.TemporaryDirectory() as tmp_dir:
                 orig_assets = CONFIG["assets"]
+                orig_rule_disp = CONFIG.get("DISCORD_RULE_SIGNALS_ENABLED", False)
                 orig_sleep = asyncio.sleep
                 try:
                     CONFIG["assets"] = {"BTC": {**orig_assets["BTC"], "timeframes": ["1h"]}}
+                    CONFIG["DISCORD_RULE_SIGNALS_ENABLED"] = True
                     async def _no_sleep(_): return None
                     asyncio.sleep = _no_sleep
 
@@ -5756,6 +5761,7 @@ class TestRound13AuditFixes(unittest.TestCase):
                     self.assertIn("ATR_SPIKE", emitted_types)
                 finally:
                     CONFIG["assets"] = orig_assets
+                    CONFIG["DISCORD_RULE_SIGNALS_ENABLED"] = orig_rule_disp
                     asyncio.sleep = orig_sleep
 
         asyncio.run(_run())
@@ -5989,36 +5995,41 @@ class TestRound14AuditFixes(unittest.TestCase):
                 return True
 
         async def _run():
-            with tempfile.TemporaryDirectory() as tmp_dir:
-                orch = IndicatorOrchestrator()
-                tracker = SignalOutcomeTracker(db_path=os.path.join(tmp_dir, "r14_min1.db"))
-                orch.outcome_tracker = tracker
-                spy = _SpyNotifier()
-                orch._notifier = spy
-                buf = CircularBuffer(300, "BTC", "1h")
-                for c in hist: buf.push(c)
-                orch._bufs["BTC"] = {"1h": buf}
-                orch._last_processed_close_ts[("BTC", "1h")] = t0
-                orch._seed_rules_from_buffer("BTC", "1h", buf)
+            orig_rule_disp = CONFIG.get("DISCORD_RULE_SIGNALS_ENABLED", False)
+            CONFIG["DISCORD_RULE_SIGNALS_ENABLED"] = True
+            try:
+                with tempfile.TemporaryDirectory() as tmp_dir:
+                    orch = IndicatorOrchestrator()
+                    tracker = SignalOutcomeTracker(db_path=os.path.join(tmp_dir, "r14_min1.db"))
+                    orch.outcome_tracker = tracker
+                    spy = _SpyNotifier()
+                    orch._notifier = spy
+                    buf = CircularBuffer(300, "BTC", "1h")
+                    for c in hist: buf.push(c)
+                    orch._bufs["BTC"] = {"1h": buf}
+                    orch._last_processed_close_ts[("BTC", "1h")] = t0
+                    orch._seed_rules_from_buffer("BTC", "1h", buf)
 
-                async def _mock_fetch(asset, cfg, tf, limit=5, observed_at_utc=None, start_ts_utc=None):
-                    return [breakout]
-                orch._fetch = _mock_fetch
+                    async def _mock_fetch(asset, cfg, tf, limit=5, observed_at_utc=None, start_ts_utc=None):
+                        return [breakout]
+                    orch._fetch = _mock_fetch
 
-                # Poll 1: Discord succeeds, but SQLite write fails -> checkpoint stays at t0
-                orig_save = tracker._save_track
-                tracker._save_track = lambda *a, **kw: False
-                await orch._process_asset_close("BTC", ["1h"], target_close_ts=t1)
-                await asyncio.sleep(0)
-                first_bb_count = sum(1 for st, ts in spy.sent if st == "BB_BREAKOUT_UP" and ts == t1)
-                self.assertEqual(first_bb_count, 1)
+                    # Poll 1: Discord succeeds, but SQLite write fails -> checkpoint stays at t0
+                    orig_save = tracker._save_track
+                    tracker._save_track = lambda *a, **kw: False
+                    await orch._process_asset_close("BTC", ["1h"], target_close_ts=t1)
+                    await asyncio.sleep(0)
+                    first_bb_count = sum(1 for st, ts in spy.sent if st == "BB_BREAKOUT_UP" and ts == t1)
+                    self.assertEqual(first_bb_count, 1)
 
-                # Poll 2: SQLite recovers and replays t1 -> BB_BREAKOUT_UP MUST NOT be dispatched a second time!
-                tracker._save_track = orig_save
-                await orch._process_asset_close("BTC", ["1h"], target_close_ts=t1)
-                await asyncio.sleep(0)
-                second_bb_count = sum(1 for st, ts in spy.sent if st == "BB_BREAKOUT_UP" and ts == t1)
-                self.assertEqual(second_bb_count, 1)
+                    # Poll 2: SQLite recovers and replays t1 -> BB_BREAKOUT_UP MUST NOT be dispatched a second time!
+                    tracker._save_track = orig_save
+                    await orch._process_asset_close("BTC", ["1h"], target_close_ts=t1)
+                    await asyncio.sleep(0)
+                    second_bb_count = sum(1 for st, ts in spy.sent if st == "BB_BREAKOUT_UP" and ts == t1)
+                    self.assertEqual(second_bb_count, 1)
+            finally:
+                CONFIG["DISCORD_RULE_SIGNALS_ENABLED"] = orig_rule_disp
 
         asyncio.run(_run())
 
@@ -6106,45 +6117,50 @@ class TestRound15AuditFixes(unittest.TestCase):
                 return True
 
         async def _run():
-            with tempfile.TemporaryDirectory() as tmp_dir:
-                orch = IndicatorOrchestrator()
-                tracker = SignalOutcomeTracker(db_path=os.path.join(tmp_dir, "r15_min1.db"))
-                orch.outcome_tracker = tracker
-                spy = _SelectiveNotifier()
-                orch._notifier = spy
+            orig_rule_disp = CONFIG.get("DISCORD_RULE_SIGNALS_ENABLED", False)
+            CONFIG["DISCORD_RULE_SIGNALS_ENABLED"] = True
+            try:
+                with tempfile.TemporaryDirectory() as tmp_dir:
+                    orch = IndicatorOrchestrator()
+                    tracker = SignalOutcomeTracker(db_path=os.path.join(tmp_dir, "r15_min1.db"))
+                    orch.outcome_tracker = tracker
+                    spy = _SelectiveNotifier()
+                    orch._notifier = spy
 
-                buf = CircularBuffer(300, "BTC", "1h")
-                for c in hist: buf.push(c)
-                orch._bufs["BTC"] = {"1h": buf}
-                orch._last_processed_close_ts[("BTC", "1h")] = t0
-                orch._seed_rules_from_buffer("BTC", "1h", buf)
+                    buf = CircularBuffer(300, "BTC", "1h")
+                    for c in hist: buf.push(c)
+                    orch._bufs["BTC"] = {"1h": buf}
+                    orch._last_processed_close_ts[("BTC", "1h")] = t0
+                    orch._seed_rules_from_buffer("BTC", "1h", buf)
 
-                # Create a REAL active track so process_closed_candle calls _save_track and triggers _stream_write_failed!
-                adv = TradeAdvice(action="BUY", confidence="Cao", confidence_score=4, entry_type="now", entry_price=105.0, stop_loss=95.0, take_profit_1=250.0)
-                tracker.maybe_create_track("BTC", "1h", adv, candle_ts=t0)
+                    # Create a REAL active track so process_closed_candle calls _save_track and triggers _stream_write_failed!
+                    adv = TradeAdvice(action="BUY", confidence="Cao", confidence_score=4, entry_type="now", entry_price=105.0, stop_loss=95.0, take_profit_1=250.0)
+                    tracker.maybe_create_track("BTC", "1h", adv, candle_ts=t0)
 
-                async def _mock_fetch(asset, cfg, tf, limit=5, observed_at_utc=None, start_ts_utc=None):
-                    return [breakout]
-                orch._fetch = _mock_fetch
+                    async def _mock_fetch(asset, cfg, tf, limit=5, observed_at_utc=None, start_ts_utc=None):
+                        return [breakout]
+                    orch._fetch = _mock_fetch
 
-                # Poll 1: SQLite write fails -> checkpoint MUST stay at t0; BB_BREAKOUT_UP succeeds, EMA_CROSS_UP fails once!
-                orig_save = tracker._save_track
-                tracker._save_track = lambda *a, **kw: False
-                await orch._process_asset_close("BTC", ["1h"], target_close_ts=t1)
-                await asyncio.sleep(0)
-                self.assertTrue(tracker._stream_write_failed.get(("BTC", "1h")))
-                self.assertEqual(orch._last_processed_close_ts[("BTC", "1h")], t0)
-                self.assertEqual(sum(1 for st, ts in spy.attempts if st == "BB_BREAKOUT_UP" and ts == t1), 1)
-                self.assertEqual(sum(1 for st, ts in spy.attempts if st == "EMA_CROSS_UP" and ts == t1), 1)
+                    # Poll 1: SQLite write fails -> checkpoint MUST stay at t0; BB_BREAKOUT_UP succeeds, EMA_CROSS_UP fails once!
+                    orig_save = tracker._save_track
+                    tracker._save_track = lambda *a, **kw: False
+                    await orch._process_asset_close("BTC", ["1h"], target_close_ts=t1)
+                    await asyncio.sleep(0)
+                    self.assertTrue(tracker._stream_write_failed.get(("BTC", "1h")))
+                    self.assertEqual(orch._last_processed_close_ts[("BTC", "1h")], t0)
+                    self.assertEqual(sum(1 for st, ts in spy.attempts if st == "BB_BREAKOUT_UP" and ts == t1), 1)
+                    self.assertEqual(sum(1 for st, ts in spy.attempts if st == "EMA_CROSS_UP" and ts == t1), 1)
 
-                # Poll 2: SQLite recovers and replays t1 -> checkpoint advances to t1,
-                # BB_BREAKOUT_UP stays at 1 (deduped), EMA_CROSS_UP retries to 2 (succeeds)!
-                tracker._save_track = orig_save
-                await orch._process_asset_close("BTC", ["1h"], target_close_ts=t1)
-                await asyncio.sleep(0)
-                self.assertEqual(orch._last_processed_close_ts[("BTC", "1h")], t1)
-                self.assertEqual(sum(1 for st, ts in spy.attempts if st == "BB_BREAKOUT_UP" and ts == t1), 1)
-                self.assertEqual(sum(1 for st, ts in spy.attempts if st == "EMA_CROSS_UP" and ts == t1), 2)
+                    # Poll 2: SQLite recovers and replays t1 -> checkpoint advances to t1,
+                    # BB_BREAKOUT_UP stays at 1 (deduped), EMA_CROSS_UP retries to 2 (succeeds)!
+                    tracker._save_track = orig_save
+                    await orch._process_asset_close("BTC", ["1h"], target_close_ts=t1)
+                    await asyncio.sleep(0)
+                    self.assertEqual(orch._last_processed_close_ts[("BTC", "1h")], t1)
+                    self.assertEqual(sum(1 for st, ts in spy.attempts if st == "BB_BREAKOUT_UP" and ts == t1), 1)
+                    self.assertEqual(sum(1 for st, ts in spy.attempts if st == "EMA_CROSS_UP" and ts == t1), 2)
+            finally:
+                CONFIG["DISCORD_RULE_SIGNALS_ENABLED"] = orig_rule_disp
 
         asyncio.run(_run())
 
@@ -6661,12 +6677,14 @@ class TestRound19AuditFixes(unittest.TestCase):
 
         async def _run():
             orig_assets = CONFIG["assets"]
+            orig_rule_disp = CONFIG.get("DISCORD_RULE_SIGNALS_ENABLED", False)
             orig_sleep = asyncio.sleep
             base = 1_800_000_000.0
             now_box = [base]
 
             try:
                 CONFIG["assets"] = {"BTC": {**orig_assets["BTC"], "timeframes": ["1h"]}}
+                CONFIG["DISCORD_RULE_SIGNALS_ENABLED"] = True
 
                 async def _fast_sleep(_):
                     await orig_sleep(0)
@@ -6737,6 +6755,7 @@ class TestRound19AuditFixes(unittest.TestCase):
                     self.assertNotIn(deliv_key, orch._deferred_retries)
             finally:
                 CONFIG["assets"] = orig_assets
+                CONFIG["DISCORD_RULE_SIGNALS_ENABLED"] = orig_rule_disp
                 asyncio.sleep = orig_sleep
 
         asyncio.run(_run())
@@ -6754,12 +6773,14 @@ class TestRound19AuditFixes(unittest.TestCase):
 
         async def _run():
             orig_assets = CONFIG["assets"]
+            orig_rule_disp = CONFIG.get("DISCORD_RULE_SIGNALS_ENABLED", False)
             orig_sleep = asyncio.sleep
             base = 1_800_000_000.0
             now_box = [base]
 
             try:
                 CONFIG["assets"] = {"BTC": {**orig_assets["BTC"], "timeframes": ["1h"]}}
+                CONFIG["DISCORD_RULE_SIGNALS_ENABLED"] = True
 
                 async def _advancing_sleep(delay):
                     if delay and delay > 0:
@@ -6821,6 +6842,7 @@ class TestRound19AuditFixes(unittest.TestCase):
                     self.assertNotIn(deliv_key, orch._deferred_retries)
             finally:
                 CONFIG["assets"] = orig_assets
+                CONFIG["DISCORD_RULE_SIGNALS_ENABLED"] = orig_rule_disp
                 asyncio.sleep = orig_sleep
 
         asyncio.run(_run())
@@ -6844,6 +6866,8 @@ class TestRound19AuditFixes(unittest.TestCase):
             orig_webhook = CONFIG.get("discord_webhook_url", "")
             orig_flush_iv = CONFIG.get("state_flush_interval", 60)
             orig_disk_iv = CONFIG.get("disk_check_interval", 300)
+            orig_rule_disp = CONFIG.get("DISCORD_RULE_SIGNALS_ENABLED", False)
+            orig_startup_disp = CONFIG.get("DISCORD_STARTUP_ALERT_ENABLED", False)
             orig_sleep = asyncio.sleep
             now_box = [sat_now]
             sleep_heap = []
@@ -6873,6 +6897,8 @@ class TestRound19AuditFixes(unittest.TestCase):
                     CONFIG["state_file"] = os.path.join(tmp_dir, "state.json")
                     CONFIG["state_flush_interval"] = 5000
                     CONFIG["disk_check_interval"] = 5000
+                    CONFIG["DISCORD_RULE_SIGNALS_ENABLED"] = True
+                    CONFIG["DISCORD_STARTUP_ALERT_ENABLED"] = True
 
                     asyncio.sleep = _virtual_sleep
 
@@ -6961,6 +6987,8 @@ class TestRound19AuditFixes(unittest.TestCase):
                     CONFIG["state_file"] = orig_state_file
                     CONFIG["state_flush_interval"] = orig_flush_iv
                     CONFIG["disk_check_interval"] = orig_disk_iv
+                    CONFIG["DISCORD_RULE_SIGNALS_ENABLED"] = orig_rule_disp
+                    CONFIG["DISCORD_STARTUP_ALERT_ENABLED"] = orig_startup_disp
                     asyncio.sleep = orig_sleep
 
         asyncio.run(_run())
@@ -6982,12 +7010,14 @@ class TestRound20AuditFixes(unittest.TestCase):
 
         async def _run():
             orig_assets = CONFIG["assets"]
+            orig_rule_disp = CONFIG.get("DISCORD_RULE_SIGNALS_ENABLED", False)
             orig_sleep = asyncio.sleep
             base = 1_800_000_000.0
             now_box = [base]
 
             try:
                 CONFIG["assets"] = {"BTC": {**orig_assets["BTC"], "timeframes": ["1h"]}}
+                CONFIG["DISCORD_RULE_SIGNALS_ENABLED"] = True
 
                 async def _fast_sleep(_):
                     await orig_sleep(0)
@@ -7051,6 +7081,7 @@ class TestRound20AuditFixes(unittest.TestCase):
                         self.assertEqual(sess.calls, 6)
             finally:
                 CONFIG["assets"] = orig_assets
+                CONFIG["DISCORD_RULE_SIGNALS_ENABLED"] = orig_rule_disp
                 asyncio.sleep = orig_sleep
 
         asyncio.run(_run())
@@ -7393,6 +7424,8 @@ class TestRound21AuditFixes(unittest.TestCase):
         from engine import DiskWatchdog
 
         async def _run():
+            orig_disk_disp = CONFIG.get("DISCORD_DISK_ALERT_ENABLED", False)
+            CONFIG["DISCORD_DISK_ALERT_ENABLED"] = True
             calls = []
             outcomes = [False, True]
 
@@ -7410,13 +7443,16 @@ class TestRound21AuditFixes(unittest.TestCase):
                     raise asyncio.CancelledError()
 
             fake_stat = lambda _p: SimpleNamespace(f_blocks=100, f_frsize=1024**3, f_bfree=2)
-            with patch("engine.asyncio.sleep", side_effect=_fake_sleep), \
-                 patch("engine.os.statvfs", side_effect=fake_stat, create=True):
-                with self.assertRaises(asyncio.CancelledError):
-                    await wd.run()
+            try:
+                with patch("engine.asyncio.sleep", side_effect=_fake_sleep), \
+                     patch("engine.os.statvfs", side_effect=fake_stat, create=True):
+                    with self.assertRaises(asyncio.CancelledError):
+                        await wd.run()
 
-            self.assertEqual(len(calls), 2)
-            self.assertTrue(wd._alerted)
+                self.assertEqual(len(calls), 2)
+                self.assertTrue(wd._alerted)
+            finally:
+                CONFIG["DISCORD_DISK_ALERT_ENABLED"] = orig_disk_disp
 
         asyncio.run(_run())
 
@@ -10863,23 +10899,20 @@ class TestX5DcaUiAndDiscordAlerts(unittest.TestCase):
         leaked_url = "https://discord.com/api/webhooks/999888777/SecretAdviceToken_XYZ99"
         adv = make_advice("BUY", "Cao", entry_price=100.0, sl_rule=f"Breakeven sau TP1 ({leaked_url})")
         text = DiscordNotifier.format_advice_alert("BTC", "1h", adv)
-        embed = DiscordNotifier.format_advice_embed("BTC", "1h", adv)
 
-        self.assertIn("DCA Trigger (-80% margin)", text)
-        self.assertIn("Liq Proxy (-97.5% margin)", text)
-        self.assertIn("Breakeven sau TP1", text)
-        self.assertIn("TP1", text)
-        self.assertIn("TP2", text)
-        self.assertIn("TP3", text)
+        self.assertIn("MỞ LỆNH | BTC 1h | BUY", text)
+        self.assertIn("Entry: $100.0000", text)
+        self.assertIn("TP1 $101.0000", text)
+        self.assertIn("TP2 $101.5000", text)
+        self.assertIn("TP3 $102.0000", text)
+        self.assertNotIn("DCA Trigger", text)
+        self.assertNotIn("Liq Proxy", text)
+        self.assertNotIn("SL Rule", text)
         self.assertNotIn("1.5 × ATR", text)
         self.assertNotIn("SecretAdviceToken_XYZ99", text)
 
-        field_names = {f["name"]: f["value"] for f in embed["fields"]}
-        self.assertIn("DCA Trigger (-80% margin)", field_names)
-        self.assertIn("Liq Proxy (-97.5% margin)", field_names)
-        self.assertIn("SL Rule", field_names)
-        self.assertIn("Breakeven sau TP1", field_names["SL Rule"])
-        self.assertNotIn("SecretAdviceToken_XYZ99", field_names["SL Rule"])
+        redacted_url = DiscordNotifier.format_advice_alert("BTC", "1h", {"action": "SELL", "entry_price": 100.0, "tp_levels": [{"label": f"TP1 {leaked_url}", "price": 99.0}]})
+        self.assertNotIn("SecretAdviceToken_XYZ99", redacted_url)
 
     def test_discord_lifecycle_events_end_to_end_mocked_dispatch_and_429_redaction(self):
         from aiohttp import web
@@ -10917,24 +10950,39 @@ class TestX5DcaUiAndDiscordAlerts(unittest.TestCase):
                     orch._notifier = notifier
                     tr = orch.outcome_tracker
 
-                    # 1) DCA_FILLED + 2) BREAKEVEN_SL_ACTIVATED on BTC 1h
+                    # Khớp lệnh PENDING_ENTRY -> OPEN phải giữ im lặng (không gửi Discord)
                     tr.maybe_create_track("BTC", "1h", make_advice("BUY", "Cao", entry_price=100.0), candle_ts=1000)
                     tr.process_closed_candle("BTC", "1h", Candle(ts=4600, open=100.0, high=100.2, low=99.8, close=100.0))
+                    self.assertEqual(orch._consume_tracker_lifecycle_events(), [])
 
+                    # 1) DCA_FILLED (có % lệnh và TP mới)
                     tr.process_closed_candle("BTC", "1h", Candle(ts=8200, open=95.0, high=96.0, low=83.5, close=85.0))
                     ev_dca = orch._consume_tracker_lifecycle_events()
                     self.assertEqual([e["event_type"] for e in ev_dca], ["DCA_FILLED"])
                     orch._dispatch_tracker_lifecycle_events(ev_dca, dispatch_alerts=True)
                     await asyncio.gather(*list(orch._active_dispatch_tasks))
 
-                    # TP1 triggers BREAKEVEN_SL_ACTIVATED (avg_entry ~= 96.3659 -> TP1 = 97.3296)
-                    tr.process_closed_candle("BTC", "1h", Candle(ts=11800, open=86.0, high=98.0, low=85.5, close=97.8))
+                    # 2) BREAKEVEN_SL_ACTIVATED (chỉ báo Entry, SL, TP còn lại)
+                    tr.process_closed_candle("BTC", "1h", Candle(ts=11800, open=86.0, high=97.5, low=85.5, close=97.4))
                     ev_be = orch._consume_tracker_lifecycle_events()
                     self.assertEqual([e["event_type"] for e in ev_be], ["BREAKEVEN_SL_ACTIVATED"])
                     orch._dispatch_tracker_lifecycle_events(ev_be, dispatch_alerts=True)
                     await asyncio.gather(*list(orch._active_dispatch_tasks))
 
-                    # 3) LIQUIDATED on ETH 1h (gap-down straight below liq proxy before TP1)
+                    # 3) ORDER_EXPIRED (lệnh chờ pullback hết hạn 5 nến -> gửi Discord)
+                    adv_pullback = make_advice("SELL", "Cao", entry_price=200.0)
+                    adv_pullback.entry_type = "wait_pullback"
+                    adv_pullback.entry_zone = 200.0
+                    adv_pullback.entry_price = None
+                    tr.maybe_create_track("XAU", "1h", adv_pullback, candle_ts=2000)
+                    for step_i in range(1, 6):
+                        tr.process_closed_candle("XAU", "1h", Candle(ts=2000 + step_i * 3600, open=190.0, high=191.0, low=189.0, close=190.0))
+                    ev_exp = orch._consume_tracker_lifecycle_events()
+                    self.assertEqual([e["event_type"] for e in ev_exp], ["ORDER_EXPIRED"])
+                    orch._dispatch_tracker_lifecycle_events(ev_exp, dispatch_alerts=True)
+                    await asyncio.gather(*list(orch._active_dispatch_tasks))
+
+                    # 4) LIQUIDATED trên ETH 1h -> KHÔNG được gửi lên Discord (whitelist chặn)
                     tr.maybe_create_track("ETH", "1h", make_advice("BUY", "Cao", entry_price=100.0), candle_ts=2000)
                     tr.process_closed_candle("ETH", "1h", Candle(ts=5600, open=100.0, high=100.1, low=99.9, close=100.0))
                     tr.process_closed_candle("ETH", "1h", Candle(ts=9200, open=79.0, high=79.5, low=78.0, close=78.5))
@@ -10949,37 +10997,31 @@ class TestX5DcaUiAndDiscordAlerts(unittest.TestCase):
 
         asyncio.run(_run())
 
-        self.assertGreaterEqual(attempts["dca"], 4)  # 1st attempt got 429 then retried
+        self.assertEqual(attempts["dca"], 4)  # 1st DCA failed 429 + retry 204, BE 204, ORDER_EXPIRED 204; LIQUIDATED & OPEN sent 0
         self.assertEqual(len(received), 3)
         c0, c1, c2 = received[0]["content"], received[1]["content"], received[2]["content"]
-        self.assertIn("DCA_FILLED", c0)
-        self.assertIn("Avg Entry mới", c0)
-        self.assertIn("Margin Balance", c0)
-        self.assertIn("BREAKEVEN_SL_ACTIVATED", c1)
-        self.assertIn("sl_price = avg_entry", c1)
-        self.assertIn("DCA đã khóa", c1)
-        self.assertIn("LIQUIDATED", c2)
-        self.assertIn("forfeited_margin", c2)
-        self.assertIn("margin_refund", c2)
 
-        # Verify actual HTTP JSON embeds[0].fields received by TestServer (Minor 1)
-        f0 = {f["name"]: f["value"] for f in received[0]["embeds"][0]["fields"]}
-        self.assertEqual(f0["DCA Count"], "1")
-        self.assertIn("$84.0168", f0["DCA Fill Price"])
-        self.assertIn("$96.3347", f0["New Avg Entry"])
-        self.assertIn("18.7500 USDT", f0["Margin Balance"])
-
-        f1 = {f["name"]: f["value"] for f in received[1]["embeds"][0]["fields"]}
-        self.assertIn("$96.3347", f1["Breakeven SL (sl_price = avg_entry)"])
-        self.assertEqual(f1["DCA Status"], "DCA đã khóa (DCA Locked)")
-
-        f2 = {f["name"]: f["value"] for f in received[2]["embeds"][0]["fields"]}
-        self.assertIn("$78.9605", f2["Liquidation Price"])
-        self.assertIn("USDT", f2["Forfeited Margin"])
-        self.assertIn("USDT", f2["Margin Refund"])
-
+        # Kiểm tra không gửi embeds ở bất kỳ payload nào
         for item in received:
+            self.assertNotIn("embeds", item)
             self.assertNotIn("SuperSecretX5Token_999", item["content"])
+            for unwanted in ("Margin Balance", "DCA Trigger", "Liq Proxy", "forfeited_margin", "margin_refund", "SL Rule"):
+                self.assertNotIn(unwanted, item["content"])
+
+        self.assertIn("DCA #1 | BTC 1h | BUY", c0)
+        self.assertIn("Entry: $96.3347", c0)
+        self.assertIn("Mức DCA: $84.0168 (+25% lệnh)", c0)
+        self.assertIn("TP mới:", c0)
+        self.assertIn("TP1 $97.2980", c0)
+
+        self.assertIn("ĐẶT SL | BTC 1h | BUY", c1)
+        self.assertIn("Entry: $96.3347", c1)
+        self.assertIn("SL: $96.3347", c1)
+        self.assertIn("TP: TP2 $97.7797 | TP3 $98.2614", c1)
+
+        self.assertIn("HẾT HẠN | XAU 1h | SELL", c2)
+        self.assertIn("Entry: $200.0000", c2)
+
         self.assertNotIn("SuperSecretX5Token_999", redact("https://discord.com/api/webhooks/555/SuperSecretX5Token_999"))
 
     def test_round2_audit_fixes_regression(self):
@@ -11016,7 +11058,7 @@ class TestX5DcaUiAndDiscordAlerts(unittest.TestCase):
                 self.assertFalse(await dn.dispatch_signal(s_8200, now_ts=1002.0))
                 self.assertEqual(dn.get_last_outcome(s_11800), "delivered")
 
-                # 3) Major 1: Unsynced live 1h bar while 4h is missing still dispatches LIQUIDATED via _dispatch_live_tracker_events
+                # 3) Major 1: Unsynced live 1h bar while 4h is missing dispatches allowed DCA_FILLED (and suppresses LIQUIDATED on Discord)
                 orig_assets = dict(CONFIG["assets"])
                 try:
                     CONFIG["assets"] = {
@@ -11036,7 +11078,7 @@ class TestX5DcaUiAndDiscordAlerts(unittest.TestCase):
                     orch._notifier = _SpyNotifier()
                     t0 = 1700006400  # divisible by 14400 (co-close with 4h)
                     t_open = t0 + 3600
-                    t_liq = t0 + 7200  # non-4h bar -> 1h closes while 4h is missing at co-close t0+14400 later
+                    t_dca_bar = t0 + 7200  # non-4h bar -> 1h closes while 4h is missing at co-close t0+14400 later
                     t_co = t0 + 14400
 
                     bars_1h = [
@@ -11057,11 +11099,11 @@ class TestX5DcaUiAndDiscordAlerts(unittest.TestCase):
                         orch._seed_rules_from_buffer("BTC", tf_name, b)
 
                     orch.outcome_tracker.maybe_create_track("BTC", "1h", make_advice("BUY", "Cao", entry_price=100.0), candle_ts=t0)
-                    # Add live fill bar + liquidation bar + co-close bar on 1h while 4h lacks t_co (triggers halt before t_co & unsynced backfill for t_open, t_liq)
+                    # Add live fill bar + DCA bar + co-close bar on 1h while 4h lacks t_co (triggers halt before t_co & unsynced backfill)
                     bars_1h_live = bars_1h + [
                         Candle(ts=t_open, open=100.0, high=100.2, low=99.8, close=100.0),
-                        Candle(ts=t_liq, open=79.0, high=79.5, low=78.0, close=78.5),
-                        Candle(ts=t_co, open=79.0, high=79.5, low=78.0, close=78.5),
+                        Candle(ts=t_dca_bar, open=95.0, high=96.0, low=83.5, close=85.0),
+                        Candle(ts=t_co, open=85.0, high=86.0, low=84.5, close=85.5),
                     ]
                     async def _mock_fetch(asset, cfg, tf, limit=300, observed_at_utc=None, start_ts_utc=None):
                         return bars_1h_live if tf == "1h" else bars_4h
@@ -11072,15 +11114,22 @@ class TestX5DcaUiAndDiscordAlerts(unittest.TestCase):
 
                     await orch._process_asset_close("BTC", ["1h"], target_close_ts=t_co)
                     await asyncio.gather(*list(orch._active_dispatch_tasks))
-                    self.assertIn(("LIQUIDATED", t_liq), sent_lc)
+                    self.assertIn(("DCA_FILLED", t_dca_bar), sent_lc)
 
-                    # 4) Major 2: _pending_advice_inserts recovery calls dispatch_advice_alert once with original candle_ts
-                    orch._pending_advice_inserts[("BTC", "1h")] = (t_co + 3600, make_advice("BUY", "Cao", entry_price=105.0))
-                    orch._last_processed_close_ts[("BTC", "1h")] = t_co + 3600
-                    orch.outcome_tracker._active_tracks.clear()
+                    # 4) Major 2: _pending_advice_inserts recovery calls dispatch_advice_alert once with original candle_ts (on fresh stream XAU)
+                    CONFIG["assets"] = {
+                        "XAU": {**orig_assets["XAU"], "enabled": True, "timeframes": ["1h"]},
+                    }
+                    b_xau = CircularBuffer(300, "XAU", "1h")
+                    for bar in bars_1h:
+                        b_xau.push(bar)
+                    orch._bufs["XAU"] = {"1h": b_xau}
+                    orch._last_processed_close_ts[("XAU", "1h")] = t_co + 3600
+                    orch._startup_history_cutoff_ts[("XAU", "1h")] = t0
+                    orch._pending_advice_inserts[("XAU", "1h")] = (t_co + 3600, make_advice("BUY", "Cao", entry_price=105.0))
                     with patch.object(orch, "dispatch_advice_alert", wraps=orch.dispatch_advice_alert) as spy_adv:
                         orch._effective_observed_ts = lambda cfg, now_ts=None: t_co + 3600
-                        await orch._process_asset_close("BTC", ["1h"], target_close_ts=None)
+                        await orch._process_asset_close("XAU", ["1h"], target_close_ts=None)
                         await asyncio.gather(*list(orch._active_dispatch_tasks))
                         self.assertEqual(spy_adv.call_count, 1)
                         self.assertEqual(spy_adv.call_args.args[3], t_co + 3600)
@@ -11268,6 +11317,102 @@ __outOfOrderTest().catch((e) => { console.error(e); process.exit(1); });
                     ),
                     [],
                 )
+
+        asyncio.run(_run())
+
+
+class TestMinimalDiscordAlerts(unittest.TestCase):
+    """[R1]..[R3] Verification for minimal 4-event Discord whitelist & noise suppression."""
+
+    def test_default_noise_suppression_rules_disk_startup_liquidated(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from engine import DiskWatchdog, DiscordNotifier, Signal, make_advice
+
+        async def _run():
+            with tempfile.TemporaryDirectory() as tmp_dir:
+                db_path = os.path.join(tmp_dir, "minimal_noise.db")
+                orch = IndicatorOrchestrator(tracker_db_path=db_path)
+                sent_signals: list[str] = []
+
+                class _SpyNotifier:
+                    is_enabled = True
+                    _cooldown_seconds = 900.0
+                    async def dispatch_signal(self, sig):
+                        sent_signals.append(sig.signal_type)
+                        return True
+                    async def send(self, text: str, retries: int = 3, embed=None):
+                        sent_signals.append("RAW_SEND")
+                        return True
+                    def get_last_outcome(self, sig):
+                        return "delivered"
+
+                orch._notifier = _SpyNotifier()
+                # 1) Rule signals still append to _recent_signals for Web UI, but send ZERO Discord alerts
+                orch._rules.evaluate = lambda ind: [
+                    Signal(asset="BTC", timeframe="1h", signal_type="EMA_CROSS_UP", message="gc", price=100.0, ts=5000),
+                    Signal(asset="BTC", timeframe="1h", signal_type="RSI_OVERBOUGHT", message="ob", price=100.0, ts=5000),
+                ]
+                sigs = orch._evaluate_rules_for_candle("BTC", "1h", {"asset": "BTC", "timeframe": "1h", "close": 100.0}, 5000, dispatch_alerts=True)
+                await asyncio.sleep(0)
+                self.assertEqual(len(sigs), 2)
+                self.assertEqual(len(orch._recent_signals), 2)
+                self.assertEqual(sent_signals, [])
+
+                # 2) DiskWatchdog logs critical without sending Discord by default
+                wd = DiskWatchdog(orch._notifier, threshold_pct=90, interval_seconds=1)
+                sleeps = {"n": 0}
+                async def _fake_sleep(_):
+                    sleeps["n"] += 1
+                    if sleeps["n"] >= 2:
+                        raise asyncio.CancelledError()
+                fake_stat = lambda _p: SimpleNamespace(f_blocks=100, f_frsize=1024**3, f_bfree=2)
+                with patch("engine.asyncio.sleep", side_effect=_fake_sleep), \
+                     patch("engine.os.statvfs", side_effect=fake_stat, create=True):
+                    with self.assertRaises(asyncio.CancelledError):
+                        await wd.run()
+                self.assertEqual(sent_signals, [])
+
+                # 3) Advice open BUY + SELL dispatches minimal text (no embed)
+                adv_buy = make_advice("BUY", "Cao", entry_price=100.0)
+                sig_adv = orch.dispatch_advice_alert("BTC", "1h", adv_buy, 6000, dispatch_alerts=True)
+                await asyncio.gather(*list(orch._active_dispatch_tasks))
+                self.assertIsNotNone(sig_adv)
+                self.assertIsNone(sig_adv.embed)
+                self.assertEqual(sent_signals, ["ADVICE_BUY"])
+
+                # 4) INVALIDATED pending entry triggers ORDER_EXPIRED + rollback clears event
+                tr = orch.outcome_tracker
+                adv_xau_pb = make_advice("BUY", "Cao", entry_price=99.0)
+                adv_xau_pb.entry_type = "wait_pullback"
+                adv_xau_pb.entry_zone = 99.0
+                adv_xau_pb.entry_price = None
+                tr.maybe_create_track("XAU", "1h", adv_xau_pb, candle_ts=7000)
+                inv_adv = make_advice("BUY", "Cao", entry_price=99.0)
+                inv_adv.validity = {"status": AdviceValidityStatus.INVALIDATED.value}
+                with patch.object(tr, "_save_track", return_value=False):
+                    self.assertIsNone(tr.process_closed_candle("XAU", "1h", Candle(ts=10600, open=101.0, high=102.0, low=100.0, close=101.0), latest_advice=inv_adv))
+                self.assertEqual(tr.consume_lifecycle_events(), [])
+
+                res_inv = tr.process_closed_candle("XAU", "1h", Candle(ts=10600, open=101.0, high=102.0, low=100.0, close=101.0), latest_advice=inv_adv)
+                self.assertEqual(res_inv.status, TrackStatus.INVALIDATED.value)
+                evs_inv = tr.consume_lifecycle_events()
+                self.assertEqual([e["event_type"] for e in evs_inv], ["ORDER_EXPIRED"])
+                txt_inv = DiscordNotifier.format_lifecycle_event(evs_inv[0])
+                self.assertEqual(txt_inv, "⌛ HẾT HẠN | XAU 1h | BUY\nEntry: $99.0000")
+
+                # 5) BREAKEVEN_SL_ACTIVATED without remaining TPs hides TP line cleanly
+                txt_sl_no_tp = DiscordNotifier.format_lifecycle_event({
+                    "event_type": "BREAKEVEN_SL_ACTIVATED",
+                    "asset": "ETH",
+                    "timeframe": "4h",
+                    "direction": "SELL",
+                    "avg_entry": 2500.0,
+                    "sl_price": 2500.0,
+                    "tp_levels": [],
+                })
+                self.assertEqual(txt_sl_no_tp, "🛡️ ĐẶT SL | ETH 4h | SELL\nEntry: $2,500.0000\nSL: $2,500.0000")
+                self.assertNotIn("TP:", txt_sl_no_tp)
 
         asyncio.run(_run())
 

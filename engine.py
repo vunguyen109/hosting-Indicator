@@ -430,6 +430,12 @@ CONFIG = {
     "CONFIG_AUTH_MAX_FAILURES_PER_MIN": 5,
     "CONFIG_AUTH_WINDOW_SECONDS":   60,
     "CONFIG_AUTH_MAX_TRACKED_IPS":  1024,
+
+    # ---- Minimal Discord Alert Controls ---------------------------------
+    "DISCORD_ALERT_WHITELIST": ("ADVICE_BUY", "ADVICE_SELL", "BREAKEVEN_SL_ACTIVATED", "ORDER_EXPIRED", "DCA_FILLED"),
+    "DISCORD_RULE_SIGNALS_ENABLED": False,
+    "DISCORD_STARTUP_ALERT_ENABLED": False,
+    "DISCORD_DISK_ALERT_ENABLED": False,
 }
 
 
@@ -3768,6 +3774,20 @@ class SignalOutcomeTracker:
                     filled = True
                     actual_entry = max(track.planned_entry, float(candle.open))
 
+            def _commit_pending_expired() -> Optional[SignalTrack]:
+                res = _commit_or_rollback(finish=True, persist_free_cash=False)
+                if res is not None:
+                    self._last_lifecycle_events = [{
+                        "event_type": "ORDER_EXPIRED",
+                        "asset": track.asset,
+                        "timeframe": track.timeframe,
+                        "direction": track.direction,
+                        "candle_ts": int(candle.ts),
+                        "price": round(float(track.planned_entry), 4),
+                        "planned_entry": round(float(track.planned_entry), 4),
+                    }]
+                return res
+
             if filled:
                 if not math.isfinite(float(actual_entry)) or float(actual_entry) <= 0.0:
                     track.__dict__.update(prev_state)
@@ -3809,7 +3829,7 @@ class SignalOutcomeTracker:
                     track.status = TrackStatus.EXPIRED.value
                     track.closed_at_ts = int(candle.ts)
                     track.result_note = f"Từ chối mở vị thế khi khớp Entry ({reason_code})."
-                    return _commit_or_rollback(finish=True, persist_free_cash=False)
+                    return _commit_pending_expired()
 
                 self.free_cash = float(sim.free_cash)
                 track.status = TrackStatus.OPEN.value
@@ -3837,14 +3857,14 @@ class SignalOutcomeTracker:
                     track.status = TrackStatus.INVALIDATED.value
                     track.closed_at_ts = int(candle.ts)
                     track.result_note = "Khuyến nghị bị vô hiệu hóa trước khi giá khớp Entry."
-                    return _commit_or_rollback(finish=True, persist_free_cash=False)
+                    return _commit_pending_expired()
 
             pending_limit = self.config.get("TRACK_PENDING_EXPIRY_CANDLES", {}).get(timeframe, 5)
             if track.pending_bars_elapsed >= pending_limit:
                 track.status = TrackStatus.EXPIRED.value
                 track.closed_at_ts = int(candle.ts)
                 track.result_note = "Lệnh chờ hết hạn theo dõi do không khớp Entry trong số nến quy định."
-                return _commit_or_rollback(finish=True, persist_free_cash=False)
+                return _commit_pending_expired()
 
             return _commit_or_rollback(finish=False, persist_free_cash=False)
 
@@ -3922,11 +3942,18 @@ class SignalOutcomeTracker:
                     "price": round(dca_fill_px, 4),
                     "dca_fill_price": round(dca_fill_px, 4),
                     "dca_count": int(pos.dca_count),
+                    "dca_pct": round(float(self._sim_cfg.DCA_NOTIONAL_PCT) * 100.0, 2),
                     "avg_entry": round(dca_avg_at_fill, 4),
                     "margin_balance": round(dca_margin_balance, 4),
                     "dca_trigger_price": track.dca_trigger_price,
+                    "tp_levels": [dict(x) for x in (track.tp_levels or [])],
                 })
             if pos.sl_active and not pre_sl_active:
+                remaining_tps = [
+                    dict(lvl)
+                    for idx, lvl in enumerate(track.tp_levels or [])
+                    if idx < len(track.tp_hit_flags) and not track.tp_hit_flags[idx]
+                ]
                 pending_events.append({
                     "event_type": "BREAKEVEN_SL_ACTIVATED",
                     "asset": track.asset,
@@ -3937,6 +3964,7 @@ class SignalOutcomeTracker:
                     "sl_price": round(float(track.sl_price or track.avg_entry or 0.0), 4),
                     "avg_entry": round(float(track.avg_entry or pos.avg_entry), 4),
                     "dca_locked": True,
+                    "tp_levels": remaining_tps,
                 })
             if not pos.is_open and pos.status == X5PositionStatus.LIQUIDATED:
                 liq_px = _extract_audit_float(
@@ -4667,7 +4695,7 @@ def _is_valid_discord_webhook_url(url: str, allow_loopback_for_test: bool = Fals
     return bool(_RE_DISCORD_WEBHOOK_PATH.match(parsed.path or ""))
 
 
-X5DCA_LIFECYCLE_EVENT_TYPES = frozenset({"DCA_FILLED", "BREAKEVEN_SL_ACTIVATED", "LIQUIDATED"})
+X5DCA_LIFECYCLE_EVENT_TYPES = frozenset({"DCA_FILLED", "BREAKEVEN_SL_ACTIVATED", "ORDER_EXPIRED", "LIQUIDATED"})
 X5DCA_ALERT_SIGNAL_TYPES = X5DCA_LIFECYCLE_EVENT_TYPES | frozenset({"ADVICE_BUY", "ADVICE_SELL"})
 
 
@@ -4795,38 +4823,40 @@ class DiscordNotifier:
         return _redact_discord_embed(embed)
 
     @staticmethod
+    def _format_tp_line(tp_levels: Any) -> str:
+        """Format compact TP levels string (`TP1 $... | TP2 $... | TP3 $...`)."""
+        parts: list[str] = []
+        for idx, lvl in enumerate(tp_levels or [], start=1):
+            if not isinstance(lvl, dict) or lvl.get("price") is None:
+                continue
+            raw_label = str(lvl.get("label", f"TP{idx}")).strip()
+            short_label = raw_label.split()[0] if raw_label else f"TP{idx}"
+            parts.append(f"{short_label} {DiscordNotifier._fmt_price(lvl.get('price'))}")
+        return " | ".join(parts)
+
+    @staticmethod
     def format_advice_alert(asset: str, timeframe: str, advice: Any) -> str:
-        """Build redacted text alert for an X5-DCA TradeAdvice (SSOT, zero legacy 1.5x ATR SL)."""
+        """Build minimal redacted text alert for opening an order (symbol/tf, BUY/SELL, Entry, TP)."""
         adv = DiscordNotifier._advice_dict(advice)
         action = str(adv.get("action", "WAIT")).upper()
-        conf = adv.get("confidence", "")
-        conf_score = adv.get("confidence_score", 0)
+        emoji = "🟢" if action == "BUY" else ("🔴" if action == "SELL" else "⏸")
         entry_px = adv.get("entry_price") if adv.get("entry_price") is not None else adv.get("entry_zone")
-        dca_px = adv.get("dca_trigger_price")
-        liq_px = adv.get("liquidation_proxy_price")
-        sl_rule = adv.get("sl_rule") or (
-            "Chưa đặt SL cứng trước TP1 · Tự động dời SL về giá vốn bình quân khi chốt TP1"
-        )
         tp_levels = adv.get("tp_levels") or []
-        tp_parts = []
-        for lvl in tp_levels[:3]:
-            if not isinstance(lvl, dict):
-                continue
-            raw_pct = float(lvl.get("close_pct", 0) or 0)
-            pct_disp = int(round(raw_pct * 100)) if 0 < raw_pct <= 1 else int(round(raw_pct))
-            tp_parts.append(
-                f"{lvl.get('label', 'TP')}={DiscordNotifier._fmt_price(lvl.get('price'))} "
-                f"(+{lvl.get('margin_profit_pct', 0)}%/{pct_disp}%)"
-            )
-        msg = (
-            f"**[X5-DCA ADVICE] {asset} {timeframe} · {action}** ({conf} {conf_score}/5)\n"
-            f"Entry: `{DiscordNotifier._fmt_price(entry_px)}` ({adv.get('entry_type', 'now')})\n"
-            f"DCA Trigger (-80% margin): `{DiscordNotifier._fmt_price(dca_px)}`\n"
-            f"Liq Proxy (-97.5% margin): `{DiscordNotifier._fmt_price(liq_px)}`\n"
-            f"SL Rule: Breakeven sau TP1 — {sl_rule}\n"
-            f"Targets: {' | '.join(tp_parts) if tp_parts else '--'}"
-        )
-        return redact(msg)
+        if not tp_levels:
+            fallback_tps: list[dict] = []
+            if adv.get("take_profit_1") is not None:
+                fallback_tps.append({"label": "TP1", "price": adv.get("take_profit_1")})
+            if adv.get("take_profit_2") is not None:
+                fallback_tps.append({"label": "TP2", "price": adv.get("take_profit_2")})
+            tp_levels = fallback_tps
+        tp_line = DiscordNotifier._format_tp_line(tp_levels)
+        lines = [
+            f"{emoji} MỞ LỆNH | {asset} {timeframe} | {action}",
+            f"Entry: {DiscordNotifier._fmt_price(entry_px)}",
+        ]
+        if tp_line:
+            lines.append(f"TP: {tp_line}")
+        return redact("\n".join(lines))
 
     @staticmethod
     def format_lifecycle_embed(event: dict) -> dict:
@@ -4871,35 +4901,45 @@ class DiscordNotifier:
 
     @staticmethod
     def format_lifecycle_event(event: dict) -> str:
-        """Build redacted text summary for X5-DCA position lifecycle events."""
+        """Build minimal redacted text message for allowed Discord position events."""
         ev_type = str(event.get("event_type", "")).upper()
         asset = str(event.get("asset", ""))
         tf = str(event.get("timeframe", ""))
         direction = str(event.get("direction", ""))
         if ev_type == "DCA_FILLED":
-            msg = (
-                f"**[DCA_FILLED] {asset} {tf} ({direction})**\n"
-                f"DCA Count: `#{event.get('dca_count', 1)}` | "
-                f"DCA Fill Price: `{DiscordNotifier._fmt_price(event.get('dca_fill_price'))}`\n"
-                f"Avg Entry mới: `{DiscordNotifier._fmt_price(event.get('avg_entry'))}` | "
-                f"Margin Balance: `${float(event.get('margin_balance', 0.0)):.4f} USDT`"
-            )
-        elif ev_type == "BREAKEVEN_SL_ACTIVATED":
+            dca_pct_raw = event.get("dca_pct")
+            if dca_pct_raw is None:
+                dca_pct_raw = float(CONFIG.get("X5DCA_DCA_NOTIONAL_PCT", 0.25)) * 100.0
+            dca_pct_val = float(dca_pct_raw)
+            dca_pct_str = f"{int(round(dca_pct_val))}%" if abs(dca_pct_val - round(dca_pct_val)) < 1e-6 else f"{dca_pct_val:g}%"
+            lines = [
+                f"🔄 DCA #{event.get('dca_count', 1)} | {asset} {tf} | {direction}",
+                f"Entry: {DiscordNotifier._fmt_price(event.get('avg_entry'))}",
+                f"Mức DCA: {DiscordNotifier._fmt_price(event.get('dca_fill_price'))} (+{dca_pct_str} lệnh)",
+            ]
+            tp_line = DiscordNotifier._format_tp_line(event.get("tp_levels") or [])
+            if tp_line:
+                lines.append(f"TP mới: {tp_line}")
+            return redact("\n".join(lines))
+        if ev_type == "BREAKEVEN_SL_ACTIVATED":
             sl_px = event.get("sl_price") if event.get("sl_price") is not None else event.get("avg_entry")
-            msg = (
-                f"**[BREAKEVEN_SL_ACTIVATED] {asset} {tf} ({direction}) · TP1 Hit**\n"
-                f"SL Hòa vốn (`sl_price = avg_entry`): `{DiscordNotifier._fmt_price(sl_px)}` "
-                f"(avg_entry=`{DiscordNotifier._fmt_price(event.get('avg_entry'))}`)\n"
-                f"Trạng thái: DCA đã khóa (DCA Locked)"
-            )
-        else:
-            msg = (
-                f"**[LIQUIDATED] {asset} {tf} ({direction})**\n"
-                f"Liquidation Price: `{DiscordNotifier._fmt_price(event.get('liquidation_price'))}`\n"
-                f"forfeited_margin=`${float(event.get('forfeited_margin', 0.0)):.4f}` | "
-                f"margin_refund=`${float(event.get('margin_refund', 0.0)):.4f}`"
-            )
-        return redact(msg)
+            lines = [
+                f"🛡️ ĐẶT SL | {asset} {tf} | {direction}",
+                f"Entry: {DiscordNotifier._fmt_price(event.get('avg_entry'))}",
+                f"SL: {DiscordNotifier._fmt_price(sl_px)}",
+            ]
+            tp_line = DiscordNotifier._format_tp_line(event.get("tp_levels") or [])
+            if tp_line:
+                lines.append(f"TP: {tp_line}")
+            return redact("\n".join(lines))
+        if ev_type == "ORDER_EXPIRED":
+            entry_px = event.get("planned_entry") if event.get("planned_entry") is not None else event.get("price")
+            lines = [
+                f"⌛ HẾT HẠN | {asset} {tf} | {direction}",
+                f"Entry: {DiscordNotifier._fmt_price(entry_px)}",
+            ]
+            return redact("\n".join(lines))
+        return redact(f"ℹ️ {ev_type} | {asset} {tf} | {direction} | Giá: {DiscordNotifier._fmt_price(event.get('price'))}")
 
     def get_rate_limit_until(self) -> float:
         """Return epoch timestamp until which current webhook URL is rate-limited (0.0 if none)."""
@@ -5924,7 +5964,7 @@ class DiskWatchdog:
                         f"Clean logs immediately!"
                     )
                     logger.critical(f"DISK: {used_pct:.1f}% used")
-                    if self._notifier is not None:
+                    if self._notifier is not None and bool(CONFIG.get("DISCORD_DISK_ALERT_ENABLED", False)):
                         sent_ok = await self._notifier.send(msg)
                         self._alerted = bool(sent_ok)
                     else:
@@ -7698,7 +7738,7 @@ HTML_DASHBOARD = r"""<!DOCTYPE html>
 
         // Marker tín hiệu gần nhất nếu có trong feed (bỏ qua sự kiện vòng đời X5-DCA, ánh xạ tường minh BUY/SELL)
         if (cachedSnapshot && cachedSnapshot.signals) {
-          const X5_LIFECYCLE_MARKERS = new Set(['DCA_FILLED', 'BREAKEVEN_SL_ACTIVATED', 'LIQUIDATED']);
+          const X5_LIFECYCLE_MARKERS = new Set(['DCA_FILLED', 'BREAKEVEN_SL_ACTIVATED', 'ORDER_EXPIRED', 'LIQUIDATED']);
           const sigs = cachedSnapshot.signals.filter(s => s.asset === currentAsset && !X5_LIFECYCLE_MARKERS.has(s.signal_type));
           if (sigs.length > 0) {
             const markers = [];
@@ -7985,6 +8025,10 @@ HTML_DASHBOARD = r"""<!DOCTYPE html>
               icon = '💥';
               story = `<strong>${assetLabel} (${tfLabel})</strong> đã chạm ngưỡng <strong>Thanh lý (Liquidated)</strong> tại <strong>${priceStr}</strong>.`;
               confHtml = '<span class="conf-tag conf-alert">💥 THANH LÝ VỊ THẾ</span>';
+            } else if (s.signal_type === 'ORDER_EXPIRED') {
+              icon = '⌛';
+              story = `<strong>${assetLabel} (${tfLabel})</strong> hết hạn lệnh chờ quanh <strong>${priceStr}</strong>.`;
+              confHtml = '<span class="conf-tag conf-mid">⌛ HẾT HẠN LỆNH CHỜ</span>';
             } else if (s.signal_type === 'ADVICE_BUY' || s.signal_type === 'ADVICE_SELL') {
               icon = '🎯';
               const msgStr = String(s.message || '');
@@ -10864,22 +10908,29 @@ class IndicatorOrchestrator:
         events: list[dict],
         dispatch_alerts: bool = True,
     ) -> list[Signal]:
-        """Schedule non-blocking Discord lifecycle alerts (DCA_FILLED, BREAKEVEN_SL_ACTIVATED, LIQUIDATED)."""
+        """Record lifecycle events and schedule non-blocking Discord alerts only for whitelisted types (text only, no embeds)."""
         if not dispatch_alerts or not events:
             return []
+        whitelist = set(
+            CONFIG.get(
+                "DISCORD_ALERT_WHITELIST",
+                ("ADVICE_BUY", "ADVICE_SELL", "BREAKEVEN_SL_ACTIVATED", "ORDER_EXPIRED", "DCA_FILLED"),
+            )
+        )
         signals: list[Signal] = []
         for ev in events:
+            ev_type = str(ev["event_type"])
             sig = Signal(
                 asset=str(ev["asset"]),
                 timeframe=str(ev["timeframe"]),
-                signal_type=str(ev["event_type"]),
+                signal_type=ev_type,
                 message=DiscordNotifier.format_lifecycle_event(ev),
                 price=float(ev.get("price", 0.0) or 0.0),
                 ts=int(ev["candle_ts"]),
-                embed=DiscordNotifier.format_lifecycle_embed(ev),
+                embed=None,
             )
             signals.append(sig)
-            self._record_and_schedule_x5_signal(sig, dispatch_alerts=True)
+            self._record_and_schedule_x5_signal(sig, dispatch_alerts=(ev_type in whitelist))
         return signals
 
     def _dispatch_live_tracker_events(self) -> list[Signal]:
@@ -10922,20 +10973,27 @@ class IndicatorOrchestrator:
         candle_ts: int,
         dispatch_alerts: bool = True,
     ) -> Optional[Signal]:
-        """Schedule non-blocking Discord entry advice alert formatted for X5-DCA."""
+        """Schedule non-blocking minimal Discord entry advice alert (text only, no embeds)."""
         if not dispatch_alerts or getattr(advice, "action", "WAIT") not in ("BUY", "SELL"):
             return None
+        sig_type = f"ADVICE_{advice.action}"
+        whitelist = set(
+            CONFIG.get(
+                "DISCORD_ALERT_WHITELIST",
+                ("ADVICE_BUY", "ADVICE_SELL", "BREAKEVEN_SL_ACTIVATED", "ORDER_EXPIRED", "DCA_FILLED"),
+            )
+        )
         ref_px = getattr(advice, "entry_price", None) or getattr(advice, "entry_zone", None) or 0.0
         sig = Signal(
             asset=asset,
             timeframe=tf,
-            signal_type=f"ADVICE_{advice.action}",
+            signal_type=sig_type,
             message=DiscordNotifier.format_advice_alert(asset, tf, advice),
             price=float(ref_px),
             ts=int(candle_ts),
-            embed=DiscordNotifier.format_advice_embed(asset, tf, advice),
+            embed=None,
         )
-        self._record_and_schedule_x5_signal(sig, dispatch_alerts=True)
+        self._record_and_schedule_x5_signal(sig, dispatch_alerts=(sig_type in whitelist))
         return sig
 
     def _evaluate_rules_for_candle(
@@ -10946,12 +11004,13 @@ class IndicatorOrchestrator:
         candle_ts: int,
         dispatch_alerts: bool = True,
     ) -> list[Signal]:
-        """Run RuleEngine.evaluate() in candle order, update per-stream signal history (deduped by type+ts), dispatch at most once per settled signal, and retry only true failed deliveries for this candle in O(1)."""
+        """Run RuleEngine.evaluate() in candle order, update per-stream signal history (deduped by type+ts), dispatch only if DISCORD_RULE_SIGNALS_ENABLED."""
         stream_q = self._recent_signals_by_stream.setdefault((asset, tf), deque(maxlen=50))
         existing_keys = {(s.get("signal_type"), s.get("ts")) for s in stream_q}
         sigs = self._rules.evaluate(ind)
         dispatched_types: set[str] = set()
         ts_int = int(candle_ts)
+        rule_dispatch_allowed = dispatch_alerts and bool(CONFIG.get("DISCORD_RULE_SIGNALS_ENABLED", False))
         for sig in sigs:
             sig.ts = ts_int
             if (sig.signal_type, sig.ts) not in existing_keys:
@@ -10960,12 +11019,12 @@ class IndicatorOrchestrator:
                 self._recent_signals.appendleft(sig_dict)
                 stream_q.appendleft(sig_dict)
                 existing_keys.add((sig.signal_type, sig.ts))
-            if dispatch_alerts and (self._notifier is not None or self._tg is not None):
+            if rule_dispatch_allowed and (self._notifier is not None or self._tg is not None):
                 deliv_key = (asset, tf, sig.signal_type, ts_int)
                 if self._schedule_signal_dispatch(sig, deliv_key) is not None:
                     dispatched_types.add(sig.signal_type)
         # O(1) lookup: retry any previously failed delivery for this exact (asset, tf, candle_ts)
-        if dispatch_alerts and (self._notifier is not None or self._tg is not None):
+        if rule_dispatch_allowed and (self._notifier is not None or self._tg is not None):
             candle_bucket = self._pending_retry_by_candle.get((asset, tf, ts_int))
             if candle_bucket:
                 for p_type, p_sig in list(candle_bucket.items()):
@@ -11627,7 +11686,7 @@ class IndicatorOrchestrator:
         await self._dashboard.start()
 
         await self._init_buffers()
-        if self._notifier.is_enabled:
+        if self._notifier.is_enabled and bool(CONFIG.get("DISCORD_STARTUP_ALERT_ENABLED", False)):
             active_assets = [a for a, c in CONFIG["assets"].items() if c.get("enabled", True)]
             await self._notifier.send(
                 f"**[ENGINE STARTED]**\n"
