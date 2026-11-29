@@ -281,20 +281,25 @@ CONFIG = {
             "enabled":    True,
         },
         "XAG": {
-            "name":            "Silver",
-            "source":          "twelvedata",
-            "symbol":          "XAG/USD",
-            "timeframes":      ["1h", "4h"],
-            "enabled":         False,
-            "disabled_reason": "disabled_plan_limit",
+            "name":       "Silver",
+            "source":     "yahoo",
+            "symbol":     "SI=F",
+            "timeframes": ["1h", "4h"],
+            "enabled":    True,
         },
-        "OIL": {
-            "name":                 "Crude Oil (USO)",
-            "source":               "twelvedata",
-            "symbol":               "USO",
-            "timeframes":           ["1h", "4h"],
-            "enabled":              True,
-            "phase_offset_seconds": {"1h": 1800, "4h": 1800},
+        "WTI": {
+            "name":       "WTI Crude Oil",
+            "source":     "yahoo",
+            "symbol":     "CL=F",
+            "timeframes": ["1h", "4h"],
+            "enabled":    True,
+        },
+        "BRENT": {
+            "name":       "Brent Crude Oil",
+            "source":     "yahoo",
+            "symbol":     "BZ=F",
+            "timeframes": ["1h", "4h"],
+            "enabled":    True,
         },
     },
 
@@ -386,9 +391,10 @@ CONFIG = {
     "PRICE_MOVE_FEASIBLE_MIN_ATR_MULT": 1.0,   # price move < 1x ATR thì "quá gần, dễ đạt nhưng R:R kém"
 
     # ---- Polling timing -------------------------------------------------
-    # Poll 5 seconds after candle close for Binance; 20 seconds for TwelveData to settle
+    # Poll 5 seconds after candle close for Binance; 20 seconds for TwelveData & Yahoo Finance to settle
     "poll_offset_seconds":            5,
     "twelvedata_poll_offset_seconds": 20,
+    "yahoo_poll_offset_seconds":      20,
 
     # ---- State persistence (absolute path based on BASE_DIR) ------------
     "state_file":           os.path.abspath(os.environ.get("STATE_FILE", os.path.join(BASE_DIR, "data", "state.json"))),
@@ -5895,6 +5901,214 @@ class TwelveDataFetcher:
                 return []
 
 
+_CME_WEEKEND_CLOSED_ASSETS = frozenset({"XAU", "XAG", "WTI", "BRENT"})
+
+
+def _poll_offset_for_cfg(cfg: dict) -> int:
+    """Return configured candle settle delay (seconds) for an asset data source."""
+    src = cfg.get("source")
+    if src == "twelvedata":
+        return int(CONFIG.get("twelvedata_poll_offset_seconds", 20))
+    if src == "yahoo":
+        return int(CONFIG.get("yahoo_poll_offset_seconds", 20))
+    return int(CONFIG.get("poll_offset_seconds", 5))
+
+
+class YahooFinanceFetcher:
+    """
+    Yahoo Finance Chart v8 API -- free commodities futures feed (SI=F, CL=F, BZ=F).
+    Uses pure aiohttp with async lock throttling, host fallback (query1 -> query2),
+    strict closed-bar UTC alignment, and 1h -> 4h UTC resampling.
+    """
+
+    INTERVAL_MAP: dict[str, str] = {
+        "1h": "60m",
+        "4h": "60m",
+    }
+
+    _HOSTS: tuple[str, ...] = (
+        "https://query1.finance.yahoo.com",
+        "https://query2.finance.yahoo.com",
+    )
+
+    def __init__(
+        self,
+        session: aiohttp.ClientSession,
+        min_gap: float = 1.0,
+        base_urls: Optional[tuple[str, ...]] = None,
+    ) -> None:
+        self._session = session
+        self._min_gap = float(min_gap)
+        self._last_call = 0.0
+        self._lock: Optional[asyncio.Lock] = None
+        self._base_urls = tuple(u.rstrip("/") for u in base_urls) if base_urls else self._HOSTS
+        self.is_configured = True
+
+    @property
+    def lock(self) -> asyncio.Lock:
+        """Lazy-initialized asyncio.Lock attached to the currently running event loop."""
+        if self._lock is None:
+            self._lock = asyncio.Lock()
+        return self._lock
+
+    @staticmethod
+    def _parse_and_filter_1h_bars(payload: dict, obs_ts: int) -> list[Candle]:
+        """Parse Chart v8 response into sorted closed UTC 1h candles (filtering null/unclosed/:30/flat-weekend)."""
+        chart = (payload or {}).get("chart") or {}
+        if chart.get("error"):
+            return []
+        results = chart.get("result") or []
+        if not results or not isinstance(results[0], dict):
+            return []
+        res0 = results[0]
+        timestamps = res0.get("timestamp") or []
+        quote_list = (res0.get("indicators") or {}).get("quote") or []
+        quotes = quote_list[0] if quote_list and isinstance(quote_list[0], dict) else {}
+        opens = quotes.get("open") or []
+        highs = quotes.get("high") or []
+        lows = quotes.get("low") or []
+        closes = quotes.get("close") or []
+        vols = quotes.get("volume") or []
+
+        by_open_ts: dict[int, Candle] = {}
+        n_rows = min(len(timestamps), len(opens), len(highs), len(lows), len(closes))
+        for i in range(n_rows):
+            raw_ts = timestamps[i]
+            if raw_ts is None:
+                continue
+            try:
+                open_ts = int(raw_ts)
+                if (open_ts % 3600) != 0:
+                    continue
+                if any(x is None for x in (opens[i], highs[i], lows[i], closes[i])):
+                    continue
+                o = float(opens[i])
+                h = float(highs[i])
+                l = float(lows[i])
+                c = float(closes[i])
+                v = float(vols[i]) if i < len(vols) and vols[i] is not None else 0.0
+            except (TypeError, ValueError):
+                continue
+
+            if not (all(math.isfinite(x) and x > 0.0 for x in (o, h, l, c)) and math.isfinite(v)):
+                continue
+            if h < l:
+                continue
+
+            close_ts = open_ts + 3600
+            if close_ts > obs_ts:
+                continue
+            if not _xau_interval_intersects_session(open_ts, close_ts) and (o == h == l == c) and (v == 0.0):
+                continue
+
+            by_open_ts[open_ts] = Candle(
+                ts=close_ts,
+                open=o,
+                high=h,
+                low=l,
+                close=c,
+                volume=max(0.0, v),
+                open_ts_utc=open_ts,
+            )
+
+        return [by_open_ts[k] for k in sorted(by_open_ts.keys())]
+
+    @staticmethod
+    def _resample_1h_to_4h(bars_1h: list[Candle], obs_ts: int) -> list[Candle]:
+        """Aggregate closed UTC 1h candles into closed 4h UTC boundary candles."""
+        if not bars_1h:
+            return []
+        buckets: dict[int, list[Candle]] = {}
+        for b in bars_1h:
+            o_ts = int(b.open_ts_utc if b.open_ts_utc is not None else (b.ts - 3600))
+            b_open = (o_ts // 14400) * 14400
+            buckets.setdefault(b_open, []).append(b)
+
+        out: list[Candle] = []
+        for b_open in sorted(buckets.keys()):
+            b_close = b_open + 14400
+            if b_close > obs_ts:
+                continue
+            group = sorted(buckets[b_open], key=lambda x: x.ts)
+            out.append(Candle(
+                ts=b_close,
+                open=group[0].open,
+                high=max(x.high for x in group),
+                low=min(x.low for x in group),
+                close=group[-1].close,
+                volume=sum(max(0.0, float(x.volume)) for x in group),
+                open_ts_utc=b_open,
+            ))
+        return out
+
+    async def fetch_candles(
+        self,
+        symbol: str,
+        interval: str,
+        limit: int = 300,
+        observed_at_utc: Optional[int] = None,
+        start_ts_utc: Optional[int] = None,
+    ) -> list[Candle]:
+        yahoo_interval = self.INTERVAL_MAP.get(interval)
+        if not yahoo_interval:
+            return []
+
+        obs_ts = int(observed_at_utc) if observed_at_utc is not None else int(time.time())
+        params: dict[str, Any] = {
+            "interval": yahoo_interval,
+            "includePrePost": "false",
+        }
+        if start_ts_utc is not None and (obs_ts - int(start_ts_utc)) <= 58 * 86400:
+            p1 = max(1, int(start_ts_utc))
+            p2 = max(p1 + 3600, obs_ts + 3600)
+            params["period1"] = str(p1)
+            params["period2"] = str(p2)
+        elif interval == "4h" or limit > 80 or start_ts_utc is not None:
+            params["range"] = "60d"
+        else:
+            params["range"] = "5d"
+
+        headers = {
+            "User-Agent": "Mozilla/5.0 (compatible; QuantIndicatorEngine/1.0)",
+            "Accept": "application/json",
+        }
+
+        async with self.lock:
+            payload: Optional[dict] = None
+            for host in self._base_urls:
+                gap = time.time() - self._last_call
+                if gap < self._min_gap:
+                    await asyncio.sleep(self._min_gap - gap)
+                url = f"{host}/v8/finance/chart/{symbol}"
+                try:
+                    async with self._session.get(url, params=params, headers=headers) as resp:
+                        self._last_call = time.time()
+                        if resp.status != 200:
+                            logger.warning(f"YahooFinance {symbol}/{interval} ({host}): HTTP {resp.status}")
+                            continue
+                        data = await resp.json(content_type=None)
+                        chart = (data or {}).get("chart") or {}
+                        if chart.get("error"):
+                            logger.warning(f"YahooFinance {symbol}/{interval} ({host}): {redact(chart.get('error'))}")
+                            continue
+                        payload = data
+                        break
+                except Exception as exc:
+                    self._last_call = time.time()
+                    logger.warning(f"YahooFinanceFetcher ({symbol}, {host}): {redact(exc)}")
+
+        if payload is None:
+            return []
+
+        bars_1h = self._parse_and_filter_1h_bars(payload, obs_ts=obs_ts)
+        candles = self._resample_1h_to_4h(bars_1h, obs_ts=obs_ts) if interval == "4h" else bars_1h
+
+        if start_ts_utc is not None:
+            candles = [c for c in candles if int(c.ts) >= int(start_ts_utc)]
+            return candles[:limit] if limit > 0 else candles
+        return candles[-limit:] if limit > 0 else candles
+
+
 # =============================================================================
 # SECTION 7: STATE PERSISTENCE  (atomic JSON write)
 # =============================================================================
@@ -6135,23 +6349,30 @@ def _count_session_bars_between(asset: str, tf: str, start_ts: int, end_ts: int)
     if e_ts <= s_ts:
         return 0
     tf_sec = TF_SECONDS.get(tf, 3600)
-    if asset not in ("XAU", "OIL"):
-        return max(0, (e_ts - s_ts) // tf_sec)
-    count = 0
-    cur = s_ts
-    for _ in range(5000):
-        if asset == "XAU":
+    if asset in _CME_WEEKEND_CLOSED_ASSETS:
+        count = 0
+        cur = s_ts
+        for _ in range(5000):
             nxt = cur + tf_sec
             while _is_xau_weekend_closed_close_ts(nxt, tf_sec=tf_sec):
                 nxt += tf_sec
-        else:
+            if nxt <= cur or nxt > e_ts:
+                break
+            count += 1
+            cur = nxt
+        return count
+    if asset == "OIL":
+        count = 0
+        cur = s_ts
+        for _ in range(5000):
             _, nxt, _ = next_oil_nyse_poll_schedule([tf], offset=0, now_ts=float(cur))
             nxt = int(nxt)
-        if nxt <= cur or nxt > e_ts:
-            break
-        count += 1
-        cur = nxt
-    return count
+            if nxt <= cur or nxt > e_ts:
+                break
+            count += 1
+            cur = nxt
+        return count
+    return max(0, (e_ts - s_ts) // tf_sec)
 
 
 def _compute_candle_close_ts_utc(symbol: str, interval: str, open_ts_utc: int) -> int:
@@ -7164,7 +7385,8 @@ HTML_DASHBOARD = r"""<!DOCTYPE html>
         <button class="tab-btn" id="btnAssetETH" onclick="selectAsset('ETH')">🔷 Ethereum (ETH)</button>
         <button class="tab-btn" id="btnAssetXAU" onclick="selectAsset('XAU')">🟡 Vàng (XAU)</button>
         <button class="tab-btn" id="btnAssetXAG" onclick="selectAsset('XAG')">⚪ Bạc (XAG)</button>
-        <button class="tab-btn" id="btnAssetOIL" onclick="selectAsset('OIL')">🛢️ Dầu thô (USO)</button>
+        <button class="tab-btn" id="btnAssetWTI" onclick="selectAsset('WTI')">🛢️ Dầu WTI (WTI)</button>
+        <button class="tab-btn" id="btnAssetBRENT" onclick="selectAsset('BRENT')">🛢️ Dầu Brent (BRENT)</button>
       </div>
       <div class="tabs-group">
         <span class="group-label">Khung giờ:</span>
@@ -7457,7 +7679,8 @@ HTML_DASHBOARD = r"""<!DOCTYPE html>
         <button class="perf-filter-btn" data-filter="asset" data-val="ETH" onclick="setPerfFilter('asset', 'ETH')">ETH</button>
         <button class="perf-filter-btn" data-filter="asset" data-val="XAU" onclick="setPerfFilter('asset', 'XAU')">XAU</button>
         <button class="perf-filter-btn" data-filter="asset" data-val="XAG" onclick="setPerfFilter('asset', 'XAG')">XAG</button>
-        <button class="perf-filter-btn" data-filter="asset" data-val="OIL" onclick="setPerfFilter('asset', 'OIL')">OIL</button>
+        <button class="perf-filter-btn" data-filter="asset" data-val="WTI" onclick="setPerfFilter('asset', 'WTI')">WTI</button>
+        <button class="perf-filter-btn" data-filter="asset" data-val="BRENT" onclick="setPerfFilter('asset', 'BRENT')">BRENT</button>
 
         <span class="perf-filter-label" style="margin-left:10px;">Khung:</span>
         <button class="perf-filter-btn active" data-filter="tf" data-val="ALL" onclick="setPerfFilter('tf', 'ALL')">Tất cả</button>
@@ -7587,7 +7810,7 @@ HTML_DASHBOARD = r"""<!DOCTYPE html>
         <input type="password" id="cfgAdminToken" class="form-input" placeholder="Nhập ADMIN_TOKEN">
       </div>
       <div class="form-group">
-        <label>TwelveData API Key (Cho Vàng & Dầu)</label>
+        <label>TwelveData API Key (Cho Vàng XAU)</label>
         <input type="password" id="cfgTwelveKey" class="form-input" placeholder="Nhập API key TwelveData">
       </div>
       <div class="form-group">
@@ -7893,7 +8116,7 @@ HTML_DASHBOARD = r"""<!DOCTYPE html>
         const tbody = document.getElementById('indicatorsTbody');
         const indMap = data.indicators || {};
         let rowsHtml = '';
-        const assets = Object.keys(indMap).length > 0 ? Object.keys(indMap) : ['BTC', 'ETH', 'XAU', 'XAG', 'OIL'];
+        const assets = Object.keys(indMap).length > 0 ? Object.keys(indMap) : ['BTC', 'ETH', 'XAU', 'XAG', 'WTI', 'BRENT'];
 
         assets.forEach(asset => {
           const tfs = indMap[asset] || {};
@@ -7962,6 +8185,8 @@ HTML_DASHBOARD = r"""<!DOCTYPE html>
               'ETH': '🔷 Ethereum (ETH)',
               'XAU': '🟡 Vàng (XAU)',
               'XAG': '⚪ Bạc (XAG)',
+              'WTI': '🛢️ Dầu WTI (WTI)',
+              'BRENT': '🛢️ Dầu Brent (BRENT)',
               'OIL': '🛢️ Dầu thô (USO)',
             };
             const assetName = ASSET_TABLE_NAMES[asset] || asset;
@@ -8014,6 +8239,8 @@ HTML_DASHBOARD = r"""<!DOCTYPE html>
               'ETH': 'Ethereum',
               'XAU': 'Vàng',
               'XAG': 'Bạc',
+              'WTI': 'Dầu WTI',
+              'BRENT': 'Dầu Brent',
               'OIL': 'Dầu thô',
             };
             const assetLabel = ASSET_LABELS[s.asset] || s.asset;
@@ -9339,7 +9566,12 @@ class DashboardServer:
             CONFIG["twelvedata_api_key"] = twelve_key
             if self._orchestrator._twelve:
                 self._orchestrator._twelve.update_key(twelve_key)
-                asyncio.create_task(self._orchestrator.reload_asset_buffers(["XAU", "OIL"]))
+                td_assets = [
+                    a for a, c in CONFIG["assets"].items()
+                    if c.get("source") == "twelvedata" and c.get("enabled", True)
+                ]
+                if td_assets:
+                    asyncio.create_task(self._orchestrator.reload_asset_buffers(td_assets))
 
         if tg_token or tg_chat:
             if tg_token:
@@ -9420,8 +9652,9 @@ class IndicatorOrchestrator:
         self._tg:                      Optional[TelegramDispatcher] = None
         self._notifier_inst:           Optional[DiscordNotifier]    = None
         self._session:                 Optional[aiohttp.ClientSession] = None
-        self._binance:                 Optional[BinanceFetcher]     = None
-        self._twelve:                  Optional[TwelveDataFetcher]  = None
+        self._binance:                 Optional[BinanceFetcher]      = None
+        self._twelve:                  Optional[TwelveDataFetcher]   = None
+        self._yahoo:                   Optional[YahooFinanceFetcher] = None
         self._dashboard:               Optional[DashboardServer]    = None
         self._start_time:              float                        = time.time()
         self._latest_indicators:       dict[str, dict[str, dict]]   = {}
@@ -9584,16 +9817,16 @@ class IndicatorOrchestrator:
         )
         self._binance = BinanceFetcher(self._session)
         self._twelve  = TwelveDataFetcher(self._session, CONFIG["twelvedata_api_key"])
+        self._yahoo   = YahooFinanceFetcher(self._session)
 
     def _effective_observed_ts(self, cfg: dict, now_ts: Optional[float] = None) -> int:
         """
-        WP-2: For TwelveData assets, enforce the 20s settle delay on startup/reload/poll so
-        we never ingest or checkpoint a bar during its first 20 seconds after close.
+        WP-2: For TwelveData and Yahoo Finance assets, enforce settle delay on startup/reload/poll
+        so we never ingest or checkpoint a bar during its first 20 seconds after close.
         """
         now = int(time.time()) if now_ts is None else int(now_ts)
-        if cfg.get("source") == "twelvedata":
-            settle = int(CONFIG.get("twelvedata_poll_offset_seconds", 20))
-            return now - settle
+        if cfg.get("source") in ("twelvedata", "yahoo"):
+            return now - _poll_offset_for_cfg(cfg)
         return now
 
     @staticmethod
@@ -9601,11 +9834,11 @@ class IndicatorOrchestrator:
         """
         D1/D2: Compute the next expected candle close timestamp according to the asset's trading session.
         - BTC/ETH (24/7 Binance): prev_close_ts + tf_sec
-        - XAU (Metals): skips Fri 22:00 UTC -> Sun 22:00 UTC weekend closure
-        - OIL (USO / NYSE): next regular session close via next_oil_nyse_poll_schedule
+        - XAU/XAG/WTI/BRENT (CME/Metals): skips Fri 22:00 UTC -> Sun 22:00 UTC weekend closure
+        - Legacy OIL (USO / NYSE): next regular session close via next_oil_nyse_poll_schedule
         """
         tf_sec = TF_SECONDS.get(tf, 3600)
-        if asset == "XAU":
+        if asset in _CME_WEEKEND_CLOSED_ASSETS:
             cand = int(prev_close_ts) + tf_sec
             while _is_xau_weekend_closed_close_ts(cand, tf_sec=tf_sec):
                 cand += tf_sec
@@ -10400,6 +10633,10 @@ class IndicatorOrchestrator:
             return await self._twelve.fetch_candles(
                 sym, tf, limit, observed_at_utc=observed_at_utc, start_ts_utc=start_ts_utc
             )
+        if src == "yahoo":
+            return await self._yahoo.fetch_candles(
+                sym, tf, limit, observed_at_utc=observed_at_utc, start_ts_utc=start_ts_utc
+            )
         logger.warning(f"Unknown source '{src}' for {asset}")
         return []
 
@@ -10477,14 +10714,14 @@ class IndicatorOrchestrator:
         # Paginate forward from pre-anchor warmup start in chunks of 300
         collected_by_ts: dict[int, Candle] = {}
         cursor_start = max(1, int(anchor) - warmup_bars * tf_sec)
-        is_td = (cfg.get("source") == "twelvedata")
+        is_sparse_src = cfg.get("source") in ("twelvedata", "yahoo")
         max_pages = min(50, (total_needed // 250) + 3)
         for _ in range(max_pages):
             if cursor_start >= obs_ts:
                 break
             page = await fetch_fn(asset, cfg, tf, limit=300, observed_at_utc=obs_ts, start_ts_utc=cursor_start)
             if not page:
-                if is_td:
+                if is_sparse_src:
                     next_window = cursor_start + 300 * tf_sec
                     if next_window <= cursor_start or next_window >= obs_ts:
                         break
@@ -10499,7 +10736,7 @@ class IndicatorOrchestrator:
                     max_ts_page = c_ts
             if max_ts_page >= obs_ts:
                 break
-            if is_td:
+            if is_sparse_src:
                 next_cursor = max(max_ts_page, cursor_start + 300 * tf_sec) if len(page) < 300 else max_ts_page
                 if next_cursor <= cursor_start:
                     break
@@ -11540,12 +11777,7 @@ class IndicatorOrchestrator:
         cfg = CONFIG["assets"].get(asset, {})
         supported = set(CONFIG.get("SUPPORTED_TIMEFRAMES", ["1h", "4h"]))
         tfs = [tf for tf in cfg.get("timeframes", []) if tf in supported]
-        is_td = cfg.get("source") == "twelvedata"
-        poll_offset = int(
-            CONFIG.get("twelvedata_poll_offset_seconds", 20)
-            if is_td
-            else CONFIG.get("poll_offset_seconds", 5)
-        )
+        poll_offset = _poll_offset_for_cfg(cfg)
         now = time.time() if now_ts is None else float(now_ts)
 
         if asset == "OIL":
@@ -11558,8 +11790,8 @@ class IndicatorOrchestrator:
             phase_offset = int(phase_map.get(tf, 0) if isinstance(phase_map, dict) else phase_map or 0)
             wait_sec = seconds_until_next_close(tf_sec, poll_offset, phase_offset_seconds=phase_offset, now_ts=now)
             close_ts = int(round(now + wait_sec - poll_offset))
-            # WP-2: Skip XAU weekend closure (bars with zero overlap with [Sun 22:00, Fri 22:00] UTC)
-            if asset == "XAU":
+            # WP-2: Skip CME/Metals weekend closure (bars with zero overlap with [Sun 22:00, Fri 22:00] UTC)
+            if asset in _CME_WEEKEND_CLOSED_ASSETS:
                 while _is_xau_weekend_closed_close_ts(close_ts, tf_sec=tf_sec):
                     close_ts += tf_sec
             by_close_ts.setdefault(close_ts, []).append(tf)
@@ -11594,7 +11826,7 @@ class IndicatorOrchestrator:
                     attempts >= max_att
                     or (time.time() - first_ts) >= ttl_sec
                     or (
-                        asset == "XAU"
+                        asset in _CME_WEEKEND_CLOSED_ASSETS
                         and all(
                             _is_xau_weekend_closed_close_ts(int(target_close_ts), tf_sec=TF_SECONDS.get(dtf, 3600))
                             for dtf in (due_tfs or ["1h"])
@@ -11653,7 +11885,7 @@ class IndicatorOrchestrator:
                     attempts >= max_att
                     or (time.time() - first_ts) >= ttl_sec
                     or (
-                        asset == "XAU"
+                        asset in _CME_WEEKEND_CLOSED_ASSETS
                         and all(
                             _is_xau_weekend_closed_close_ts(int(target_close_ts), tf_sec=TF_SECONDS.get(dtf, 3600))
                             for dtf in (due_tfs or ["1h"])
@@ -11683,12 +11915,7 @@ class IndicatorOrchestrator:
         """Legacy single-timeframe loop wrapper (kept for backward compatibility)."""
         cfg = CONFIG["assets"].get(asset, {})
         tf_sec = TF_SECONDS.get(tf, 900)
-        is_td = cfg.get("source") == "twelvedata"
-        poll_offset = int(
-            CONFIG.get("twelvedata_poll_offset_seconds", 20)
-            if is_td
-            else CONFIG.get("poll_offset_seconds", 5)
-        )
+        poll_offset = _poll_offset_for_cfg(cfg)
         phase_map = cfg.get("phase_offset_seconds", 0)
         phase_offset = int(phase_map.get(tf, 0) if isinstance(phase_map, dict) else phase_map or 0)
         logger.info(

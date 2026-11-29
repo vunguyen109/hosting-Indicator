@@ -405,7 +405,7 @@ class TestEngine(unittest.TestCase):
     def test_4h_timeframe_integration(self):
         """Kiểm tra tích hợp khung nến 4h cho cả 3 tài sản và logic tính swing holding period."""
         # 1. Kiểm tra cấu hình assets có chứa 4h
-        for asset in ("BTC", "XAU", "OIL"):
+        for asset in ("BTC", "XAU", "XAG", "WTI", "BRENT"):
             self.assertIn("4h", CONFIG["assets"][asset]["timeframes"])
 
         # 2. Kiểm tra Confluence Engine nhận diện 4h là swing_mode
@@ -868,7 +868,7 @@ class TestPrompt4DeprecationAndActionHiding(unittest.TestCase):
         from engine import build_snapshot
         snapshot = build_snapshot()
         self.assertIn("timeframes", snapshot)
-        for asset in ("BTC", "XAU", "OIL"):
+        for asset in ("BTC", "XAU", "XAG", "WTI", "BRENT"):
             self.assertIn(asset, snapshot["timeframes"], f"Thiếu asset {asset} trong timeframes")
             self.assertIn("15m", snapshot["timeframes"][asset], f"Thiếu key 15m cho {asset}")
             self.assertEqual(snapshot["timeframes"][asset]["15m"]["status"], "deprecated")
@@ -1523,6 +1523,9 @@ class TestNewAssetsSupport(unittest.TestCase):
     def test_config_contains_eth_and_xag(self):
         self.assertIn("ETH", CONFIG["assets"])
         self.assertIn("XAG", CONFIG["assets"])
+        self.assertIn("WTI", CONFIG["assets"])
+        self.assertIn("BRENT", CONFIG["assets"])
+        self.assertNotIn("OIL", CONFIG["assets"])
 
         eth = CONFIG["assets"]["ETH"]
         self.assertEqual(eth["source"], "binance")
@@ -1530,9 +1533,23 @@ class TestNewAssetsSupport(unittest.TestCase):
         self.assertEqual(eth["timeframes"], ["1h", "4h"])
 
         xag = CONFIG["assets"]["XAG"]
-        self.assertEqual(xag["source"], "twelvedata")
-        self.assertEqual(xag["symbol"], "XAG/USD")
+        self.assertEqual(xag["source"], "yahoo")
+        self.assertEqual(xag["symbol"], "SI=F")
         self.assertEqual(xag["timeframes"], ["1h", "4h"])
+        self.assertTrue(xag["enabled"])
+        self.assertNotIn("disabled_reason", xag)
+
+        wti = CONFIG["assets"]["WTI"]
+        self.assertEqual(wti["source"], "yahoo")
+        self.assertEqual(wti["symbol"], "CL=F")
+        self.assertEqual(wti["timeframes"], ["1h", "4h"])
+        self.assertTrue(wti["enabled"])
+
+        brent = CONFIG["assets"]["BRENT"]
+        self.assertEqual(brent["source"], "yahoo")
+        self.assertEqual(brent["symbol"], "BZ=F")
+        self.assertEqual(brent["timeframes"], ["1h", "4h"])
+        self.assertTrue(brent["enabled"])
 
     def test_decide_eth_pipeline(self):
         engine = ConfluenceDecisionEngine(CONFIG)
@@ -1606,8 +1623,12 @@ class TestNewAssetsSupport(unittest.TestCase):
         from engine import HTML_DASHBOARD
         self.assertIn('id="btnAssetETH"', HTML_DASHBOARD)
         self.assertIn('id="btnAssetXAG"', HTML_DASHBOARD)
+        self.assertIn('id="btnAssetWTI"', HTML_DASHBOARD)
+        self.assertIn('id="btnAssetBRENT"', HTML_DASHBOARD)
         self.assertIn('data-val="ETH"', HTML_DASHBOARD)
         self.assertIn('data-val="XAG"', HTML_DASHBOARD)
+        self.assertIn('data-val="WTI"', HTML_DASHBOARD)
+        self.assertIn('data-val="BRENT"', HTML_DASHBOARD)
         self.assertNotIn("targetTf", HTML_DASHBOARD)
 
 
@@ -2327,13 +2348,17 @@ class TestWP2AndTrackerAndMTFAndDiscordAndQ1(unittest.TestCase):
         self.assertEqual(buf.latest.close, 108.5)
 
     def test_wp2_scheduler_oil_phase_offset_xag_disabled_and_data_quality_migration(self):
-        """Gói 1: OIL :30 phase offset, 20s TD offset, XAG disabled_plan_limit, SQLite data_quality migration."""
+        """Gói 1 + Task 4: legacy OIL :30 helper + 20s settle offsets + XAG/WTI/BRENT Yahoo active + SQLite data_quality migration."""
         from engine import seconds_until_next_close
         import sqlite3
 
         self.assertEqual(CONFIG["twelvedata_poll_offset_seconds"], 20)
-        self.assertFalse(CONFIG["assets"]["XAG"].get("enabled", True))
-        self.assertEqual(CONFIG["assets"]["XAG"].get("disabled_reason"), "disabled_plan_limit")
+        self.assertEqual(CONFIG["yahoo_poll_offset_seconds"], 20)
+        self.assertTrue(CONFIG["assets"]["XAG"].get("enabled", False))
+        self.assertEqual(CONFIG["assets"]["XAG"].get("source"), "yahoo")
+        self.assertEqual(CONFIG["assets"]["XAG"].get("symbol"), "SI=F")
+        self.assertEqual(CONFIG["assets"]["WTI"].get("symbol"), "CL=F")
+        self.assertEqual(CONFIG["assets"]["BRENT"].get("symbol"), "BZ=F")
 
         # At 15:00:00 UTC (epoch divisible by 3600), OIL with phase_offset=1800 closes at 15:30:00 UTC (+20s = 1820s)
         wait_oil = seconds_until_next_close(3600, offset=20, phase_offset_seconds=1800, now_ts=1700002800.0)
@@ -11977,6 +12002,254 @@ globalThis.fetch = async (url) => ({ ok: true, json: async () => (url === '/api/
                 self.assertEqual(tg_calls, ["EMA_CROSS_UP", "DISK_SENT"])
 
         asyncio.run(_run())
+
+
+class TestYahooFinanceCommodities(unittest.TestCase):
+    """[R1]..[R4] Verification for YahooFinanceFetcher, XAG/WTI/BRENT config, weekend schedule & UI."""
+
+    def test_interval_map_excludes_15m(self):
+        from engine import YahooFinanceFetcher
+        self.assertNotIn("15m", YahooFinanceFetcher.INTERVAL_MAP)
+        self.assertNotIn("15min", YahooFinanceFetcher.INTERVAL_MAP)
+        self.assertEqual(YahooFinanceFetcher.INTERVAL_MAP["1h"], "60m")
+        self.assertEqual(YahooFinanceFetcher.INTERVAL_MAP["4h"], "60m")
+
+        async def _run():
+            yf = YahooFinanceFetcher(None, min_gap=0.0)
+            self.assertEqual(await yf.fetch_candles("SI=F", "15m", limit=10), [])
+
+        asyncio.run(_run())
+
+    def test_1h_parsing_filtering_and_4h_resampling_via_testserver(self):
+        import aiohttp
+        from aiohttp import web
+        from aiohttp.test_utils import TestServer
+        from engine import YahooFinanceFetcher
+
+        # Monday 2026-11-23 12:00 UTC -> aligned 4h bucket [12:00..16:00)
+        t12 = 1795435200
+        # Saturday 2026-11-21 10:00 UTC -> closed weekend bar
+        sat_10 = t12 - 2 * 86400 - 2 * 3600
+        # Observed at 18:00:20 UTC -> 12:00..17:00 closed 1h bars, 18:00 unclosed; only 12:00..16:00 4h bucket closed
+        obs_ts = t12 + 6 * 3600 + 20
+
+        payload = {
+            "chart": {
+                "result": [{
+                    "timestamp": [
+                        sat_10,               # weekend flat -> MUST drop
+                        t12,                  # 12:00 -> valid
+                        t12 + 3600,           # 13:00 -> valid
+                        t12 + 2 * 3600 + 1800,  # 14:30 (:30 aligned) -> MUST drop
+                        t12 + 2 * 3600,       # 14:00 -> valid
+                        t12 + 3 * 3600,       # 15:00 -> valid (completes 12:00..16:00 4h bucket)
+                        t12 + 4 * 3600,       # 16:00 -> null OHLC -> MUST drop
+                        t12 + 5 * 3600,       # 17:00 -> closed 1h (incomplete 16:00..20:00 4h bucket)
+                        t12 + 6 * 3600,       # 18:00 -> close 19:00 > obs_ts -> unclosed -> MUST drop
+                    ],
+                    "indicators": {
+                        "quote": [{
+                            "open":   [42.0, 43.0, 43.5, 99.0, 44.0, 44.5, None, 45.0, 46.0],
+                            "high":   [42.0, 43.8, 44.2, 99.5, 44.9, 45.2, None, 45.8, 46.5],
+                            "low":    [42.0, 42.9, 43.1, 98.5, 43.7, 44.1, None, 44.8, 45.9],
+                            "close":  [42.0, 43.5, 44.0, 99.0, 44.5, 45.1, None, 45.6, 46.2],
+                            "volume": [0.0,  100,  150,  999,  200,  250,  10,   300,  400],
+                        }]
+                    },
+                }],
+                "error": None,
+            }
+        }
+
+        seen_reqs: list[tuple[str, dict]] = []
+
+        async def handler(request: web.Request) -> web.Response:
+            seen_reqs.append((request.path, dict(request.query)))
+            return web.json_response(payload)
+
+        async def _run():
+            app = web.Application()
+            app.router.add_get("/v8/finance/chart/{symbol}", handler)
+            server = TestServer(app)
+            await server.start_server()
+            base_url = f"http://127.0.0.1:{server.port}"
+            async with aiohttp.ClientSession() as sess:
+                try:
+                    yf = YahooFinanceFetcher(sess, min_gap=0.0, base_urls=(base_url,))
+                    c1h = await yf.fetch_candles("SI=F", "1h", limit=10, observed_at_utc=obs_ts)
+                    c4h = await yf.fetch_candles("SI=F", "4h", limit=10, observed_at_utc=obs_ts)
+                finally:
+                    await server.close()
+            return c1h, c4h
+
+        c1h, c4h = asyncio.run(_run())
+        self.assertEqual(len(c1h), 5)  # 12:00, 13:00, 14:00, 15:00, 17:00 (open_ts)
+        self.assertEqual([c.open_ts_utc for c in c1h], [t12, t12 + 3600, t12 + 7200, t12 + 10800, t12 + 18000])
+        self.assertEqual([c.close_ts_utc for c in c1h], [t + 3600 for t in [t12, t12 + 3600, t12 + 7200, t12 + 10800, t12 + 18000]])
+
+        self.assertEqual(len(c4h), 1)
+        b4 = c4h[0]
+        self.assertEqual(b4.open_ts_utc, t12)
+        self.assertEqual(b4.close_ts_utc, t12 + 14400)
+        self.assertEqual(b4.ts, t12 + 14400)
+        self.assertAlmostEqual(b4.open, 43.0)
+        self.assertAlmostEqual(b4.high, 45.2)
+        self.assertAlmostEqual(b4.low, 42.9)
+        self.assertAlmostEqual(b4.close, 45.1)
+        self.assertAlmostEqual(b4.volume, 700.0)
+        self.assertEqual(seen_reqs[1][1]["range"], "60d")
+
+    def test_host_fallback_on_429_and_lock_serialization(self):
+        import time as _time
+        import aiohttp
+        from aiohttp import web
+        from aiohttp.test_utils import TestServer
+        from engine import YahooFinanceFetcher
+
+        t12 = 1795435200
+        obs_ts = t12 + 7200
+        ok_payload = {
+            "chart": {
+                "result": [{
+                    "timestamp": [t12],
+                    "indicators": {"quote": [{"open": [80.0], "high": [81.0], "low": [79.5], "close": [80.8], "volume": [500]}]},
+                }],
+                "error": None,
+            }
+        }
+        hits = {"h1": 0, "h2": 0}
+        enter_times: list[float] = []
+
+        async def h1_handler(_request: web.Request) -> web.Response:
+            hits["h1"] += 1
+            return web.json_response({"chart": {"error": {"code": "Too Many Requests"}}}, status=429)
+
+        async def h2_handler(_request: web.Request) -> web.Response:
+            hits["h2"] += 1
+            enter_times.append(_time.monotonic())
+            return web.json_response(ok_payload)
+
+        async def _run():
+            app1 = web.Application()
+            app1.router.add_get("/v8/finance/chart/{symbol}", h1_handler)
+            app2 = web.Application()
+            app2.router.add_get("/v8/finance/chart/{symbol}", h2_handler)
+            s1, s2 = TestServer(app1), TestServer(app2)
+            await s1.start_server()
+            await s2.start_server()
+            async with aiohttp.ClientSession() as sess:
+                try:
+                    yf = YahooFinanceFetcher(
+                        sess,
+                        min_gap=0.05,
+                        base_urls=(f"http://127.0.0.1:{s1.port}", f"http://127.0.0.1:{s2.port}"),
+                    )
+                    r1, r2 = await asyncio.gather(
+                        yf.fetch_candles("CL=F", "1h", limit=5, observed_at_utc=obs_ts),
+                        yf.fetch_candles("BZ=F", "1h", limit=5, observed_at_utc=obs_ts),
+                    )
+                finally:
+                    await s1.close()
+                    await s2.close()
+            return r1, r2
+
+        r1, r2 = asyncio.run(_run())
+        self.assertEqual(len(r1), 1)
+        self.assertEqual(len(r2), 1)
+        self.assertEqual(hits["h1"], 2)
+        self.assertEqual(hits["h2"], 2)
+        self.assertGreaterEqual(enter_times[1] - enter_times[0], 0.04)
+
+    def test_orchestrator_yahoo_routing_settle_weekend_skip_and_reload(self):
+        import datetime as _dt
+        from unittest.mock import patch
+        from aiohttp.test_utils import TestServer, TestClient
+        from engine import DashboardServer, IndicatorOrchestrator, YahooFinanceFetcher
+
+        async def _run():
+            with tempfile.TemporaryDirectory() as tmp_dir:
+                orch = IndicatorOrchestrator(tracker_db_path=os.path.join(tmp_dir, "yh_orch.db"))
+                await orch._init_session()
+                try:
+                    self.assertIsInstance(orch._yahoo, YahooFinanceFetcher)
+
+                    seen: list[tuple[str, str]] = []
+                    async def _mock_yh_fetch(symbol, interval, limit=300, observed_at_utc=None, start_ts_utc=None):
+                        seen.append((symbol, interval))
+                        return [Candle(ts=1795438800, open=1.0, high=2.0, low=0.9, close=1.5, open_ts_utc=1795435200)]
+
+                    orch._yahoo.fetch_candles = _mock_yh_fetch
+                    for asset_name, expected_sym in (("XAG", "SI=F"), ("WTI", "CL=F"), ("BRENT", "BZ=F")):
+                        res = await orch._fetch(asset_name, CONFIG["assets"][asset_name], "1h", limit=5, observed_at_utc=1795438825)
+                        self.assertEqual(len(res), 1)
+                        self.assertIn((expected_sym, "1h"), seen)
+
+                    # Settle offset = yahoo_poll_offset_seconds (20s)
+                    self.assertEqual(orch._effective_observed_ts(CONFIG["assets"]["WTI"], now_ts=1795438810), 1795438790)
+
+                    # Weekend closure skip: Saturday 2026-11-28 12:00 UTC -> next close >= Sunday 22:00 UTC (23:00 UTC 1h bar)
+                    sat_noon = 1795867200
+                    for a in ("XAG", "WTI", "BRENT"):
+                        _w, next_close, _due = orch._next_asset_schedule(a, now_ts=float(sat_noon))
+                        dt_close = _dt.datetime.fromtimestamp(next_close, _dt.timezone.utc)
+                        self.assertEqual(dt_close.weekday(), 6)  # Sunday open bar 22:00..23:00 UTC -> close at 23:00 UTC
+                        self.assertGreaterEqual(dt_close.hour, 23)
+
+                    # /api/config key reload refreshes enabled twelvedata assets (["XAU"], NOT "OIL")
+                    reload_calls: list[list[str]] = []
+                    async def _fake_reload(asset_names):
+                        reload_calls.append(list(asset_names))
+                    orch.reload_asset_buffers = _fake_reload
+                    orig_td_key = CONFIG.get("twelvedata_api_key", "")
+                    orig_env_path = CONFIG.get("DOTENV_PATH")
+                    CONFIG["DOTENV_PATH"] = os.path.join(tmp_dir, ".env.test")
+                    dash = DashboardServer(orch, "127.0.0.1", 0)
+                    server = TestServer(dash._app)
+                    client = TestClient(server)
+                    await client.start_server()
+                    try:
+                        with patch.dict(os.environ, {"ADMIN_TOKEN": "tok_yahoo_cfg_test"}):
+                            resp = await client.post(
+                                "/api/config",
+                                json={"twelvedata_api_key": "td_key_xau_only_123456"},
+                                headers={"Authorization": "Bearer tok_yahoo_cfg_test"},
+                            )
+                            self.assertEqual(resp.status, 200)
+                        await asyncio.sleep(0)
+                        self.assertEqual(reload_calls, [["XAU"]])
+                    finally:
+                        CONFIG["twelvedata_api_key"] = orig_td_key
+                        if orig_env_path is None:
+                            CONFIG.pop("DOTENV_PATH", None)
+                        else:
+                            CONFIG["DOTENV_PATH"] = orig_env_path
+                        await client.close()
+                finally:
+                    if orch._session and not orch._session.closed:
+                        await orch._session.close()
+
+        asyncio.run(_run())
+
+    def test_confluence_engine_decide_xag_wti_brent(self):
+        engine = ConfluenceDecisionEngine(CONFIG)
+        for asset, px in (("XAG", 43.5), ("WTI", 83.0), ("BRENT", 90.5)):
+            for tf in ("1h", "4h"):
+                snap = {
+                    "ts": 1795438800,
+                    "asset": asset,
+                    "timeframe": tf,
+                    "close": px,
+                    "ema_fast": px * 1.01,
+                    "ema_slow": px * 0.99,
+                    "rsi": 55.0,
+                    "atr": px * 0.015,
+                    "bb_upper": px * 1.03,
+                    "bb_mid": px,
+                    "bb_lower": px * 0.97,
+                }
+                advice = engine.decide(asset, tf, snap, recent_signals=[], recent_candles=None)
+                self.assertIn(advice.action, ("BUY", "SELL", "WAIT"))
+                self.assertTrue(advice.swing_mode)
 
 
 if __name__ == "__main__":
