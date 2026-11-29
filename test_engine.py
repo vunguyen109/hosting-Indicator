@@ -11090,11 +11090,136 @@ class TestX5DcaUiAndDiscordAlerts(unittest.TestCase):
                 # 5) Major 5/6/7: Dashboard JS safeguards present in HTML_DASHBOARD
                 self.assertIn("renderAccountWalletSummary", HTML_DASHBOARD)
                 self.assertIn("renderFilteredPerfWalletKpis", HTML_DASHBOARD)
+                self.assertIn("perfFetchSeq", HTML_DASHBOARD)
                 self.assertIn("Dự kiến:", HTML_DASHBOARD)
                 self.assertIn("X5_LIFECYCLE_MARKERS", HTML_DASHBOARD)
                 self.assertIn("Khuyến nghị BUY", HTML_DASHBOARD)
 
         asyncio.run(_run())
+
+    def test_round3_audit_fixes_regression(self):
+        """Regression tests for Round 2 Major 1 (partial backfill write fail) & Major 2 (out-of-order /api/performance)."""
+        import re as _re
+        import shutil as _shutil
+        import subprocess as _sub
+        from unittest.mock import patch
+        from engine import HTML_DASHBOARD, make_advice
+
+        async def _run():
+            with tempfile.TemporaryDirectory() as tmp_dir:
+                orig_assets = dict(CONFIG["assets"])
+                try:
+                    CONFIG["assets"] = {
+                        "XAU": {**orig_assets["XAU"], "enabled": True, "timeframes": ["1h"]}
+                    }
+                    orch = IndicatorOrchestrator(tracker_db_path=os.path.join(tmp_dir, "r3_m1.db"))
+                    sent_events: list[tuple[str, int]] = []
+
+                    class _SpyNotifier:
+                        _cooldown_seconds = 900.0
+                        async def dispatch_signal(self, sig):
+                            sent_events.append((sig.signal_type, int(sig.ts)))
+                            return True
+                        def get_last_outcome(self, sig):
+                            return "delivered"
+
+                    orch._notifier = _SpyNotifier()
+                    t0 = 1700006400
+                    t_open = t0 + 3600
+                    t_dca = t0 + 7200
+                    t_fail = t0 + 10800
+
+                    bars_hist = [
+                        Candle(ts=t0 - (59 - i) * 3600, open=100.0, high=101.0, low=99.0, close=100.0)
+                        for i in range(60)
+                    ]
+                    buf = CircularBuffer(300, "XAU", "1h")
+                    for b in bars_hist:
+                        buf.push(b)
+                    orch._bufs["XAU"] = {"1h": buf}
+                    orch._last_processed_close_ts[("XAU", "1h")] = t_fail
+                    orch._startup_history_cutoff_ts[("XAU", "1h")] = t0
+                    orch._seed_rules_from_buffer("XAU", "1h", buf)
+
+                    tr = orch.outcome_tracker
+                    tr.maybe_create_track("XAU", "1h", make_advice("BUY", "Cao", entry_price=100.0), candle_ts=t0)
+                    tr.process_closed_candle("XAU", "1h", Candle(ts=t_open, open=100.0, high=100.2, low=99.8, close=100.0))
+                    tr.consume_lifecycle_events()
+
+                    # Two older bars in backfill batch: first commits DCA_FILLED at t_dca, second fails SQLite write at t_fail
+                    batch = bars_hist + [
+                        Candle(ts=t_open, open=100.0, high=100.2, low=99.8, close=100.0),
+                        Candle(ts=t_dca, open=95.0, high=96.0, low=83.5, close=85.0),
+                        Candle(ts=t_fail, open=85.0, high=86.0, low=84.5, close=85.5),
+                    ]
+                    async def _mock_fetch(asset, cfg, tf, limit=300, observed_at_utc=None, start_ts_utc=None):
+                        return batch
+                    orch._fetch = _mock_fetch
+                    orch._effective_observed_ts = lambda cfg, now_ts=None: t_fail + 60
+                    orch._compute_advice_for_asset = lambda *a, **kw: None
+                    orch._rules.evaluate = lambda *a, **kw: []
+
+                    orig_save = tr._save_track
+                    def _fail_on_t_fail(track_obj):
+                        if int(getattr(track_obj, "last_evaluated_candle_ts", 0) or 0) == t_fail:
+                            return False
+                        return orig_save(track_obj)
+
+                    with patch.object(tr, "_save_track", side_effect=_fail_on_t_fail):
+                        await orch._process_asset_close("XAU", ["1h"], target_close_ts=None)
+                        await asyncio.gather(*list(orch._active_dispatch_tasks))
+
+                    # DCA_FILLED committed at t_dca MUST still dispatch once, even though t_fail failed later in same batch
+                    self.assertEqual(sent_events.count(("DCA_FILLED", t_dca)), 1)
+
+                    # Second poll recovers t_fail and MUST NOT duplicate DCA_FILLED for t_dca
+                    await orch._process_asset_close("XAU", ["1h"], target_close_ts=None)
+                    await asyncio.gather(*list(orch._active_dispatch_tasks))
+                    self.assertEqual(sent_events.count(("DCA_FILLED", t_dca)), 1)
+                    self.assertEqual(int(tr._active_tracks["XAU_1h"].dca_count), 1)
+                finally:
+                    CONFIG["assets"] = orig_assets
+
+        asyncio.run(_run())
+
+        node_bin = _shutil.which("node")
+        if node_bin:
+            scripts = _re.findall(r"<script>([\s\S]*?)</script>", HTML_DASHBOARD)
+            js_code = scripts[-1]
+            preamble = r"""
+const __els = {};
+const __mk = (id) => __els[id] || (__els[id] = { id, textContent: '', innerHTML: '', className: '', style: {}, attributes: {}, setAttribute(k,v){this.attributes[k]=v;}, getAttribute(k){return this.attributes[k]||null;}, classList: { toggle(){} } });
+const __resolvers = {};
+globalThis.document = { getElementById: __mk, querySelectorAll: () => [], createElement: () => __mk('_' + Math.random()) };
+globalThis.window = { addEventListener(){} };
+globalThis.fetch = (url) => new Promise((resolve) => { __resolvers[url] = resolve; });
+"""
+            epilogue = r"""
+const __outOfOrderTest = async () => {
+  setPerfFilter('asset', 'BTC');
+  setPerfFilter('asset', 'ETH');
+  __resolvers['/api/performance?asset=ETH&tf=ALL&confidence=ALL&limit=50']({ ok: true, json: async () => ({ last_updated: 'eth', metrics: { total_equity: 100, locked_margin: 0, unrealized_pnl: 0, free_cash: 100, net_pnl_usdt: 0, avg_roi_margin_pct: 0, liquidated_count: 0, pending_expired_count: 0, closed_count: 0, expectancy_r: 0, max_drawdown_r: 0, win_rate_pct: 0, win_count: 0, loss_count: 0, entry_fill_rate_pct: 0, profit_factor: null, equity_curve_r: [] }, recent_tracks: [] }) });
+  await new Promise(r => setTimeout(r, 10));
+  __resolvers['/api/performance?asset=BTC&tf=ALL&confidence=ALL&limit=50']({ ok: true, json: async () => ({ last_updated: 'btc', metrics: { total_equity: 90, locked_margin: 0, unrealized_pnl: 0, free_cash: 90, net_pnl_usdt: -20, avg_roi_margin_pct: -50, liquidated_count: 2, pending_expired_count: 3, closed_count: 2, expectancy_r: -1, max_drawdown_r: 2, win_rate_pct: 0, win_count: 0, loss_count: 2, entry_fill_rate_pct: 100, profit_factor: 0, equity_curve_r: [] }, recent_tracks: [] }) });
+  await new Promise(r => setTimeout(r, 10));
+  if (__els.kpiLiquidatedCount.textContent !== '0') {
+    throw new Error('Stale BTC response overwrote ETH: ' + __els.kpiLiquidatedCount.textContent);
+  }
+  console.log('OUT_OF_ORDER_OK');
+};
+__outOfOrderTest().catch((e) => { console.error(e); process.exit(1); });
+"""
+            harness = preamble + "\n" + js_code + "\n" + epilogue
+            proc = _sub.run(
+                [node_bin, "-"],
+                input=harness,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                timeout=15,
+            )
+            self.assertEqual(proc.returncode, 0, f"Node test failed: {proc.stderr}\n{proc.stdout}")
+            self.assertIn("OUT_OF_ORDER_OK", proc.stdout)
 
     def test_discord_lifecycle_dedup_rollback_and_startup_suppression(self):
         from unittest.mock import patch

@@ -7973,8 +7973,33 @@ HTML_DASHBOARD = r"""<!DOCTYPE html>
               icon = '⚡';
               story = `<strong>${assetLabel} (${tfLabel})</strong> ghi nhận biên độ biến động giật mạnh bất thường tại giá <strong>${priceStr}</strong>. Thị trường đang nhiều bão tố, nên thận trọng.`;
               confHtml = '<span class="conf-tag conf-alert">⚡ CẢNH BÁO RỦI RO</span>';
+            } else if (s.signal_type === 'DCA_FILLED') {
+              icon = '🔄';
+              story = `<strong>${assetLabel} (${tfLabel})</strong> vừa khớp lệnh nhồi <strong>DCA X5</strong> tại mức <strong>${priceStr}</strong>.`;
+              confHtml = '<span class="conf-tag conf-mid">🔄 VỊ THẾ X5-DCA</span>';
+            } else if (s.signal_type === 'BREAKEVEN_SL_ACTIVATED') {
+              icon = '🛡️';
+              story = `<strong>${assetLabel} (${tfLabel})</strong> đã chạm <strong>TP1</strong> và bật <strong>SL Hòa vốn</strong> tại <strong>${priceStr}</strong>.`;
+              confHtml = '<span class="conf-tag conf-high">🛡️ BẢO TOÀN VỐN</span>';
+            } else if (s.signal_type === 'LIQUIDATED') {
+              icon = '💥';
+              story = `<strong>${assetLabel} (${tfLabel})</strong> đã chạm ngưỡng <strong>Thanh lý (Liquidated)</strong> tại <strong>${priceStr}</strong>.`;
+              confHtml = '<span class="conf-tag conf-alert">💥 THANH LÝ VỊ THẾ</span>';
+            } else if (s.signal_type === 'ADVICE_BUY' || s.signal_type === 'ADVICE_SELL') {
+              icon = '🎯';
+              const msgStr = String(s.message || '');
+              const actLabel = s.signal_type === 'ADVICE_BUY' ? 'BUY' : 'SELL';
+              story = `<strong>${assetLabel} (${tfLabel})</strong> phát sinh khuyến nghị mới <strong>${actLabel}</strong> quanh <strong>${priceStr}</strong>.`;
+              if (msgStr.includes('(Cao ')) {
+                confHtml = '<span class="conf-tag conf-high">🟢 ĐỘ TIN CẬY: CAO</span>';
+              } else if (msgStr.includes('(Trung bình ')) {
+                confHtml = '<span class="conf-tag conf-mid">🟡 ĐỘ TIN CẬY: TRUNG BÌNH</span>';
+              } else {
+                confHtml = '<span class="conf-tag conf-mid">🎯 KHUYẾN NGHỊ X5-DCA</span>';
+              }
             } else {
               story = `<strong>${assetLabel} (${tfLabel})</strong>: ${s.message || s.signal_type} tại mức ${priceStr}.`;
+              confHtml = '';
             }
 
             return `
@@ -8448,9 +8473,11 @@ HTML_DASHBOARD = r"""<!DOCTYPE html>
       dir: 'ALL'
     };
     let cachedPerfJsonStr = '';
+    let perfFetchSeq = 0;
 
     function setPerfFilter(category, val) {
       perfFilters[category] = val;
+      cachedPerfJsonStr = '';
       document.querySelectorAll(`.perf-filter-btn[data-filter="${category}"]`).forEach(btn => {
         btn.classList.toggle('active', btn.getAttribute('data-val') === val);
       });
@@ -8458,6 +8485,7 @@ HTML_DASHBOARD = r"""<!DOCTYPE html>
     }
 
     async function fetchPerformanceData() {
+      const reqSeq = ++perfFetchSeq;
       try {
         const query = new URLSearchParams({
           asset: perfFilters.asset,
@@ -8466,8 +8494,9 @@ HTML_DASHBOARD = r"""<!DOCTYPE html>
           limit: '50'
         });
         const res = await fetch(`/api/performance?${query.toString()}`);
-        if (!res.ok) return;
+        if (reqSeq !== perfFetchSeq || !res.ok) return;
         const data = await res.json();
+        if (reqSeq !== perfFetchSeq) return;
         const jsonStr = JSON.stringify(data);
         if (jsonStr === cachedPerfJsonStr) return; // Không redraw nếu dữ liệu không đổi
         cachedPerfJsonStr = jsonStr;
@@ -11171,22 +11200,19 @@ class IndicatorOrchestrator:
                 if not new_closed:
                     if self.outcome_tracker and to_push and f"{asset}_{tf}" in self.outcome_tracker._active_tracks:
                         self.outcome_tracker.backfill_active_tracks(asset, tf, to_push)
+                        self._dispatch_live_tracker_events()
                         if not self.outcome_tracker.last_backfill_ok:
-                            self._consume_tracker_lifecycle_events()
                             halted_tfs_by_asset[asset].add(tf)
                             db_halted_tfs_by_asset[asset].add(tf)
-                        else:
-                            self._dispatch_live_tracker_events()
                     continue
 
                 if self.outcome_tracker and tf in enabled_tfs and older_bars and f"{asset}_{tf}" in self.outcome_tracker._active_tracks:
                     self.outcome_tracker.backfill_active_tracks(asset, tf, older_bars)
+                    self._dispatch_live_tracker_events()
                     if not self.outcome_tracker.last_backfill_ok:
-                        self._consume_tracker_lifecycle_events()
                         halted_tfs_by_asset[asset].add(tf)
                         db_halted_tfs_by_asset[asset].add(tf)
                         continue
-                    self._dispatch_live_tracker_events()
 
                 for c in new_closed:
                     if target_deferred and target_close_ts is not None and int(c.ts) >= int(target_close_ts):
@@ -11338,11 +11364,10 @@ class IndicatorOrchestrator:
                 if (ua, utf) in deferred_live_streams or utf in db_halted_tfs_by_asset[ua]:
                     continue
                 self.outcome_tracker.backfill_active_tracks(ua, utf, [uc], stop_on_unsynced_unfilled_limit=True)
+                self._dispatch_live_tracker_events()
                 if not self.outcome_tracker.last_backfill_ok:
-                    self._consume_tracker_lifecycle_events()
                     db_halted_tfs_by_asset[ua].add(utf)
                     continue
-                self._dispatch_live_tracker_events()
                 tr = self.outcome_tracker._active_tracks.get(f"{ua}_{utf}")
                 if tr is not None and tr.status == TrackStatus.PENDING_ENTRY.value and tr.entry_type != "now":
                     last_ev = tr.last_evaluated_candle_ts if tr.last_evaluated_candle_ts is not None else tr.created_at_ts
