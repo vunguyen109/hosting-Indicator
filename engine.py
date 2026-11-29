@@ -456,6 +456,33 @@ _RE_AUTH_HEADER = re.compile(
 _RE_BEARER = re.compile(r"(\bBearer\s+)([^\s\"'\]\)\,;>]+)", re.IGNORECASE)
 _RE_CHAT_ID = re.compile(r"(chat_id\s*[\"'=:]+\s*[\'\"]?)(-?\d{6,15})", re.IGNORECASE)
 
+_DEFAULT_DISCORD_ALERT_WHITELIST = (
+    "ADVICE_BUY",
+    "ADVICE_SELL",
+    "BREAKEVEN_SL_ACTIVATED",
+    "ORDER_EXPIRED",
+    "DCA_FILLED",
+)
+_RULE_ENGINE_SIGNAL_TYPES = frozenset({
+    "EMA_CROSS_UP",
+    "EMA_CROSS_DOWN",
+    "RSI_OVERBOUGHT",
+    "RSI_OVERSOLD",
+    "BB_BREAKOUT_UP",
+    "BB_BREAKOUT_DOWN",
+    "ATR_SPIKE",
+})
+
+
+def _is_discord_signal_allowed(signal_type: str, flag_key: Optional[str] = None) -> bool:
+    """Return True iff `signal_type` is in `DISCORD_ALERT_WHITELIST` and optional config flag is enabled."""
+    whitelist = set(CONFIG.get("DISCORD_ALERT_WHITELIST", _DEFAULT_DISCORD_ALERT_WHITELIST) or ())
+    if str(signal_type) not in whitelist:
+        return False
+    if flag_key is not None:
+        return bool(CONFIG.get(flag_key, False))
+    return True
+
 
 def redact(value: Any, extra_secrets: Any = None) -> str:
     """
@@ -798,6 +825,8 @@ class Signal:
     price:       float
     ts:          int = field(default_factory=lambda: int(time.time()))
     embed:       Optional[dict] = None
+    confidence:  Optional[str] = None
+    confidence_score: Optional[int] = None
 
     def to_dict(self) -> dict:
         return {
@@ -808,6 +837,8 @@ class Signal:
             "price": self.price,
             "ts": self.ts,
             "time_str": datetime.datetime.fromtimestamp(self.ts, datetime.timezone.utc).strftime("%H:%M:%S UTC"),
+            "confidence": self.confidence,
+            "confidence_score": self.confidence_score,
         }
 
 
@@ -5964,9 +5995,13 @@ class DiskWatchdog:
                         f"Clean logs immediately!"
                     )
                     logger.critical(f"DISK: {used_pct:.1f}% used")
-                    if self._notifier is not None and bool(CONFIG.get("DISCORD_DISK_ALERT_ENABLED", False)):
-                        sent_ok = await self._notifier.send(msg)
-                        self._alerted = bool(sent_ok)
+                    if self._notifier is not None:
+                        is_tg = isinstance(self._notifier, TelegramDispatcher)
+                        if is_tg or _is_discord_signal_allowed("DISK_ALERT", flag_key="DISCORD_DISK_ALERT_ENABLED"):
+                            sent_ok = await self._notifier.send(msg)
+                            self._alerted = bool(sent_ok)
+                        else:
+                            self._alerted = True
                     else:
                         self._alerted = True
                 elif used_pct < self._threshold:
@@ -8032,11 +8067,12 @@ HTML_DASHBOARD = r"""<!DOCTYPE html>
             } else if (s.signal_type === 'ADVICE_BUY' || s.signal_type === 'ADVICE_SELL') {
               icon = '🎯';
               const msgStr = String(s.message || '');
+              const confNorm = String(s.confidence || '').trim().toLowerCase();
               const actLabel = s.signal_type === 'ADVICE_BUY' ? 'BUY' : 'SELL';
               story = `<strong>${assetLabel} (${tfLabel})</strong> phát sinh khuyến nghị mới <strong>${actLabel}</strong> quanh <strong>${priceStr}</strong>.`;
-              if (msgStr.includes('(Cao ')) {
+              if (confNorm === 'cao' || msgStr.includes('(Cao ')) {
                 confHtml = '<span class="conf-tag conf-high">🟢 ĐỘ TIN CẬY: CAO</span>';
-              } else if (msgStr.includes('(Trung bình ')) {
+              } else if (confNorm === 'trung bình' || msgStr.includes('(Trung bình ')) {
                 confHtml = '<span class="conf-tag conf-mid">🟡 ĐỘ TIN CẬY: TRUNG BÌNH</span>';
               } else {
                 confHtml = '<span class="conf-tag conf-mid">🎯 KHUYẾN NGHỊ X5-DCA</span>';
@@ -10669,10 +10705,30 @@ class IndicatorOrchestrator:
         if self._retry_wakeup_event is not None:
             self._retry_wakeup_event.set()
 
+    def _active_dispatch_channel(self) -> Optional[str]:
+        """Return 'discord', 'telegram', or None matching _dispatch_signal_once channel routing."""
+        if self._notifier is not None:
+            return "telegram" if isinstance(self._notifier, TelegramDispatcher) else "discord"
+        if self._tg is not None:
+            return "telegram"
+        return None
+
+    def _is_signal_dispatch_allowed(self, signal_type: str, is_rule_signal: Optional[bool] = None) -> bool:
+        """Apply Discord whitelist/flags ONLY when active target is Discord; Telegram fallback passes unrestricted."""
+        channel = self._active_dispatch_channel()
+        if channel is None:
+            return False
+        if channel == "telegram":
+            return True
+        if is_rule_signal is None:
+            is_rule_signal = str(signal_type) in _RULE_ENGINE_SIGNAL_TYPES
+        flag_key = "DISCORD_RULE_SIGNALS_ENABLED" if is_rule_signal else None
+        return _is_discord_signal_allowed(signal_type, flag_key=flag_key)
+
     def _schedule_signal_dispatch(self, sig: Signal, deliv_key: tuple[str, str, str, int]) -> Optional[asyncio.Task]:
-        """Single dispatch gate honoring settled/exhausted/in-flight guards, active webhook 429, and stream locks."""
+        """Single dispatch gate honoring active channel policy, settled/exhausted/in-flight guards, webhook 429, and stream locks."""
         if (
-            (self._notifier is None and self._tg is None)
+            not self._is_signal_dispatch_allowed(sig.signal_type)
             or deliv_key in self._delivered_signal_keys
             or deliv_key in self._exhausted_signal_keys
             or deliv_key in self._inflight_signal_keys
@@ -10715,6 +10771,9 @@ class IndicatorOrchestrator:
         scheduled: list[asyncio.Task] = []
         for key, (_due, sig, _att) in list(self._deferred_retries.items()):
             if key in self._delivered_signal_keys or key in self._exhausted_signal_keys:
+                self._pop_deferred_key(key)
+                continue
+            if not self._is_signal_dispatch_allowed(sig.signal_type):
                 self._pop_deferred_key(key)
                 continue
             if now >= self._effective_due_for_key(key) and not self._is_stream_or_key_busy(sig):
@@ -10828,6 +10887,9 @@ class IndicatorOrchestrator:
             return
         candle_key = (deliv_key[0], deliv_key[1], deliv_key[3])
         sig_type = deliv_key[2]
+        if not self._is_signal_dispatch_allowed(sig.signal_type):
+            self._scheduled_dispatch_keys.discard(deliv_key)
+            return
         outcome: Optional[str] = None
         self._inflight_signal_keys.add(deliv_key)
         try:
@@ -10908,15 +10970,9 @@ class IndicatorOrchestrator:
         events: list[dict],
         dispatch_alerts: bool = True,
     ) -> list[Signal]:
-        """Record lifecycle events and schedule non-blocking Discord alerts only for whitelisted types (text only, no embeds)."""
+        """Record lifecycle events and schedule non-blocking alerts honoring channel policy (text only, no embeds)."""
         if not dispatch_alerts or not events:
             return []
-        whitelist = set(
-            CONFIG.get(
-                "DISCORD_ALERT_WHITELIST",
-                ("ADVICE_BUY", "ADVICE_SELL", "BREAKEVEN_SL_ACTIVATED", "ORDER_EXPIRED", "DCA_FILLED"),
-            )
-        )
         signals: list[Signal] = []
         for ev in events:
             ev_type = str(ev["event_type"])
@@ -10930,7 +10986,10 @@ class IndicatorOrchestrator:
                 embed=None,
             )
             signals.append(sig)
-            self._record_and_schedule_x5_signal(sig, dispatch_alerts=(ev_type in whitelist))
+            self._record_and_schedule_x5_signal(
+                sig,
+                dispatch_alerts=self._is_signal_dispatch_allowed(ev_type, is_rule_signal=False),
+            )
         return signals
 
     def _dispatch_live_tracker_events(self) -> list[Signal]:
@@ -10973,17 +11032,13 @@ class IndicatorOrchestrator:
         candle_ts: int,
         dispatch_alerts: bool = True,
     ) -> Optional[Signal]:
-        """Schedule non-blocking minimal Discord entry advice alert (text only, no embeds)."""
+        """Schedule non-blocking minimal entry advice alert while preserving confidence metadata for Web UI."""
         if not dispatch_alerts or getattr(advice, "action", "WAIT") not in ("BUY", "SELL"):
             return None
         sig_type = f"ADVICE_{advice.action}"
-        whitelist = set(
-            CONFIG.get(
-                "DISCORD_ALERT_WHITELIST",
-                ("ADVICE_BUY", "ADVICE_SELL", "BREAKEVEN_SL_ACTIVATED", "ORDER_EXPIRED", "DCA_FILLED"),
-            )
-        )
         ref_px = getattr(advice, "entry_price", None) or getattr(advice, "entry_zone", None) or 0.0
+        conf_val = getattr(advice, "confidence", None)
+        conf_score_val = getattr(advice, "confidence_score", None)
         sig = Signal(
             asset=asset,
             timeframe=tf,
@@ -10992,8 +11047,13 @@ class IndicatorOrchestrator:
             price=float(ref_px),
             ts=int(candle_ts),
             embed=None,
+            confidence=str(conf_val) if conf_val is not None else None,
+            confidence_score=int(conf_score_val) if conf_score_val is not None else None,
         )
-        self._record_and_schedule_x5_signal(sig, dispatch_alerts=(sig_type in whitelist))
+        self._record_and_schedule_x5_signal(
+            sig,
+            dispatch_alerts=self._is_signal_dispatch_allowed(sig_type, is_rule_signal=False),
+        )
         return sig
 
     def _evaluate_rules_for_candle(
@@ -11004,13 +11064,12 @@ class IndicatorOrchestrator:
         candle_ts: int,
         dispatch_alerts: bool = True,
     ) -> list[Signal]:
-        """Run RuleEngine.evaluate() in candle order, update per-stream signal history (deduped by type+ts), dispatch only if DISCORD_RULE_SIGNALS_ENABLED."""
+        """Run RuleEngine.evaluate() in candle order, update per-stream signal history (deduped by type+ts), and enforce channel policy."""
         stream_q = self._recent_signals_by_stream.setdefault((asset, tf), deque(maxlen=50))
         existing_keys = {(s.get("signal_type"), s.get("ts")) for s in stream_q}
         sigs = self._rules.evaluate(ind)
         dispatched_types: set[str] = set()
         ts_int = int(candle_ts)
-        rule_dispatch_allowed = dispatch_alerts and bool(CONFIG.get("DISCORD_RULE_SIGNALS_ENABLED", False))
         for sig in sigs:
             sig.ts = ts_int
             if (sig.signal_type, sig.ts) not in existing_keys:
@@ -11019,16 +11078,18 @@ class IndicatorOrchestrator:
                 self._recent_signals.appendleft(sig_dict)
                 stream_q.appendleft(sig_dict)
                 existing_keys.add((sig.signal_type, sig.ts))
-            if rule_dispatch_allowed and (self._notifier is not None or self._tg is not None):
+            if dispatch_alerts and self._is_signal_dispatch_allowed(sig.signal_type, is_rule_signal=True):
                 deliv_key = (asset, tf, sig.signal_type, ts_int)
                 if self._schedule_signal_dispatch(sig, deliv_key) is not None:
                     dispatched_types.add(sig.signal_type)
         # O(1) lookup: retry any previously failed delivery for this exact (asset, tf, candle_ts)
-        if rule_dispatch_allowed and (self._notifier is not None or self._tg is not None):
+        if dispatch_alerts and self._active_dispatch_channel() is not None:
             candle_bucket = self._pending_retry_by_candle.get((asset, tf, ts_int))
             if candle_bucket:
                 for p_type, p_sig in list(candle_bucket.items()):
                     if p_type in dispatched_types:
+                        continue
+                    if not self._is_signal_dispatch_allowed(p_type, is_rule_signal=True):
                         continue
                     p_key = (asset, tf, p_type, ts_int)
                     self._schedule_signal_dispatch(p_sig, p_key)
@@ -11686,7 +11747,13 @@ class IndicatorOrchestrator:
         await self._dashboard.start()
 
         await self._init_buffers()
-        if self._notifier.is_enabled and bool(CONFIG.get("DISCORD_STARTUP_ALERT_ENABLED", False)):
+        if (
+            self._notifier.is_enabled
+            and (
+                isinstance(self._notifier, TelegramDispatcher)
+                or _is_discord_signal_allowed("ENGINE_STARTED", flag_key="DISCORD_STARTUP_ALERT_ENABLED")
+            )
+        ):
             active_assets = [a for a, c in CONFIG["assets"].items() if c.get("enabled", True)]
             await self._notifier.send(
                 f"**[ENGINE STARTED]**\n"
