@@ -1,41 +1,50 @@
 # REPORT (Executor)
 
 ## Đã làm
-- **`[R1]` HTML/JS Dashboard (`render_dashboard_html()`, `HTML_DASHBOARD`, `/api/snapshot`)**:
-  - Thêm hàm SSOT `render_dashboard_html() -> str` trả về `HTML_DASHBOARD` và nối `WebDashboardServer.handle_index()` gọi `render_dashboard_html()` (bảo toàn 100% chữ ký `TestHandleIndexSSOT`, không chứa biến `targetTf`).
-  - Cập nhật Advice Card trong `HTML_DASHBOARD` & `renderAdviceCard()`: loại bỏ hoàn toàn hiển thị SL cũ (`1.5 × ATR` / `R:R 1:1 bảo toàn vốn` / `sl_margin_loss_pct`), thay bằng **Ngưỡng DCA (-80% Margin)** (`adviceDcaVal` từ `dca_trigger_price`), **Thanh Lý Proxy (-97.5%)** (`adviceLiqVal` từ `liquidation_proxy_price`), **Hộp Cơ chế SL** (`adviceSlRuleText`: `"Chưa đặt SL cứng trước TP1 · Tự động dời SL về giá vốn bình quân khi chốt TP1"` đọc từ `sl_rule`), và bảng Multi-Tier **TP1 / TP2 / TP3** (`+5% / +7.5% / +10%` margin tại x5, tỷ trọng `40% / 35% / 25%`) hiển thị bất cứ khi nào có `tp_levels`.
-  - Bổ sung vào `SignalOutcomeTracker.get_summary()` các trường `avg_roi_margin_pct`, `pending_expired_count`, `total_dca_count`, `tp1_breakeven_sl_count`; mở rộng `/api/snapshot` thêm `"active_tracks"` (danh sách `SignalTrack.to_dict()` đang active có đủ `dca_count`, `avg_entry`, `sl_active`, `sl_price`, `dca_trigger_price`, `liquidation_proxy_price`).
-  - Cập nhật `.kpi-grid` với thẻ **Total Equity (USDT)**, **Free Cash (USDT)**, **Net PnL (USDT)**, **Avg ROI Margin (%)**, **Liquidated Count** (tách riêng **Pending Expired**), cùng hàm `renderWalletSummary()` đồng bộ cả `/api/snapshot` và `/api/performance`.
-  - Cập nhật bảng `recentTracksTbody` & `renderRecentTracks()`: hiển thị cột **Avg Entry** (`avg_entry`), **DCA** (`dca_count`), **SL Hòa Vốn** (`sl_active`, `sl_price`), **Net PnL / ROI**, và badge trạng thái `liquidated`. Toàn bộ giá trị hiển thị đọc trực tiếp từ payload, không tính lại công thức tài chính ở JS frontend.
-- **`[R2]` Thông báo Discord Webhook (`DiscordNotifier` & Orchestrator)**:
-  - Thêm `X5DCA_LIFECYCLE_EVENT_TYPES`, `X5DCA_ALERT_SIGNAL_TYPES`, `_redact_discord_embed()`, `DiscordNotifier.format_advice_embed()`, `DiscordNotifier.format_advice_alert()`, `DiscordNotifier.format_lifecycle_embed()`, `DiscordNotifier.format_lifecycle_event()`.
-  - Thay SL `1.5 × ATR` trong Discord advice alert/embed bằng `DCA Trigger (-80% margin)`, `Liq Proxy (-97.5% margin)`, `SL Rule: Breakeven sau TP1`, và bảng mục tiêu `TP1 / TP2 / TP3`.
-  - Mở rộng `Signal(embed=...)` và `DiscordNotifier.send(..., embed=...)` bảo đảm `redact()` cho cả `content` và toàn bộ trường trong `embeds`, giữ nguyên tương thích 100% với caller không truyền `embed`.
-  - Cập nhật `DiscordNotifier._is_suppressed()` và `dispatch_signal()` hỗ trợ khóa chống trùng `(asset, tf, event_type, candle_ts)` cho `X5DCA_ALERT_SIGNAL_TYPES` và không va chạm stream cooldown của `RuleEngine`.
-  - Bổ sung theo dõi sự kiện chuyển trạng thái X5-DCA trong `SignalOutcomeTracker.process_closed_candle()` (`DCA_FILLED`, `BREAKEVEN_SL_ACTIVATED`, `LIQUIDATED`) chỉ phát hành vào `_last_lifecycle_events` sau khi SQLite commit thành công (an toàn rollback), kết nối non-blocking qua `IndicatorOrchestrator._dispatch_tracker_lifecycle_events()` & `dispatch_advice_alert()` trong `_process_portfolio_close()` (chỉ dispatch khi `ts_step > cutoff_ts`, dọn sạch khi startup/bootstrap/backfill).
-- **`[R3]` Unit & Integration Tests (`test_engine.py`)**:
-  - Thêm lớp `TestX5DcaUiAndDiscordAlerts` với 5 test kiểm tra `/api/snapshot`, `render_dashboard_html()` / `HTML_DASHBOARD`, `DiscordNotifier.format_advice_alert` & `format_advice_embed`, luồng dispatch mocked loopback cho `DCA_FILLED` / `BREAKEVEN_SL_ACTIVATED` / `LIQUIDATED` (kèm HTTP `429` retry + `redact()`), chống trùng + rollback safety + startup suppression.
+Khắc phục trọn bộ 7 mục `Major` và 1 mục `Minor` từ `handoff/AUDIT.md` (Vòng 1):
+
+- **Major 1 (`[engine.py:3474]` + peer paths `backfill_active_tracks` / `_process_portfolio_close`)**:
+  - `SignalOutcomeTracker.backfill_active_tracks()` tích lũy toàn bộ sự kiện đã commit qua từng nến vào `self._last_lifecycle_events` thay vì xóa trắng.
+  - Thêm `IndicatorOrchestrator._dispatch_live_tracker_events()` lọc từng sự kiện với điều kiện `int(ev["candle_ts"]) > self._startup_history_cutoff_ts.get((asset, tf), 0)` và áp dụng đồng bộ trên các nhánh live `backfill_active_tracks()` trong `_process_portfolio_close` (`not new_closed`, `older_bars`, và `unsynced_live` khi thiếu nến co-closing 4h).
+  - Nhánh replay startup (`_replay_synced_and_backfill_portfolio`) tiếp tục gọi `_consume_tracker_lifecycle_events()` để dọn sạch im lặng, không phát cảnh báo lịch sử.
+- **Major 2 (`[engine.py:11104]` `_pending_advice_inserts` recovery)**:
+  - Tách helper SSOT `IndicatorOrchestrator._create_track_and_dispatch_advice()` dùng chung tại cả nhánh thử lại `_pending_advice_inserts` lẫn nhánh chính Pass 3b, gọi `dispatch_advice_alert` với timestamp khuyến nghị gốc và cùng điều kiện startup cutoff.
+- **Major 3 (`[engine.py:5104]` `DiscordNotifier` 4-tuple dedup cho X5 alerts)**:
+  - `DiscordNotifier._is_suppressed()`, `dispatch_signal()`, và `IndicatorOrchestrator._is_stream_or_key_busy()` với `X5DCA_ALERT_SIGNAL_TYPES` chỉ chống trùng theo đủ 4 thành phần `(asset, tf, event_type, candle_ts)`. Hai sự kiện `DCA_FILLED` ở hai nến khác nhau (8200 vs 11800) gửi cách nhau 1s đều được giao `delivered`, còn bản phát lại cùng `candle_ts` bị chặn `dedup_candle`.
+- **Major 4 (`[engine.py:3860,3893]` `DCA_FILLED` cùng nến với TP1)**:
+  - Lưu `pre_margin_balance` và `pre_total_dca_margin` trước `sim.step_candle()`; trích `NewAvg` trực tiếp từ log `DCA_FILLED:` và tính `dca_margin_balance = pre_margin_balance + (pos.ledger.total_dca_margin_added - pre_total_dca_margin)` để phản ánh đúng số dư tại thời điểm khớp DCA (18.75 USDT thay vì 11.25 USDT sau khi TP1 đóng 40%).
+- **Major 5 (`[engine.py:7918,8480]` Không ghi đè KPI bộ lọc bằng snapshot toàn danh mục)**:
+  - Tách `renderAccountWalletSummary()` (chỉ cập nhật Total Equity & Free Cash toàn tài khoản từ `/api/snapshot` và `/api/performance`) khỏi `renderFilteredPerfWalletKpis()` (cập nhật Net PnL, Avg ROI Margin, Liquidated Count, Pending Expired chỉ từ dữ liệu `/api/performance` theo bộ lọc đang chọn).
+- **Major 6 (`[engine.py:8735]` Cột Avg Entry cho lệnh chưa khớp)**:
+  - Cột **Avg Entry** chỉ đọc `avg_entry` / `actual_entry`; với `pending_entry` hoặc lệnh chưa từng khớp (`avg_entry == null`, `actual_entry == null`) hiển thị `--` kèm nhãn phụ riêng `Dự kiến: $...`.
+- **Major 7 (`[engine.py:7699]` Marker `ADVICE_BUY`/`ADVICE_SELL` và lọc lifecycle khỏi mũi tên chart)**:
+  - Loại trừ `DCA_FILLED`, `BREAKEVEN_SL_ACTIVATED`, `LIQUIDATED` khỏi `candleSeries.setMarkers()`, và ánh xạ tường minh `ADVICE_BUY` -> mũi tên xanh `arrowUp` `belowBar` (`'Khuyến nghị BUY'`), `ADVICE_SELL` -> mũi tên đỏ `arrowDown` `aboveBar` (`'Khuyến nghị SELL'`).
+- **Minor (`[test_engine.py:10965]` & Regression tests Vòng 2)**:
+  - Kiểm tra trực tiếp `embeds[0].fields` cho cả 3 HTTP payloads mà `TestServer` nhận qua HTTP (`DCA_FILLED` $84.0168 / $96.3347 / 18.7500 USDT, `BREAKEVEN_SL_ACTIVATED`, `LIQUIDATED`).
+  - Thêm `test_round2_audit_fixes_regression` kiểm chứng cả 7 kịch bản Vòng 1.
 
 ## Kiểm tra đồng bộ & hồi quy (Peer-Path Check)
-- Rà soát toàn bộ các đường gọi `process_closed_candle()` và `backfill_active_tracks()`:
-  - Live `_process_portfolio_close()` (Pass 3a & 3b) dùng `_consume_tracker_lifecycle_events()` an toàn với cả tracker thật lẫn mock stubs (`_FlakyTracker`, `_StuckTracker`) và chỉ dispatch khi `ts_step > _startup_history_cutoff_ts` và không lỗi DB write.
-  - Replay/Startup `_replay_synced_and_backfill_portfolio()` và `backfill_active_tracks()` xóa sạch `_last_lifecycle_events` mà không phát cảnh báo Discord.
-  - `_is_stream_or_key_busy()` trong `IndicatorOrchestrator` đồng bộ với `DiscordNotifier._is_suppressed()` cho `X5DCA_ALERT_SIGNAL_TYPES` để không chặn chéo với `RuleEngine`.
-- Đã pass Pre-Audit Gate (`python -m pytest -q`: `226 passed`; `python -m pytest test_x5dca_simulation.py -q`: `13 passed`; `git diff --check -- engine.py test_engine.py`: thoát mã `0`) trước khi nộp báo cáo.
+- Rà soát đồng bộ toàn bộ 5 điểm gọi `process_closed_candle()` / `backfill_active_tracks()` trong live `_process_portfolio_close` và startup replay `_replay_synced_and_backfill_portfolio`.
+- Rà soát đồng bộ `_pending_advice_inserts` và Pass 3b dùng chung `_create_track_and_dispatch_advice()`.
+- Rà soát đồng bộ khóa 4 thành phần giữa `DiscordNotifier` và `IndicatorOrchestrator._is_stream_or_key_busy()`.
+- Kiểm thử JS dashboard trực tiếp qua `node` với mock DOM (`Node DOM check ALL PASSED!`).
+- Đã pass Pre-Audit Gate (`python -m pytest -q`: `227 passed`; `python -m pytest test_x5dca_simulation.py -q`: `13 passed`; `git diff --check -- engine.py test_engine.py`: thoát mã `0`).
 
 ## File đã thay đổi
-- `engine.py` (+624/-71 lines trên diff từ baseline Task 2 `90d94c0`)
-- `test_engine.py` (+246/-0 lines trên diff từ baseline Task 2 `90d94c0`)
+- `engine.py`
+- `test_engine.py`
 - `handoff/REPORT.md`
-- `handoff/history/REPORT_x5dca_ui_r1.md`
+- `handoff/history/REPORT_x5dca_ui_r2.md`
 
 ## Cách kiểm tra / lệnh đã chạy và kết quả
-- `python -m pytest -q`: **226 passed** (67.84s).
-- `python -m pytest test_x5dca_simulation.py -q`: **13 passed** (0.04s).
-- `git diff --check -- engine.py test_engine.py`: thoát mã **0** (không lỗi khoảng trắng).
+- `python -m pytest test_engine.py -k TestX5DcaUiAndDiscordAlerts -q`: **6 passed** (1.53s).
+- `node -` (JS syntax + mock DOM check trên HTML_DASHBOARD): **Node DOM check ALL PASSED!**.
+- `python -m pytest -q`: **227 passed** (74.13s).
+- `python -m pytest test_x5dca_simulation.py -q`: **13 passed** (0.06s).
+- `git diff --check -- engine.py test_engine.py`: thoát mã **0**.
 
 ## Chưa làm / hạn chế / chưa test
-- Không chạy live UI trên trình duyệt thực hay gọi API thật tới Discord/Binance/TwelveData (tuân thủ `Non-Goals`); hành vi Discord Webhook được kiểm chứng bằng `aiohttp.test_utils.TestServer` loopback và payload/HTML được kiểm chứng trực tiếp bằng unit tests.
+- Không chạy UI trên trình duyệt thực hay gọi API thật tới Discord/Binance/TwelveData (tuân thủ `Non-Goals`).
 
 ## Câu hỏi cho người giám sát
 - Không có.

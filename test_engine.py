@@ -10961,9 +10961,140 @@ class TestX5DcaUiAndDiscordAlerts(unittest.TestCase):
         self.assertIn("LIQUIDATED", c2)
         self.assertIn("forfeited_margin", c2)
         self.assertIn("margin_refund", c2)
+
+        # Verify actual HTTP JSON embeds[0].fields received by TestServer (Minor 1)
+        f0 = {f["name"]: f["value"] for f in received[0]["embeds"][0]["fields"]}
+        self.assertEqual(f0["DCA Count"], "1")
+        self.assertIn("$84.0168", f0["DCA Fill Price"])
+        self.assertIn("$96.3347", f0["New Avg Entry"])
+        self.assertIn("18.7500 USDT", f0["Margin Balance"])
+
+        f1 = {f["name"]: f["value"] for f in received[1]["embeds"][0]["fields"]}
+        self.assertIn("$96.3347", f1["Breakeven SL (sl_price = avg_entry)"])
+        self.assertEqual(f1["DCA Status"], "DCA đã khóa (DCA Locked)")
+
+        f2 = {f["name"]: f["value"] for f in received[2]["embeds"][0]["fields"]}
+        self.assertIn("$78.9605", f2["Liquidation Price"])
+        self.assertIn("USDT", f2["Forfeited Margin"])
+        self.assertIn("USDT", f2["Margin Refund"])
+
         for item in received:
             self.assertNotIn("SuperSecretX5Token_999", item["content"])
-        self.assertNotIn("SuperSecretX5Token_999", redact(f"error calling {webhook_url if False else 'https://discord.com/api/webhooks/555/SuperSecretX5Token_999'}"))
+        self.assertNotIn("SuperSecretX5Token_999", redact("https://discord.com/api/webhooks/555/SuperSecretX5Token_999"))
+
+    def test_round2_audit_fixes_regression(self):
+        """Regression coverage for Round 1 Major 1..7 fixes."""
+        from unittest.mock import patch
+        from engine import DiscordNotifier, HTML_DASHBOARD, make_advice
+
+        async def _run():
+            with tempfile.TemporaryDirectory() as tmp_dir:
+                # 1) Major 4: Same-bar DCA + TP1 reports pre-TP1 DCA margin_balance (18.75, NOT 11.25)
+                db4 = os.path.join(tmp_dir, "r2_m4.db")
+                tr4 = SignalOutcomeTracker(db_path=db4)
+                tr4.maybe_create_track("BTC", "1h", make_advice("BUY", "Cao", entry_price=100.0), candle_ts=1000)
+                tr4.process_closed_candle("BTC", "1h", Candle(ts=4600, open=100.0, high=100.2, low=99.8, close=100.0))
+                tr4.process_closed_candle("BTC", "1h", Candle(ts=8200, open=95.0, high=97.5, low=83.5, close=97.4))
+                evs4 = tr4.consume_lifecycle_events()
+                self.assertEqual([e["event_type"] for e in evs4], ["DCA_FILLED", "BREAKEVEN_SL_ACTIVATED"])
+                self.assertAlmostEqual(evs4[0]["margin_balance"], 18.75, places=4)
+                self.assertAlmostEqual(evs4[0]["avg_entry"], evs4[1]["sl_price"], places=3)
+
+                # 2) Major 3: Two DCA_FILLED events on distinct candles (8200 vs 11800) within 1s both deliver; replay of 8200 suppressed
+                dn = DiscordNotifier(
+                    "https://discord.com/api/webhooks/123456/valid_token_test_abc",
+                    alert_cooldown_minutes=15,
+                    dedup_window_seconds=300,
+                )
+                async def _ok_send(text: str, retries: int = 3, embed=None) -> bool:
+                    return True
+                dn.send = _ok_send
+                s_8200 = Signal(asset="BTC", timeframe="1h", signal_type="DCA_FILLED", message="dca1", price=84.0, ts=8200)
+                s_11800 = Signal(asset="BTC", timeframe="1h", signal_type="DCA_FILLED", message="dca2", price=70.0, ts=11800)
+                self.assertTrue(await dn.dispatch_signal(s_8200, now_ts=1000.0))
+                self.assertTrue(await dn.dispatch_signal(s_11800, now_ts=1001.0))
+                self.assertFalse(await dn.dispatch_signal(s_8200, now_ts=1002.0))
+                self.assertEqual(dn.get_last_outcome(s_11800), "delivered")
+
+                # 3) Major 1: Unsynced live 1h bar while 4h is missing still dispatches LIQUIDATED via _dispatch_live_tracker_events
+                orig_assets = dict(CONFIG["assets"])
+                try:
+                    CONFIG["assets"] = {
+                        "BTC": {**orig_assets["BTC"], "enabled": True, "timeframes": ["1h", "4h"]}
+                    }
+                    orch = IndicatorOrchestrator(tracker_db_path=os.path.join(tmp_dir, "r2_m1.db"))
+                    sent_lc: list[tuple[str, int]] = []
+
+                    class _SpyNotifier:
+                        _cooldown_seconds = 900.0
+                        async def dispatch_signal(self, sig):
+                            sent_lc.append((sig.signal_type, int(sig.ts)))
+                            return True
+                        def get_last_outcome(self, sig):
+                            return "delivered"
+
+                    orch._notifier = _SpyNotifier()
+                    t0 = 1700006400  # divisible by 14400 (co-close with 4h)
+                    t_open = t0 + 3600
+                    t_liq = t0 + 7200  # non-4h bar -> 1h closes while 4h is missing at co-close t0+14400 later
+                    t_co = t0 + 14400
+
+                    bars_1h = [
+                        Candle(ts=t0 - (59 - i) * 3600, open=100.0, high=101.0, low=99.0, close=100.0)
+                        for i in range(60)
+                    ]
+                    bars_4h = [
+                        Candle(ts=t0 - (59 - i) * 14400, open=100.0, high=101.0, low=99.0, close=100.0)
+                        for i in range(60)
+                    ]
+                    for tf_name, src_bars in (("1h", bars_1h), ("4h", bars_4h)):
+                        b = CircularBuffer(300, "BTC", tf_name)
+                        for bar in src_bars:
+                            b.push(bar)
+                        orch._bufs.setdefault("BTC", {})[tf_name] = b
+                        orch._last_processed_close_ts[("BTC", tf_name)] = t0
+                        orch._startup_history_cutoff_ts[("BTC", tf_name)] = t0
+                        orch._seed_rules_from_buffer("BTC", tf_name, b)
+
+                    orch.outcome_tracker.maybe_create_track("BTC", "1h", make_advice("BUY", "Cao", entry_price=100.0), candle_ts=t0)
+                    # Add live fill bar + liquidation bar + co-close bar on 1h while 4h lacks t_co (triggers halt before t_co & unsynced backfill for t_open, t_liq)
+                    bars_1h_live = bars_1h + [
+                        Candle(ts=t_open, open=100.0, high=100.2, low=99.8, close=100.0),
+                        Candle(ts=t_liq, open=79.0, high=79.5, low=78.0, close=78.5),
+                        Candle(ts=t_co, open=79.0, high=79.5, low=78.0, close=78.5),
+                    ]
+                    async def _mock_fetch(asset, cfg, tf, limit=300, observed_at_utc=None, start_ts_utc=None):
+                        return bars_1h_live if tf == "1h" else bars_4h
+                    orch._fetch = _mock_fetch
+                    orch._effective_observed_ts = lambda cfg, now_ts=None: t_co + 60
+                    orch._compute_advice_for_asset = lambda *a, **kw: None
+                    orch._rules.evaluate = lambda *a, **kw: []
+
+                    await orch._process_asset_close("BTC", ["1h"], target_close_ts=t_co)
+                    await asyncio.gather(*list(orch._active_dispatch_tasks))
+                    self.assertIn(("LIQUIDATED", t_liq), sent_lc)
+
+                    # 4) Major 2: _pending_advice_inserts recovery calls dispatch_advice_alert once with original candle_ts
+                    orch._pending_advice_inserts[("BTC", "1h")] = (t_co + 3600, make_advice("BUY", "Cao", entry_price=105.0))
+                    orch._last_processed_close_ts[("BTC", "1h")] = t_co + 3600
+                    orch.outcome_tracker._active_tracks.clear()
+                    with patch.object(orch, "dispatch_advice_alert", wraps=orch.dispatch_advice_alert) as spy_adv:
+                        orch._effective_observed_ts = lambda cfg, now_ts=None: t_co + 3600
+                        await orch._process_asset_close("BTC", ["1h"], target_close_ts=None)
+                        await asyncio.gather(*list(orch._active_dispatch_tasks))
+                        self.assertEqual(spy_adv.call_count, 1)
+                        self.assertEqual(spy_adv.call_args.args[3], t_co + 3600)
+                finally:
+                    CONFIG["assets"] = orig_assets
+
+                # 5) Major 5/6/7: Dashboard JS safeguards present in HTML_DASHBOARD
+                self.assertIn("renderAccountWalletSummary", HTML_DASHBOARD)
+                self.assertIn("renderFilteredPerfWalletKpis", HTML_DASHBOARD)
+                self.assertIn("Dự kiến:", HTML_DASHBOARD)
+                self.assertIn("X5_LIFECYCLE_MARKERS", HTML_DASHBOARD)
+                self.assertIn("Khuyến nghị BUY", HTML_DASHBOARD)
+
+        asyncio.run(_run())
 
     def test_discord_lifecycle_dedup_rollback_and_startup_suppression(self):
         from unittest.mock import patch

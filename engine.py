@@ -3473,6 +3473,7 @@ class SignalOutcomeTracker:
 
         ordered = sorted(closed_candles, key=lambda c: int(c.ts))
         updated_tracks: list[SignalTrack] = []
+        committed_events: list[dict] = []
         for candle in ordered:
             track = self._active_tracks.get(stream_key)
             if not track:
@@ -3508,7 +3509,8 @@ class SignalOutcomeTracker:
                 break
             if res is not None:
                 updated_tracks.append(res)
-        self._last_lifecycle_events = []
+                committed_events.extend(self.consume_lifecycle_events())
+        self._last_lifecycle_events = committed_events
         return updated_tracks
 
     def _build_track_tp_levels(self, base_price: float, direction: str) -> list[dict]:
@@ -3859,6 +3861,8 @@ class SignalOutcomeTracker:
             pre_tp_flags = list(pos.tp_hit_flags)
             pre_dca_count = int(pos.dca_count)
             pre_sl_active = bool(pos.sl_active)
+            pre_margin_balance = float(pos.ledger.margin_balance)
+            pre_total_dca_margin = float(pos.ledger.total_dca_margin_added)
 
             sim = X5DCASimulator(self._sim_cfg)
             sim.free_cash = float(self.free_cash)
@@ -3886,10 +3890,10 @@ class SignalOutcomeTracker:
                     f"ts={int(candle.ts)}: {lg} (free_cash={self.free_cash:.4f})"
                 )
 
-            def _extract_audit_price(prefix: str, fallback_px: float) -> float:
+            def _extract_audit_float(prefix: str, pattern: str, fallback_val: float) -> float:
                 for lg in sim.audit_logs:
                     if lg.startswith(prefix):
-                        m = re.search(r"at\s+([-+]?[0-9]*\.?[0-9]+(?:[eE][-+]?[0-9]+)?)", lg)
+                        m = re.search(pattern, lg)
                         if m:
                             try:
                                 val = float(m.group(1))
@@ -3897,11 +3901,18 @@ class SignalOutcomeTracker:
                                     return val
                             except ValueError:
                                 pass
-                return float(fallback_px)
+                return float(fallback_val)
 
             pending_events: list[dict] = []
             if pos.dca_count > pre_dca_count:
-                dca_fill_px = _extract_audit_price("DCA_FILLED:", float(candle.close))
+                dca_fill_px = _extract_audit_float(
+                    "DCA_FILLED:", r"at\s+([-+]?[0-9]*\.?[0-9]+(?:[eE][-+]?[0-9]+)?)", float(candle.close)
+                )
+                dca_avg_at_fill = _extract_audit_float(
+                    "DCA_FILLED:", r"NewAvg=([-+]?[0-9]*\.?[0-9]+(?:[eE][-+]?[0-9]+)?)", float(track.avg_entry or pos.avg_entry)
+                )
+                dca_margin_added = max(0.0, float(pos.ledger.total_dca_margin_added) - pre_total_dca_margin)
+                dca_margin_balance = pre_margin_balance + dca_margin_added
                 pending_events.append({
                     "event_type": "DCA_FILLED",
                     "asset": track.asset,
@@ -3911,8 +3922,8 @@ class SignalOutcomeTracker:
                     "price": round(dca_fill_px, 4),
                     "dca_fill_price": round(dca_fill_px, 4),
                     "dca_count": int(pos.dca_count),
-                    "avg_entry": round(float(track.avg_entry or pos.avg_entry), 4),
-                    "margin_balance": round(float(track.margin_balance), 4),
+                    "avg_entry": round(dca_avg_at_fill, 4),
+                    "margin_balance": round(dca_margin_balance, 4),
                     "dca_trigger_price": track.dca_trigger_price,
                 })
             if pos.sl_active and not pre_sl_active:
@@ -3928,7 +3939,9 @@ class SignalOutcomeTracker:
                     "dca_locked": True,
                 })
             if not pos.is_open and pos.status == X5PositionStatus.LIQUIDATED:
-                liq_px = _extract_audit_price("LIQUIDATED:", float(candle.close))
+                liq_px = _extract_audit_float(
+                    "LIQUIDATED:", r"at\s+([-+]?[0-9]*\.?[0-9]+(?:[eE][-+]?[0-9]+)?)", float(candle.close)
+                )
                 pending_events.append({
                     "event_type": "LIQUIDATED",
                     "asset": track.asset,
@@ -5089,21 +5102,15 @@ class DiscordNotifier:
         return False
 
     def _is_suppressed(self, sig: Signal, now_ts: float) -> Optional[str]:
-        dedup_key = (sig.asset, sig.timeframe, sig.signal_type)
         if sig.signal_type in X5DCA_ALERT_SIGNAL_TYPES:
             lc_key = (sig.asset, sig.timeframe, sig.signal_type, int(getattr(sig, "ts", 0)))
             if lc_key in getattr(self, "_inflight_lifecycle_keys", ()):
                 return "inflight_dedup"
             if lc_key in getattr(self, "_sent_lifecycle_candle_keys", ()):
                 return "dedup_candle"
-            if dedup_key in self._inflight_keys:
-                return "inflight_dedup"
-            last_dedup = self._last_sent_by_key.get(dedup_key)
-            eff_window = max(self._dedup_window_seconds, self._cooldown_seconds)
-            if last_dedup is not None and (now_ts - last_dedup) < eff_window:
-                return "cooldown" if self._cooldown_seconds >= self._dedup_window_seconds else "dedup_window"
             return None
 
+        dedup_key = (sig.asset, sig.timeframe, sig.signal_type)
         stream_key = (sig.asset, sig.timeframe)
         if dedup_key in self._inflight_keys:
             return "inflight_dedup"
@@ -5150,13 +5157,13 @@ class DiscordNotifier:
 
         if not self._is_enabled:
             logger.info(f">> [SIGNAL DETECTED] [{sig.asset} {sig.timeframe}] {sig.signal_type} @ {sig.price:.4f}")
-            self._last_sent_by_key[dedup_key] = ts_now
             if is_x5_alert:
                 self._sent_lifecycle_candle_keys[lc_key] = ts_now
                 if len(self._sent_lifecycle_candle_keys) > 2000:
                     oldest_lc = next(iter(self._sent_lifecycle_candle_keys))
                     self._sent_lifecycle_candle_keys.pop(oldest_lc, None)
             else:
+                self._last_sent_by_key[dedup_key] = ts_now
                 self._last_sent_by_stream[stream_key] = ts_now
             self._record_outcome(sig, "delivered")
             self.alert_history.appendleft({
@@ -5171,23 +5178,23 @@ class DiscordNotifier:
             return True
 
         # Synchronously reserve in-flight slots BEFORE awaiting HTTP to prevent concurrent bypass
-        self._inflight_keys.add(dedup_key)
         if is_x5_alert:
             self._inflight_lifecycle_keys.add(lc_key)
         else:
+            self._inflight_keys.add(dedup_key)
             self._inflight_streams.add(stream_key)
         try:
             sig_embed = getattr(sig, "embed", None)
             ok = await (self.send(sig.message, embed=sig_embed) if sig_embed is not None else self.send(sig.message))
             sent_ts = time.time() if now_ts is None else float(now_ts)
             if ok:
-                self._last_sent_by_key[dedup_key] = sent_ts
                 if is_x5_alert:
                     self._sent_lifecycle_candle_keys[lc_key] = sent_ts
                     if len(self._sent_lifecycle_candle_keys) > 2000:
                         oldest_lc = next(iter(self._sent_lifecycle_candle_keys))
                         self._sent_lifecycle_candle_keys.pop(oldest_lc, None)
                 else:
+                    self._last_sent_by_key[dedup_key] = sent_ts
                     self._last_sent_by_stream[stream_key] = sent_ts
             self._record_outcome(sig, "delivered" if ok else "failed")
             self.alert_history.appendleft({
@@ -5202,10 +5209,10 @@ class DiscordNotifier:
             logger.info(f"[DISCORD SIGNAL {'SENT' if ok else 'FAIL'}] {sig.asset} {sig.timeframe} {sig.signal_type}")
             return ok
         finally:
-            self._inflight_keys.discard(dedup_key)
             if is_x5_alert:
                 self._inflight_lifecycle_keys.discard(lc_key)
             else:
+                self._inflight_keys.discard(dedup_key)
                 self._inflight_streams.discard(stream_key)
 
     async def close(self) -> None:
@@ -7689,22 +7696,27 @@ HTML_DASHBOARD = r"""<!DOCTYPE html>
         document.getElementById('legHigh').textContent  = '$' + Number(lastBar.high).toFixed(2);
         document.getElementById('legLow').textContent   = '$' + Number(lastBar.low).toFixed(2);
 
-        // Marker tín hiệu gần nhất nếu có trong feed
+        // Marker tín hiệu gần nhất nếu có trong feed (bỏ qua sự kiện vòng đời X5-DCA, ánh xạ tường minh BUY/SELL)
         if (cachedSnapshot && cachedSnapshot.signals) {
-          const sigs = cachedSnapshot.signals.filter(s => s.asset === currentAsset);
+          const X5_LIFECYCLE_MARKERS = new Set(['DCA_FILLED', 'BREAKEVEN_SL_ACTIVATED', 'LIQUIDATED']);
+          const sigs = cachedSnapshot.signals.filter(s => s.asset === currentAsset && !X5_LIFECYCLE_MARKERS.has(s.signal_type));
           if (sigs.length > 0) {
             const markers = [];
             sigs.slice(0, 3).forEach(s => {
-              const isBull = s.signal_type.includes('UP') || s.signal_type.includes('OVERSOLD');
+              const isAdviceBuy = s.signal_type === 'ADVICE_BUY';
+              const isAdviceSell = s.signal_type === 'ADVICE_SELL';
+              const isBull = isAdviceBuy || (!isAdviceSell && (s.signal_type.includes('UP') || s.signal_type.includes('OVERSOLD')));
               markers.push({
                 time: lastBar.time,
                 position: isBull ? 'belowBar' : 'aboveBar',
                 color: isBull ? '#10b981' : '#ef4444',
                 shape: isBull ? 'arrowUp' : 'arrowDown',
-                text: isBull ? 'Tín hiệu Tăng' : 'Tín hiệu Giảm',
+                text: isAdviceBuy ? 'Khuyến nghị BUY' : (isAdviceSell ? 'Khuyến nghị SELL' : (isBull ? 'Tín hiệu Tăng' : 'Tín hiệu Giảm')),
               });
             });
             candleSeries.setMarkers(markers);
+          } else {
+            candleSeries.setMarkers([]);
           }
         }
 
@@ -7903,10 +7915,10 @@ HTML_DASHBOARD = r"""<!DOCTYPE html>
           updateCompositeGauge(activeAssetData);
         }
 
-        // Cập nhật Khuyến nghị Giao dịch (Trade Advice) & Tóm tắt Ví X5-DCA
+        // Cập nhật Khuyến nghị Giao dịch (Trade Advice) & Chỉ số ví dùng chung toàn tài khoản
         renderAdviceCard(data, currentAsset, currentTimeframe);
         if (data.tracker_summary) {
-          renderWalletSummary(data.tracker_summary);
+          renderAccountWalletSummary(data.tracker_summary);
         }
 
         // 3. Dịch Signals Feed sang câu chuyện có ngữ cảnh
@@ -8465,25 +8477,29 @@ HTML_DASHBOARD = r"""<!DOCTYPE html>
       }
     }
 
-    function renderWalletSummary(m) {
-      if (!m) return;
+    function renderAccountWalletSummary(w) {
+      if (!w) return;
       const eqEl = document.getElementById('kpiTotalEquity');
       const eqSub = document.getElementById('kpiTotalEquitySub');
-      if (eqEl && m.total_equity != null) {
-        const eq = Number(m.total_equity);
+      if (eqEl && w.total_equity != null) {
+        const eq = Number(w.total_equity);
         eqEl.textContent = `$${eq.toFixed(2)}`;
         eqEl.className = 'kpi-val ' + (eq >= 100 ? 'val-green' : 'val-yellow');
         if (eqSub) {
-          const locked = Number(m.locked_margin || 0);
-          const unrl = Number(m.unrealized_pnl || 0);
+          const locked = Number(w.locked_margin || 0);
+          const unrl = Number(w.unrealized_pnl || 0);
           const unrlSign = unrl > 0 ? '+' : '';
           eqSub.textContent = `Locked: $${locked.toFixed(2)} · Unrealized: ${unrlSign}$${unrl.toFixed(2)}`;
         }
       }
       const fcEl = document.getElementById('kpiFreeCash');
-      if (fcEl && m.free_cash != null) {
-        fcEl.textContent = `$${Number(m.free_cash).toFixed(2)}`;
+      if (fcEl && w.free_cash != null) {
+        fcEl.textContent = `$${Number(w.free_cash).toFixed(2)}`;
       }
+    }
+
+    function renderFilteredPerfWalletKpis(m) {
+      if (!m) return;
       const pnlEl = document.getElementById('kpiNetPnlUsdt');
       const pnlSub = document.getElementById('kpiNetPnlSub');
       if (pnlEl && m.net_pnl_usdt != null) {
@@ -8517,7 +8533,8 @@ HTML_DASHBOARD = r"""<!DOCTYPE html>
     function renderPerformance(data) {
       if (!data || !data.metrics) return;
       const m = data.metrics;
-      renderWalletSummary(m);
+      renderAccountWalletSummary(m);
+      renderFilteredPerfWalletKpis(m);
 
       // Update timestamp
       const timeEl = document.getElementById('perfLastUpdated');
@@ -8715,8 +8732,12 @@ HTML_DASHBOARD = r"""<!DOCTYPE html>
       tbody.innerHTML = filtered.map(t => {
         const st = statusMap[t.status] || { icon: '⚪', label: t.status, bg: 'rgba(255,255,255,0.05)', col: '#fff' };
         const dirCol = t.direction === 'BUY' ? 'var(--green)' : 'var(--red)';
-        const avgPx = t.avg_entry != null ? t.avg_entry : (t.actual_entry != null ? t.actual_entry : t.planned_entry);
-        const entryStr = avgPx != null ? Number(avgPx).toLocaleString(undefined, {minimumFractionDigits: 2, maximumFractionDigits: 4}) : '--';
+        const avgPx = t.avg_entry != null ? t.avg_entry : t.actual_entry;
+        const entryHtml = avgPx != null
+          ? `$${Number(avgPx).toLocaleString(undefined, {minimumFractionDigits: 2, maximumFractionDigits: 4})}`
+          : (t.planned_entry != null
+              ? `-- <div style="font-size:0.7rem;color:var(--text-muted);font-weight:400;">Dự kiến: $${Number(t.planned_entry).toLocaleString(undefined, {minimumFractionDigits: 2, maximumFractionDigits: 4})}</div>`
+              : '--');
         const dcaCnt = Number(t.dca_count || 0);
         const dcaHtml = dcaCnt > 0
           ? `<span class="conf-tag conf-mid">DCA #${dcaCnt}</span>`
@@ -8741,7 +8762,7 @@ HTML_DASHBOARD = r"""<!DOCTYPE html>
             <td><span class="conf-tag conf-mid">${t.timeframe}</span></td>
             <td><strong style="color:${dirCol};">${t.direction}</strong></td>
             <td><span style="font-size:0.8rem;">${t.confidence} (${t.confidence_score}/5)</span></td>
-            <td style="text-align:right;font-family:monospace;font-weight:600;">$${entryStr}</td>
+            <td style="text-align:right;font-family:monospace;font-weight:600;">${entryHtml}</td>
             <td style="text-align:center;">${dcaHtml}</td>
             <td>${slHtml}</td>
             <td style="font-size:0.8rem;color:#cbd5e1;max-width:260px;">${t.result_note || '--'}</td>
@@ -10027,6 +10048,7 @@ class IndicatorOrchestrator:
                                         self.outcome_tracker.backfill_active_tracks(
                                             a, tf, [bar_c], stop_on_unsynced_unfilled_limit=True
                                         )
+                                        self._consume_tracker_lifecycle_events()
                                         if not self.outcome_tracker.last_backfill_ok:
                                             db_halted_tfs_by_asset[a].add(tf)
                                             continue
@@ -10439,21 +10461,28 @@ class IndicatorOrchestrator:
 
     def _is_stream_or_key_busy(self, sig: Signal) -> bool:
         """True when the same signal key or (if cooldown enabled for rule signals) the same stream already has an active dispatch."""
+        is_x5_alert = sig.signal_type in X5DCA_ALERT_SIGNAL_TYPES
+        if is_x5_alert:
+            lc_key = (sig.asset, sig.timeframe, sig.signal_type, int(getattr(sig, "ts", 0)))
+            if self._notifier is not None and lc_key in getattr(self._notifier, "_inflight_lifecycle_keys", ()):
+                return True
+            if lc_key in self._inflight_signal_keys or lc_key in self._scheduled_dispatch_keys:
+                return True
+            return False
+
         dedup_key = (sig.asset, sig.timeframe, sig.signal_type)
         stream_key = (sig.asset, sig.timeframe)
-        is_x5_alert = sig.signal_type in X5DCA_ALERT_SIGNAL_TYPES
         cooldown = float(getattr(self._notifier, "_cooldown_seconds", 0.0)) if self._notifier is not None else 0.0
         if self._notifier is not None:
             if dedup_key in getattr(self._notifier, "_inflight_keys", ()):
                 return True
-            if not is_x5_alert and cooldown > 0.0 and stream_key in getattr(self._notifier, "_inflight_streams", ()):
+            if cooldown > 0.0 and stream_key in getattr(self._notifier, "_inflight_streams", ()):
                 return True
         for k in (self._inflight_signal_keys | self._scheduled_dispatch_keys):
             if (k[0], k[1], k[2]) == dedup_key:
                 return True
             if (
-                not is_x5_alert
-                and cooldown > 0.0
+                cooldown > 0.0
                 and k[2] not in X5DCA_ALERT_SIGNAL_TYPES
                 and (k[0], k[1]) == stream_key
             ):
@@ -10824,6 +10853,38 @@ class IndicatorOrchestrator:
             self._record_and_schedule_x5_signal(sig, dispatch_alerts=True)
         return signals
 
+    def _dispatch_live_tracker_events(self) -> list[Signal]:
+        """Consume committed tracker lifecycle events and dispatch only those past startup cutoff."""
+        dispatched: list[Signal] = []
+        for ev in self._consume_tracker_lifecycle_events():
+            a_ev = str(ev.get("asset", ""))
+            tf_ev = str(ev.get("timeframe", ""))
+            ev_ts = int(ev.get("candle_ts", 0) or 0)
+            cutoff_ts = self._startup_history_cutoff_ts.get((a_ev, tf_ev), 0)
+            if ev_ts > cutoff_ts:
+                dispatched.extend(self._dispatch_tracker_lifecycle_events([ev], dispatch_alerts=True))
+        return dispatched
+
+    def _create_track_and_dispatch_advice(
+        self,
+        asset: str,
+        tf: str,
+        advice: TradeAdvice,
+        candle_ts: int,
+    ) -> bool:
+        """Single Source of Truth helper: persist track and dispatch X5-DCA advice alert if live."""
+        created_tr = self.outcome_tracker.maybe_create_track(
+            asset=asset,
+            timeframe=tf,
+            advice=advice,
+            candle_ts=candle_ts,
+        )
+        if self.outcome_tracker._stream_create_status.get((asset, tf)) == "error":
+            return False
+        if created_tr is not None and int(candle_ts) > self._startup_history_cutoff_ts.get((asset, tf), 0):
+            self.dispatch_advice_alert(asset, tf, advice, candle_ts, dispatch_alerts=True)
+        return True
+
     def dispatch_advice_alert(
         self,
         asset: str,
@@ -11101,8 +11162,7 @@ class IndicatorOrchestrator:
                     pending_adv = self._pending_advice_inserts.get((asset, tf))
                     if pending_adv is not None:
                         p_ts, p_adv = pending_adv
-                        self.outcome_tracker.maybe_create_track(asset, tf, p_adv, candle_ts=p_ts)
-                        if self.outcome_tracker._stream_create_status.get((asset, tf)) == "error":
+                        if not self._create_track_and_dispatch_advice(asset, tf, p_adv, candle_ts=p_ts):
                             halted_tfs_by_asset[asset].add(tf)
                             db_halted_tfs_by_asset[asset].add(tf)
                             continue
@@ -11112,16 +11172,21 @@ class IndicatorOrchestrator:
                     if self.outcome_tracker and to_push and f"{asset}_{tf}" in self.outcome_tracker._active_tracks:
                         self.outcome_tracker.backfill_active_tracks(asset, tf, to_push)
                         if not self.outcome_tracker.last_backfill_ok:
+                            self._consume_tracker_lifecycle_events()
                             halted_tfs_by_asset[asset].add(tf)
                             db_halted_tfs_by_asset[asset].add(tf)
+                        else:
+                            self._dispatch_live_tracker_events()
                     continue
 
                 if self.outcome_tracker and tf in enabled_tfs and older_bars and f"{asset}_{tf}" in self.outcome_tracker._active_tracks:
                     self.outcome_tracker.backfill_active_tracks(asset, tf, older_bars)
                     if not self.outcome_tracker.last_backfill_ok:
+                        self._consume_tracker_lifecycle_events()
                         halted_tfs_by_asset[asset].add(tf)
                         db_halted_tfs_by_asset[asset].add(tf)
                         continue
+                    self._dispatch_live_tracker_events()
 
                 for c in new_closed:
                     if target_deferred and target_close_ts is not None and int(c.ts) >= int(target_close_ts):
@@ -11250,19 +11315,11 @@ class IndicatorOrchestrator:
                         should_dispatch_lc = (ts_step > self._startup_history_cutoff_ts.get((a, tf), 0))
                         self._dispatch_tracker_lifecycle_events(lc_events, dispatch_alerts=should_dispatch_lc)
                     if adv_next:
-                        created_tr = self.outcome_tracker.maybe_create_track(
-                            asset=a,
-                            timeframe=tf,
-                            advice=adv_next,
-                            candle_ts=ts_step,
-                        )
-                        if self.outcome_tracker._stream_create_status.get((a, tf)) == "error":
+                        if not self._create_track_and_dispatch_advice(a, tf, adv_next, candle_ts=ts_step):
                             self._pending_advice_inserts[(a, tf)] = (ts_step, adv_next)
                             halted_tfs_by_asset[a].add(tf)
                             db_halted_tfs_by_asset[a].add(tf)
                             continue
-                        if created_tr is not None and ts_step > self._startup_history_cutoff_ts.get((a, tf), 0):
-                            self.dispatch_advice_alert(a, tf, adv_next, ts_step, dispatch_alerts=True)
                 self._last_processed_close_ts[(a, tf)] = ts_step
                 self._prune_retry_queue_for_stream(a, tf, ts_step)
 
@@ -11282,8 +11339,10 @@ class IndicatorOrchestrator:
                     continue
                 self.outcome_tracker.backfill_active_tracks(ua, utf, [uc], stop_on_unsynced_unfilled_limit=True)
                 if not self.outcome_tracker.last_backfill_ok:
+                    self._consume_tracker_lifecycle_events()
                     db_halted_tfs_by_asset[ua].add(utf)
                     continue
+                self._dispatch_live_tracker_events()
                 tr = self.outcome_tracker._active_tracks.get(f"{ua}_{utf}")
                 if tr is not None and tr.status == TrackStatus.PENDING_ENTRY.value and tr.entry_type != "now":
                     last_ev = tr.last_evaluated_candle_ts if tr.last_evaluated_candle_ts is not None else tr.created_at_ts
