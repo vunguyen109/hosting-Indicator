@@ -1,58 +1,58 @@
-# TASK (Tiếp theo sau khi Task 1 `X5-DCA Core` đạt APPROVED)
+# TASK — Tối giản thông báo Discord Webhook (`Minimal Discord Alerts`)
 
-## Mục tiêu & Phạm vi (Task 2 — Dashboard UI & Discord Alert cho X5-DCA + TP1 Breakeven SL)
-- Hiển thị đầy đủ trạng thái ví mô phỏng, DCA, Breakeven SL sau TP1, giá thanh lý proxy (`liquidation_proxy_price`), và cảnh báo Discord cho các sự kiện mới trên hệ thống `engine.py` sau khi Task 1 (`Core Engine & SQLite Tracker`) đã hoàn tất.
-- Giữ phạm vi gọn trong **1 PR nhỏ** (`~400–600 LOC` diff), không chỉnh sửa lại công thức kế toán/matching đã kiểm chứng ở Task 1.
+## Mục tiêu & Phạm vi
+- Tinh gọn hoàn toàn thông báo gửi lên Discord Webhook để loại bỏ nhiễu, **CHỈ gửi đúng 4 loại sự kiện lệnh bằng định dạng text ngắn gọn (không embed)**:
+  1. **Mở lệnh (`ADVICE_BUY` / `ADVICE_SELL`)**: Mã + khung giờ, `BUY` / `SELL`, `Entry`, `TP` (`TP1 | TP2 | TP3`).
+  2. **Đặt SL & điều chỉnh TP nếu có (`BREAKEVEN_SL_ACTIVATED`)**: Mã + khung giờ, `BUY` / `SELL`, `Entry`, `SL`, và các mức `TP` còn lại (nếu có).
+  3. **Lệnh hết hạn (`ORDER_EXPIRED`)**: Mã + khung giờ, `BUY` / `SELL`, `Entry`.
+  4. **DCA (`DCA_FILLED`)**: Mã + khung giờ, `BUY` / `SELL`, `Entry`, `Mức DCA` **kèm ghi rõ bằng bao nhiêu `% lệnh`** (vd: `(+25% lệnh)` theo `DCA_NOTIONAL_PCT`), và các mức `TP mới` sau khi reset TP ladder.
+- **Không gửi** lên Discord: thông báo khớp lệnh (`PENDING_ENTRY` -> `OPEN`), tín hiệu chỉ báo (`EMA_CROSS`, `RSI`, `BB_BREAKOUT`, `ATR_SPIKE`), `LIQUIDATED`, banner khởi động `ENGINE STARTED`, và `DiskWatchdog` (nhưng vẫn giữ nguyên ghi nhận `_recent_signals` cho Web Dashboard, `ConfluenceDecisionEngine`, `SignalOutcomeTracker` và log server).
 
 ---
 
 ## Bất biến Kiến trúc (Invariants — Bắt buộc tuân thủ)
-1. **Single Source of Truth**: UI và Discord formatter chỉ đọc dữ liệu đã tính sẵn từ `TradeAdvice.to_dict()`, `SignalTrack.to_dict()`, `get_performance_summary()`, và `/api/snapshot`; tuyệt đối không tự tính lại công thức DCA/Liquidation/PnL ở JS frontend.
-2. **Bảo mật Webhook & Secrets**: Mọi payload gửi Discord hoặc log qua `redact()`, không lộ webhook URL hay credentials thật trong HTML/API/log.
-3. **Không chặn event loop**: Mọi sự kiện Discord mới (DCA fill, TP1 Breakeven SL activated, Liquidation) đi qua hàng đợi `_notifier` / `_schedule_signal_dispatch` hiện có, tôn trọng rate-limit `429` và cooldown/dedup.
+1. **Single Source of Truth**: Mọi giá trị `Entry`, `TP`, `SL`, `Mức DCA`, `% lệnh DCA` đọc trực tiếp từ `TradeAdvice`, `SignalTrack` và `X5SimConfig` (`DCA_NOTIONAL_PCT`); không hard-code % hoặc tính lệch công thức Task 1.
+2. **Bảo mật Webhook & Secrets**: Mọi nội dung gửi Discord hoặc log qua `redact()`, không lộ webhook URL hay secret thật.
+3. **Không chặn event loop & chống trùng**: Toàn bộ 4 loại thông báo đều đi qua `_notifier` / `_schedule_signal_dispatch`, tuân thủ `enabled`, `429` retry, startup history cutoff và khóa chống trùng 4 thành phần `(asset, tf, event_type, candle_ts)`.
+4. **Rollback Safety**: Sự kiện `ORDER_EXPIRED`, `DCA_FILLED`, `BREAKEVEN_SL_ACTIVATED` chỉ được phát hành sau khi SQLite commit thành công.
 
 ---
 
 ## Yêu cầu chi tiết
-- **`[R1]` Cập nhật HTML/JS Dashboard (`render_dashboard_html()` & `/api/snapshot`)**:
-  - Card khuyến nghị (`TradeAdvice`): bỏ hiển thị mức SL cứng `1.5 × ATR` trước TP1; thay bằng:
-    - **Ngưỡng kích hoạt DCA (`dca_trigger_price`, `-80%` margin)**,
-    - **Ngưỡng thanh lý tham chiếu (`liquidation_proxy_price`, `-97.5%` margin)**,
-    - **Cơ chế SL**: `"Chưa đặt SL cứng trước TP1 · Tự động dời SL về giá vốn bình quân khi chốt TP1"`,
-    - **Bảng TP1 / TP2 / TP3** (`+5% / +7.5% / +10%` margin tại x5, tỷ trọng `40% / 35% / 25%`).
-  - Bảng `SignalTracker` & Thống kê hiệu năng:
-    - Hiển thị các cột/thẻ mới: **Total Equity (USDT)**, **Free Cash (USDT)**, **Net PnL (USDT)**, **Avg ROI Margin (%)**, **Số lần DCA (`dca_count`)**, **Giá vốn bình quân (`avg_entry`)**, **Trạng thái `SL Hòa vốn` (`sl_active`, `sl_price`)**, **Số lệnh Thanh lý (`liquidated_count`)**, tách riêng `pending_expired_count`.
-- **`[R2]` Cập nhật thông báo Discord Webhook (`DiscordNotifier`)**:
-  - Định dạng lại Discord embed cho tín hiệu vào lệnh mới: thay trường SL `1.5 × ATR` bằng `DCA Trigger (-80% margin)`, `Liq Proxy (-97.5% margin)`, `SL Rule: Breakeven sau TP1`.
-  - Gửi thông báo sự kiện vòng đời vị thế (tuân thủ `enabled`, `cooldown`/`dedup` theo khóa `(asset, tf, event_type, candle_ts)`):
-    - `DCA_FILLED` (kèm `dca_count`, `dca_fill_price`, `avg_entry` mới, `margin_balance`),
-    - `BREAKEVEN_SL_ACTIVATED` (khi chạm TP1: nêu rõ `sl_price = avg_entry` và DCA đã khóa),
-    - `LIQUIDATED` (giá thanh lý, `forfeited_margin`, `margin_refund`).
+- **`[R1]` Whitelist tuyệt đối cho Discord (`engine.py`)**:
+  - Thêm các cờ mặc định trong `CONFIG`:
+    - `DISCORD_ALERT_WHITELIST = ("ADVICE_BUY", "ADVICE_SELL", "BREAKEVEN_SL_ACTIVATED", "ORDER_EXPIRED", "DCA_FILLED")`
+    - `DISCORD_RULE_SIGNALS_ENABLED = False`
+    - `DISCORD_STARTUP_ALERT_ENABLED = False`
+    - `DISCORD_DISK_ALERT_ENABLED = False`
+  - Chỉ dispatch lên Discord các sự kiện thuộc `DISCORD_ALERT_WHITELIST`. Tắt gửi rule signals, startup banner, `DiskWatchdog`, `LIQUIDATED` và khớp lệnh `OPEN` lên Discord trong cấu hình mặc định (giữ nguyên Web Dashboard & log).
+- **`[R2]` Sự kiện `ORDER_EXPIRED`, dữ liệu TP/`% lệnh` & Text Formatter tối giản không Embed (`engine.py`)**:
+  - `SignalOutcomeTracker.process_closed_candle()` phát hiện và phát sự kiện `ORDER_EXPIRED` rollback-safe khi `PENDING_ENTRY` chuyển sang `EXPIRED` hoặc `INVALIDATED`.
+  - Bổ sung `tp_levels` (còn lại / mới sau reset) và `dca_pct` (`DCA_NOTIONAL_PCT * 100`) vào payload sự kiện `DCA_FILLED` / `BREAKEVEN_SL_ACTIVATED`.
+  - Cập nhật `DiscordNotifier.format_advice_alert()` và `DiscordNotifier.format_lifecycle_event()` xuất text ngắn gọn, dễ đọc, **không đính kèm `embeds`** (`embed=None` khi gửi), hiển thị đúng các trường yêu cầu (trong đó `DCA_FILLED` ghi rõ `(+25% lệnh)` theo `dca_pct`), không chứa các trường thừa (`DCA Trigger`, `Liq Proxy`, `Margin Balance`, `forfeited_margin`, `margin_refund`, `SL Rule`).
 - **`[R3]` Unit & Integration Tests (`test_engine.py`)**:
-  - Kiểm tra JSON `/api/snapshot` chứa đủ các trường X5-DCA mới (`total_equity`, `free_cash`, `dca_count`, `avg_entry`, `sl_active`, `sl_price`, `dca_trigger_price`, `liquidation_proxy_price`).
-  - Kiểm tra render HTML Dashboard không lỗi, hiển thị đúng nhãn X5-DCA và không chứa giá trị SL `1.5 × ATR` cũ trên advice mới.
-  - Kiểm tra `DiscordNotifier` format & dispatch mock cho sự kiện `DCA_FILLED`, `BREAKEVEN_SL_ACTIVATED`, `LIQUIDATED` (kèm retry `429` và redact URL).
+  - Kiểm chứng format text tối giản (không chứa `embeds`, không có thông tin thừa) cho cả 4 loại thông báo, bao gồm hiển thị `(% lệnh)` trong `DCA_FILLED` và `TP mới`.
+  - Kiểm chứng whitelist mặc định chặn mọi tin nhiễu (`EMA_CROSS`, `RSI`, `BB`, `ATR`, `LIQUIDATED`, khớp lệnh `OPEN`, startup, `DiskWatchdog` = 0 HTTP POST), trong khi `ORDER_EXPIRED` (hết hạn & bị vô hiệu), `ADVICE_BUY/SELL`, `BREAKEVEN_SL_ACTIVATED`, `DCA_FILLED` gửi đầy đủ qua `TestServer` mock kèm `429` retry, dedup 4-tuple, rollback safety và `redact()`.
 
 ---
 
 ## Ngoài phạm vi (Non-Goals)
-- Không sửa công thức tính DCA, Liquidation, TP/SL hay schema SQLite đã chốt ở Task 1.
+- Không sửa công thức tính DCA, Liquidation, TP/SL trong `x5dca_simulation.py` hay schema SQLite.
+- Không sửa giao diện Dashboard UI đã chốt ở Task 2 (ngoại trừ fallback hiển thị gọn nếu `ORDER_EXPIRED` xuất hiện trong feed).
 - Không gọi live API Discord/Binance/TwelveData trong test.
-- Không thêm thư viện JS/CSS bên ngoài hoặc build step frontend.
 
 ---
 
 ## Tiêu chí hoàn thành (Acceptance Matrix / Definition of Done)
 - [ ] `[R1]..[R3]` hoàn tất sạch, không để lại `TODO` hay placeholder.
-- [ ] Toàn bộ test suite (`python -m pytest -q`) pass 100% và `git diff --check` thoát mã `0`.
+- [ ] Toàn bộ test suite (`python -m pytest -q`) pass 100% và `git diff --check` trên phạm vi sửa thoát mã `0`.
 - [ ] Báo cáo trung thực bằng chứng chạy test trong `handoff/REPORT.md`.
 
 ---
 
 ## Ràng buộc an toàn
-- **TUYỆT ĐỐI KHÔNG** sửa khung kiểm soát: `handoff/AUDIT.md`, `AGENTS.md`, `GEMINI.md`, `scripts/`.
-- **TUYỆT ĐỐI KHÔNG** đọc, in, log hoặc commit `.env` hay secret thật.
-- Không chạy lệnh phá hủy hoặc `git push`. Không tự ý ghi `VERDICT: APPROVED`.
+- **TUYỆT ĐỐI KHÔNG** sửa `handoff/AUDIT.md`, `AGENTS.md`, `GEMINI.md`, `scripts/`, `PROJECT_ARCHITECTURE.md`.
+- **TUYỆT ĐỐI KHÔNG** đọc, in, log hoặc commit `.env` hay secret thật. Không chạy lệnh phá hủy hoặc `git push`.
 
 ---
 
