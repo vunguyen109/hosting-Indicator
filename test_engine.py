@@ -12534,6 +12534,467 @@ class TestYahooFinanceCommodities(unittest.TestCase):
                 self.assertIn(advice.action, ("BUY", "SELL", "WAIT"))
                 self.assertTrue(advice.swing_mode)
 
+    def test_b1_malformed_scalar_timestamp_and_non_dict_payload_never_crashes_startup(self):
+        """[B1] Malformed scalar timestamp / non-list container HTTP 200 never crashes Yahoo parser or startup run()."""
+        from unittest.mock import patch
+        import aiohttp
+        from aiohttp import web
+        from aiohttp.test_utils import TestServer
+        from engine import IndicatorOrchestrator, YahooFinanceFetcher
+
+        bad_payloads = [
+            {"chart": {"result": [{"timestamp": 1795435200, "indicators": {"quote": [{"open": [40.0], "high": [41.0], "low": [39.0], "close": [40.5], "volume": [100]}]}}], "error": None}},
+            {"chart": {"result": [{"timestamp": [1795435200], "indicators": {"quote": {"open": [40.0]}}}], "error": None}},
+            ["not-a-dict"],
+        ]
+        idx_box = {"i": 0}
+
+        async def handler(_request: web.Request) -> web.Response:
+            p = bad_payloads[min(idx_box["i"], len(bad_payloads) - 1)]
+            return web.json_response(p)
+
+        async def _run():
+            app = web.Application()
+            app.router.add_get("/v8/finance/chart/{symbol}", handler)
+            server = TestServer(app)
+            await server.start_server()
+            base_url = f"http://127.0.0.1:{server.port}"
+            try:
+                async with aiohttp.ClientSession() as sess:
+                    yf = YahooFinanceFetcher(sess, min_gap=0.0, base_urls=(base_url,))
+                    for i in range(len(bad_payloads)):
+                        idx_box["i"] = i
+                        self.assertEqual(await yf.fetch_candles("SI=F", "1h", limit=5, observed_at_utc=1795442400), [])
+
+                idx_box["i"] = 0
+                with tempfile.TemporaryDirectory() as tmp_dir:
+                    orch = IndicatorOrchestrator(tracker_db_path=os.path.join(tmp_dir, "b1_startup.db"))
+                    sched_started = {"ok": False}
+
+                    class _NoopDash:
+                        def __init__(self, *a, **kw):
+                            pass
+                        async def start(self):
+                            return None
+                        async def stop(self):
+                            return None
+
+                    async def _fake_sched(self):
+                        sched_started["ok"] = True
+                        raise asyncio.CancelledError()
+
+                    async def _abort_loop(self):
+                        raise asyncio.CancelledError()
+
+                    orig_yf = YahooFinanceFetcher
+                    def _test_yf(sess, **kw):
+                        return orig_yf(sess, min_gap=0.0, base_urls=(base_url,))
+
+                    orig_state = CONFIG["state_file"]
+                    CONFIG["state_file"] = os.path.join(tmp_dir, "b1_state.json")
+                    try:
+                        orig_fetch = IndicatorOrchestrator._fetch
+                        async def _routed_fetch(self_o, asset, cfg, tf, limit=2, observed_at_utc=None, start_ts_utc=None):
+                            if cfg.get("source") == "yahoo":
+                                return await orig_fetch(self_o, asset, cfg, tf, limit=limit, observed_at_utc=observed_at_utc, start_ts_utc=start_ts_utc)
+                            return []
+
+                        with patch("engine.DashboardServer", _NoopDash), \
+                             patch("engine.YahooFinanceFetcher", _test_yf), \
+                             patch.object(IndicatorOrchestrator, "_portfolio_scheduler_loop", _fake_sched), \
+                             patch.object(IndicatorOrchestrator, "_notifier_retry_loop", _abort_loop), \
+                             patch.object(IndicatorOrchestrator, "_flush_loop", _abort_loop), \
+                             patch.object(IndicatorOrchestrator, "_fetch", _routed_fetch):
+                            try:
+                                await orch.run()
+                            except asyncio.CancelledError:
+                                pass
+                        self.assertTrue(sched_started["ok"])
+                    finally:
+                        CONFIG["state_file"] = orig_state
+            finally:
+                await server.close()
+
+        asyncio.run(_run())
+
+    def test_m1_yahoo_startup_warmup_and_pending_retry_never_block_healthy_scheduler(self):
+        """[M1] Hanging Yahoo startup warmup and pending Yahoo retries never block BTC/ETH/XAU scheduler."""
+        from unittest.mock import patch
+        from engine import IndicatorOrchestrator
+
+        t0 = 1795435200
+        t1 = t0 + 3600
+
+        async def _run():
+            # Part A: Startup _init_buffers enters _portfolio_scheduler_loop while WTI is blocked on Event
+            with tempfile.TemporaryDirectory() as tmp_dir:
+                orch = IndicatorOrchestrator(tracker_db_path=os.path.join(tmp_dir, "m1_init.db"))
+                orch._startup_yahoo_grace_seconds = 0.02
+                wti_gate = asyncio.Event()
+                sched_entered = {"ok": False}
+
+                class _NoopDash:
+                    def __init__(self, *a, **kw):
+                        pass
+                    async def start(self):
+                        return None
+                    async def stop(self):
+                        return None
+
+                async def _mock_fetch(asset, cfg, tf, limit=2, observed_at_utc=None, start_ts_utc=None):
+                    if asset == "WTI":
+                        await wti_gate.wait()
+                    if asset == "BTC":
+                        return [Candle(ts=t0 - i * 3600, open=90000.0, high=90100.0, low=89900.0, close=90050.0) for i in range(60)][::-1]
+                    return []
+
+                async def _fake_sched(self_o):
+                    sched_entered["ok"] = True
+                    # While scheduler starts running, WTI warmup gate has NOT even been released yet
+                    self.assertFalse(wti_gate.is_set())
+                    wti_gate.set()
+                    raise asyncio.CancelledError()
+
+                async def _abort_loop(self_o):
+                    raise asyncio.CancelledError()
+
+                orig_state = CONFIG["state_file"]
+                CONFIG["state_file"] = os.path.join(tmp_dir, "m1_init_state.json")
+                try:
+                    orch._fetch = _mock_fetch
+                    with patch("engine.DashboardServer", _NoopDash), \
+                         patch.object(IndicatorOrchestrator, "_portfolio_scheduler_loop", _fake_sched), \
+                         patch.object(IndicatorOrchestrator, "_notifier_retry_loop", _abort_loop), \
+                         patch.object(IndicatorOrchestrator, "_flush_loop", _abort_loop):
+                        try:
+                            await orch.run()
+                        except asyncio.CancelledError:
+                            pass
+                    self.assertTrue(sched_entered["ok"])
+                finally:
+                    CONFIG["state_file"] = orig_state
+
+            # Part B: Pending WTI batch in _pending_simultaneous_batches never delays BTC scheduled close
+            with tempfile.TemporaryDirectory() as tmp_dir:
+                orch2 = IndicatorOrchestrator(tracker_db_path=os.path.join(tmp_dir, "m1_pend.db"))
+                orch2._pending_batch_retry_seconds = 0.05
+                orch2._portfolio_yahoo_grace_seconds = 0.02
+                wti_pend_gate = asyncio.Event()
+                btc_buf = CircularBuffer(300, "BTC", "1h")
+                for i in range(60):
+                    btc_buf.push(Candle(ts=t0 - (59 - i) * 3600, open=90000.0, high=90100.0, low=89900.0, close=90050.0))
+                orch2._bufs["BTC"] = {"1h": btc_buf}
+                orch2._last_processed_close_ts[("BTC", "1h")] = t0
+                orch2._pending_simultaneous_batches["WTI"] = (t0, ["1h", "4h"], 1, 9999999999.0)
+
+                btc_polled = asyncio.Event()
+                async def _mock_fetch2(asset, cfg, tf, limit=2, observed_at_utc=None, start_ts_utc=None):
+                    if asset == "WTI":
+                        await wti_pend_gate.wait()
+                        return []
+                    if asset == "BTC":
+                        btc_polled.set()
+                        return [Candle(ts=t1, open=90050.0, high=90200.0, low=90000.0, close=90150.0)]
+                    return []
+
+                orch2._fetch = _mock_fetch2
+                orch2._next_asset_schedule = lambda a, now_ts=None: (0.01, t1, ["1h"])
+                orch2._effective_observed_ts = lambda cfg, now_ts=None: t1 + 30
+                orig_assets = dict(CONFIG["assets"])
+                try:
+                    CONFIG["assets"] = {
+                        "BTC": {**orig_assets["BTC"], "enabled": True, "timeframes": ["1h"]},
+                        "WTI": {**orig_assets["WTI"], "enabled": True, "timeframes": ["1h", "4h"]},
+                    }
+                    sched_task = asyncio.create_task(orch2._portfolio_scheduler_loop())
+                    try:
+                        await asyncio.wait_for(btc_polled.wait(), timeout=1.0)
+                        await asyncio.sleep(0.08)
+                        self.assertFalse(wti_pend_gate.is_set())
+                        self.assertEqual(orch2._last_processed_close_ts[("BTC", "1h")], t1)
+                    finally:
+                        wti_pend_gate.set()
+                        sched_task.cancel()
+                        for bt in list(orch2._background_yahoo_tasks):
+                            bt.cancel()
+                        await asyncio.gather(sched_task, *list(orch2._background_yahoo_tasks), return_exceptions=True)
+                finally:
+                    CONFIG["assets"] = orig_assets
+
+        asyncio.run(_run())
+
+    def test_m2_late_yahoo_preserves_sqlite_exits_before_entries_and_free_cash(self):
+        """[M2] Whether WTI arrives on time or late at shared t1, WTI TP3 exit frees slot #5 before BTC pending BUY fills."""
+        import sqlite3
+        from engine import IndicatorOrchestrator
+
+        t0 = 1795435200
+        t1 = t0 + 3600
+
+        async def _run_scenario(late_wti: bool) -> tuple[dict[str, str], float]:
+            with tempfile.TemporaryDirectory() as tmp_dir:
+                db_path = os.path.join(tmp_dir, f"m2_{'late' if late_wti else 'ontime'}.db")
+                orch = IndicatorOrchestrator(tracker_db_path=db_path)
+                orch._portfolio_yahoo_grace_seconds = 0.02
+                tr = orch.outcome_tracker
+
+                # Fill 5 active slots: ETH, XAU, SOL, BRENT, WTI (free_cash = 100 - 5*15.0375 = 24.8125)
+                for a, tp1_px in (("ETH", 3100.0), ("XAU", 2700.0), ("SOL", 200.0), ("BRENT", 95.0), ("WTI", 82.0)):
+                    adv_open = TradeAdvice(
+                        action="BUY", confidence="Cao", confidence_score=4,
+                        entry_type="now", entry_price=80.0 if a == "WTI" else tp1_px * 0.9,
+                        take_profit_1=tp1_px,
+                        tp_levels=[
+                            {"label": "TP1", "price": 80.5 if a == "WTI" else tp1_px},
+                            {"label": "TP2", "price": 81.0 if a == "WTI" else tp1_px * 1.02},
+                            {"label": "TP3", "price": 81.5 if a == "WTI" else tp1_px * 1.04},
+                        ],
+                    )
+                    tr.maybe_create_track(a, "1h", adv_open, candle_ts=t0 - 3600)
+                    tr.process_closed_candle(a, "1h", Candle(ts=t0, open=adv_open.entry_price, high=adv_open.entry_price * 1.001, low=adv_open.entry_price * 0.999, close=adv_open.entry_price))
+                    tr.consume_lifecycle_events()
+
+                # Add pending BUY on BTC ready to fill at t1 if a slot frees up
+                btc_adv = TradeAdvice(
+                    action="BUY", confidence="Cao", confidence_score=4,
+                    entry_type="wait_pullback", entry_zone=90000.0,
+                    take_profit_1=90900.0,
+                    tp_levels=[{"label": "TP1", "price": 90900.0}, {"label": "TP2", "price": 91350.0}, {"label": "TP3", "price": 91800.0}],
+                )
+                tr.maybe_create_track("BTC", "1h", btc_adv, candle_ts=t0)
+                self.assertEqual(len(tr._active_tracks), 6)
+
+                buf_btc = CircularBuffer(300, "BTC", "1h")
+                buf_wti = CircularBuffer(300, "WTI", "1h")
+                for i in range(60):
+                    ts_i = t0 - (59 - i) * 3600
+                    buf_btc.push(Candle(ts=ts_i, open=90100.0, high=90200.0, low=90050.0, close=90100.0))
+                    buf_wti.push(Candle(ts=ts_i, open=80.0, high=80.2, low=79.8, close=80.0))
+                orch._bufs["BTC"] = {"1h": buf_btc}
+                orch._bufs["WTI"] = {"1h": buf_wti}
+                orch._last_processed_close_ts[("BTC", "1h")] = t0
+                orch._last_processed_close_ts[("WTI", "1h")] = t0
+                orch._startup_history_cutoff_ts[("BTC", "1h")] = t0
+                orch._startup_history_cutoff_ts[("WTI", "1h")] = t0
+
+                btc_bar = Candle(ts=t1, open=90050.0, high=90100.0, low=89950.0, close=90080.0)
+                wti_bar = Candle(ts=t1, open=80.1, high=82.0, low=80.0, close=81.8)  # hits WTI TP3=81.5!
+                wti_gate = asyncio.Event()
+                if not late_wti:
+                    wti_gate.set()
+
+                async def _mock_fetch(asset, cfg, tf, limit=5, observed_at_utc=None, start_ts_utc=None):
+                    if asset == "BTC":
+                        return [btc_bar]
+                    if asset == "WTI":
+                        await wti_gate.wait()
+                        return [wti_bar]
+                    return []
+
+                orch._fetch = _mock_fetch
+                orch._effective_observed_ts = lambda cfg, now_ts=None: t1 + 30
+                orch._compute_advice_for_asset = lambda *a, **kw: None
+                orch._rules.evaluate = lambda *a, **kw: []
+
+                await orch._process_portfolio_close({"BTC": ["1h"], "WTI": ["1h"]}, target_close_ts=t1)
+                if late_wti:
+                    # BTC buffer/checkpoint already advanced while WTI wait gate is still un-set
+                    self.assertEqual(orch._last_processed_close_ts[("BTC", "1h")], t1)
+                    wti_gate.set()
+                    if orch._background_yahoo_tasks:
+                        await asyncio.gather(*list(orch._background_yahoo_tasks))
+
+                conn = sqlite3.connect(db_path)
+                try:
+                    rows = dict(conn.execute("SELECT asset, status FROM signal_tracks").fetchall())
+                finally:
+                    conn.close()
+                return rows, float(tr.free_cash)
+
+        rows_ontime, cash_ontime = asyncio.run(_run_scenario(late_wti=False))
+        rows_late, cash_late = asyncio.run(_run_scenario(late_wti=True))
+
+        self.assertEqual(rows_ontime["WTI"], TrackStatus.CLOSED_TP3.value)
+        self.assertEqual(rows_ontime["BTC"], TrackStatus.OPEN.value)
+        self.assertEqual(rows_late, rows_ontime)
+        self.assertAlmostEqual(cash_late, cash_ontime, places=6)
+
+    def test_m3_late_yahoo_missing_4h_pending_retry_wakes_and_resolves_before_ttl(self):
+        """[M3] When _portfolio_scheduler_loop sleeps long after BTC, late WTI missing 4h spawns auto-retry resolving within seconds."""
+        from engine import IndicatorOrchestrator, TF_SECONDS
+
+        t0 = 1795435200
+        t_shared = t0 + 14400
+
+        async def _run():
+            with tempfile.TemporaryDirectory() as tmp_dir:
+                orch = IndicatorOrchestrator(tracker_db_path=os.path.join(tmp_dir, "m3_retry.db"))
+                orch._portfolio_yahoo_grace_seconds = 0.02
+                orch._pending_batch_retry_seconds = 0.05
+                orch._pending_batch_ttl_seconds = 300.0
+                orch.outcome_tracker = None
+
+                for a in ("BTC", "WTI"):
+                    orch._bufs[a] = {}
+                    for tf in ("1h", "4h"):
+                        b = CircularBuffer(300, a, tf)
+                        step = TF_SECONDS[tf]
+                        for i in range(60):
+                            b.push(Candle(ts=t0 - (59 - i) * step, open=100.0, high=101.0, low=99.0, close=100.0))
+                        orch._bufs[a][tf] = b
+                        orch._last_processed_close_ts[(a, tf)] = t0
+
+                # Pre-populate BTC & WTI 1h bars between t0 and t_shared
+                wti_1h_bars = [Candle(ts=t0 + k * 3600, open=100.0, high=101.0, low=99.0, close=100.5) for k in range(1, 5)]
+                btc_1h_bars = [Candle(ts=t0 + k * 3600, open=90000.0, high=90100.0, low=89900.0, close=90050.0) for k in range(1, 5)]
+                wti_4h_bar = Candle(ts=t_shared, open=100.0, high=102.0, low=99.0, close=101.0)
+                btc_4h_bar = Candle(ts=t_shared, open=90000.0, high=90200.0, low=89900.0, close=90150.0)
+
+                wti_4h_attempts = {"n": 0}
+                wti_gate = asyncio.Event()
+                wti_done = asyncio.Event()
+
+                async def _mock_fetch(asset, cfg, tf, limit=5, observed_at_utc=None, start_ts_utc=None):
+                    if asset == "BTC":
+                        return btc_1h_bars if tf == "1h" else [btc_4h_bar]
+                    if asset == "WTI":
+                        await wti_gate.wait()
+                        if tf == "1h":
+                            return wti_1h_bars
+                        wti_4h_attempts["n"] += 1
+                        if wti_4h_attempts["n"] == 1:
+                            return []  # 1st attempt misses 4h bar -> enters _pending_simultaneous_batches["WTI"]
+                        wti_done.set()
+                        return [wti_4h_bar]
+                    return []
+
+                sched_calls = {"n": 0}
+                def _next_sched(asset, now_ts=None):
+                    sched_calls["n"] += 1
+                    # 1st cycle fires immediately at t_shared; 2nd cycle would sleep 3600s!
+                    if sched_calls["n"] <= 2:
+                        return (0.01, t_shared, ["1h", "4h"])
+                    return (3600.0, t_shared + 3600, ["1h"])
+
+                orch._fetch = _mock_fetch
+                orch._next_asset_schedule = _next_sched
+                orch._effective_observed_ts = lambda cfg, now_ts=None: t_shared + 30
+                orig_assets = dict(CONFIG["assets"])
+                try:
+                    CONFIG["assets"] = {
+                        "BTC": {**orig_assets["BTC"], "enabled": True, "timeframes": ["1h", "4h"]},
+                        "WTI": {**orig_assets["WTI"], "enabled": True, "timeframes": ["1h", "4h"]},
+                    }
+                    sched_task = asyncio.create_task(orch._portfolio_scheduler_loop())
+                    try:
+                        await asyncio.sleep(0.08)
+                        # BTC finished while WTI still waited; scheduler now moves to sleep 3600s
+                        self.assertEqual(orch._last_processed_close_ts[("BTC", "4h")], t_shared)
+                        wti_gate.set()
+                        await asyncio.wait_for(wti_done.wait(), timeout=2.0)
+                        await asyncio.sleep(0.08)
+                        self.assertEqual(orch._last_processed_close_ts[("WTI", "4h")], t_shared)
+                        self.assertNotIn("WTI", orch._pending_simultaneous_batches)
+                    finally:
+                        sched_task.cancel()
+                        for bt in list(orch._background_yahoo_tasks):
+                            bt.cancel()
+                        await asyncio.gather(sched_task, *list(orch._background_yahoo_tasks), return_exceptions=True)
+                finally:
+                    CONFIG["assets"] = orig_assets
+
+        asyncio.run(_run())
+
+    def test_m4_sync_fetch_exception_cleans_up_inflight_yahoo_assets(self):
+        """[M4] Exception in non-Yahoo fetch cancels unowned Yahoo tasks and clears _inflight_yahoo_assets so future polls resume."""
+        from engine import IndicatorOrchestrator
+
+        t0 = 1795435200
+        t1 = t0 + 3600
+
+        async def _run():
+            with tempfile.TemporaryDirectory() as tmp_dir:
+                orch = IndicatorOrchestrator(tracker_db_path=os.path.join(tmp_dir, "m4_cleanup.db"))
+                orch._portfolio_yahoo_grace_seconds = 0.05
+                for a in ("BTC", "WTI"):
+                    b = CircularBuffer(300, a, "1h")
+                    for i in range(60):
+                        b.push(Candle(ts=t0 - (59 - i) * 3600, open=100.0, high=101.0, low=99.0, close=100.0))
+                    orch._bufs[a] = {"1h": b}
+                    orch._last_processed_close_ts[(a, "1h")] = t0
+
+                fail_once = {"v": True}
+                wti_calls = {"n": 0}
+
+                async def _mock_fetch(asset, cfg, tf, limit=5, observed_at_utc=None, start_ts_utc=None):
+                    if asset == "BTC" and fail_once["v"]:
+                        fail_once["v"] = False
+                        raise RuntimeError("transient sync fetch error")
+                    if asset == "WTI":
+                        wti_calls["n"] += 1
+                        await asyncio.sleep(0.01)
+                        return [Candle(ts=t1, open=80.0, high=81.0, low=79.0, close=80.5)]
+                    return [Candle(ts=t1, open=90000.0, high=90100.0, low=89900.0, close=90050.0)]
+
+                orch._fetch = _mock_fetch
+                orch._effective_observed_ts = lambda cfg, now_ts=None: t1 + 30
+
+                with self.assertRaises(RuntimeError):
+                    await orch._process_portfolio_close({"BTC": ["1h"], "WTI": ["1h"]}, target_close_ts=t1)
+                self.assertNotIn("WTI", orch._inflight_yahoo_assets)
+
+                # Next poll recovers cleanly for BOTH BTC and WTI
+                await orch._process_portfolio_close({"BTC": ["1h"], "WTI": ["1h"]}, target_close_ts=t1)
+                self.assertEqual(orch._last_processed_close_ts[("BTC", "1h")], t1)
+                self.assertEqual(orch._last_processed_close_ts[("WTI", "1h")], t1)
+                self.assertGreaterEqual(wti_calls["n"], 2)
+
+        asyncio.run(_run())
+
+    def test_m5_58d_backfill_cutoff_uses_raw_start_ts_utc(self):
+        """[M5] 4h backfill cutoff uses original start_ts_utc (57d 23h -> period1/period2 aligned to bucket start; 58d 1h -> range=60d)."""
+        import aiohttp
+        from aiohttp import web
+        from aiohttp.test_utils import TestServer
+        from engine import YahooFinanceFetcher
+
+        # Monday 2026-11-23 12:00 UTC + 3h = 15:00 UTC (mid-bucket 12:00..16:00)
+        t_anchor = 1795435200
+        obs_ts = t_anchor + 3 * 3600
+        seen_queries: list[dict[str, str]] = []
+
+        async def handler(request: web.Request) -> web.Response:
+            seen_queries.append(dict(request.query))
+            return web.json_response({"chart": {"result": [{"timestamp": [], "indicators": {"quote": [{"open": [], "high": [], "low": [], "close": [], "volume": []}]}}], "error": None}})
+
+        async def _run():
+            app = web.Application()
+            app.router.add_get("/v8/finance/chart/{symbol}", handler)
+            server = TestServer(app)
+            await server.start_server()
+            async with aiohttp.ClientSession() as sess:
+                try:
+                    yf = YahooFinanceFetcher(sess, min_gap=0.0, base_urls=(f"http://127.0.0.1:{server.port}",))
+                    # 57d 23h before obs_ts -> aligned bucket start is 58d 2h ago, yet raw age <= 58d -> period1/period2
+                    start_inside = obs_ts - (57 * 86400 + 23 * 3600)
+                    await yf.fetch_candles("SI=F", "4h", limit=50, observed_at_utc=obs_ts, start_ts_utc=start_inside)
+                    # 58d 1h before obs_ts -> raw age > 58d -> range=60d
+                    start_outside = obs_ts - (58 * 86400 + 3600)
+                    await yf.fetch_candles("SI=F", "4h", limit=50, observed_at_utc=obs_ts, start_ts_utc=start_outside)
+                finally:
+                    await server.close()
+
+        asyncio.run(_run())
+        self.assertEqual(len(seen_queries), 2)
+        q_inside, q_outside = seen_queries
+        self.assertIn("period1", q_inside)
+        self.assertIn("period2", q_inside)
+        self.assertNotIn("range", q_inside)
+        expected_aligned_p1 = ((obs_ts - (57 * 86400 + 23 * 3600) - 1) // 14400) * 14400
+        self.assertEqual(q_inside["period1"], str(expected_aligned_p1))
+        self.assertEqual(q_outside.get("range"), "60d")
+        self.assertNotIn("period1", q_outside)
+
 
 if __name__ == "__main__":
     unittest.main()

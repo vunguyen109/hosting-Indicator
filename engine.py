@@ -5953,22 +5953,31 @@ class YahooFinanceFetcher:
 
     @staticmethod
     def _parse_and_filter_1h_bars(payload: dict, obs_ts: int) -> list[Candle]:
-        """Parse Chart v8 response into sorted closed UTC 1h candles (filtering null/unclosed/:30/flat-weekend)."""
-        chart = (payload or {}).get("chart") or {}
-        if chart.get("error"):
+        """Parse Chart v8 response into sorted closed UTC 1h candles (filtering malformed/null/unclosed/:30/flat-weekend)."""
+        if not isinstance(payload, dict):
             return []
-        results = chart.get("result") or []
-        if not results or not isinstance(results[0], dict):
+        chart = payload.get("chart")
+        if not isinstance(chart, dict) or chart.get("error"):
+            return []
+        results = chart.get("result")
+        if not isinstance(results, list) or not results or not isinstance(results[0], dict):
             return []
         res0 = results[0]
-        timestamps = res0.get("timestamp") or []
-        quote_list = (res0.get("indicators") or {}).get("quote") or []
-        quotes = quote_list[0] if quote_list and isinstance(quote_list[0], dict) else {}
-        opens = quotes.get("open") or []
-        highs = quotes.get("high") or []
-        lows = quotes.get("low") or []
-        closes = quotes.get("close") or []
-        vols = quotes.get("volume") or []
+        timestamps = res0.get("timestamp")
+        indicators = res0.get("indicators")
+        if not isinstance(timestamps, list) or not isinstance(indicators, dict):
+            return []
+        quote_list = indicators.get("quote")
+        if not isinstance(quote_list, list) or not quote_list or not isinstance(quote_list[0], dict):
+            return []
+        quotes = quote_list[0]
+        opens = quotes.get("open")
+        highs = quotes.get("high")
+        lows = quotes.get("low")
+        closes = quotes.get("close")
+        vols = quotes.get("volume")
+        if not all(isinstance(col, list) for col in (opens, highs, lows, closes, vols)):
+            return []
 
         by_open_ts: dict[int, Candle] = {}
         n_rows = min(len(timestamps), len(opens), len(highs), len(lows), len(closes))
@@ -6068,8 +6077,9 @@ class YahooFinanceFetcher:
             "includePrePost": "false",
         }
         if start_ts_utc is not None:
-            aligned_p1 = max(1, ((int(start_ts_utc) - 1) // tf_sec) * tf_sec)
-            if (obs_ts - aligned_p1) <= 58 * 86400:
+            raw_start = int(start_ts_utc)
+            if (obs_ts - raw_start) <= 58 * 86400:
+                aligned_p1 = max(1, ((raw_start - 1) // tf_sec) * tf_sec)
                 p2 = max(aligned_p1 + tf_sec, obs_ts + 3600)
                 params["period1"] = str(aligned_p1)
                 params["period2"] = str(p2)
@@ -6113,8 +6123,12 @@ class YahooFinanceFetcher:
         if payload is None:
             return []
 
-        bars_1h = self._parse_and_filter_1h_bars(payload, obs_ts=obs_ts)
-        candles = self._resample_1h_to_4h(bars_1h, obs_ts=obs_ts) if interval == "4h" else bars_1h
+        try:
+            bars_1h = self._parse_and_filter_1h_bars(payload, obs_ts=obs_ts)
+            candles = self._resample_1h_to_4h(bars_1h, obs_ts=obs_ts) if interval == "4h" else bars_1h
+        except Exception as exc:
+            logger.warning(f"YahooFinanceFetcher parse error ({symbol}/{interval}): {redact(exc)}")
+            return []
 
         if start_ts_utc is not None:
             candles = [c for c in candles if int(c.ts) >= int(start_ts_utc)]
@@ -9670,7 +9684,10 @@ class IndicatorOrchestrator:
         self._yahoo:                   Optional[YahooFinanceFetcher] = None
         self._background_yahoo_tasks:  set[asyncio.Task]             = set()
         self._inflight_yahoo_assets:   set[str]                      = set()
+        self._yahoo_retry_tasks:       dict[str, asyncio.Task]       = {}
         self._portfolio_apply_lock:    Optional[asyncio.Lock]        = None
+        self._scheduler_wakeup_event:  Optional[asyncio.Event]       = None
+        self._deferred_capital_entries_by_ts: dict[int, list[tuple[str, str, Candle, Optional[TradeAdvice]]]] = {}
         self._dashboard:               Optional[DashboardServer]    = None
         self._start_time:              float                        = time.time()
         self._latest_indicators:       dict[str, dict[str, dict]]   = {}
@@ -10496,50 +10513,112 @@ class IndicatorOrchestrator:
                         if cp_val > prev_saved:
                             self._last_processed_close_ts[(asset, tf)] = cp_val
 
+    async def _init_single_asset_buffers(
+        self,
+        asset: str,
+        cfg: dict,
+        inter_tf_sleep_s: float = 1.0,
+    ) -> tuple[str, list[str], dict[str, list[Candle]], dict[str, list[Candle]], dict[str, int]]:
+        """Initialize buffers for one asset and return its portfolio replay spec."""
+        self._bufs[asset] = {}
+        obs_ts = self._effective_observed_ts(cfg)
+        asset_raw_staged: dict[str, list[Candle]] = {}
+        for tf in cfg["timeframes"]:
+            buf = CircularBuffer(CONFIG["buffer_size"], asset, tf)
+            self._bufs[asset][tf] = buf
+            self._startup_history_cutoff_ts[(asset, tf)] = max(
+                self._startup_history_cutoff_ts.get((asset, tf), 0), int(obs_ts)
+            )
+            try:
+                candles = await self._fetch_from_checkpoint(asset, cfg, tf, obs_ts=obs_ts, min_limit=300)
+            except Exception as exc:
+                logger.warning(f"  [{asset} {tf}] startup fetch error: {redact(exc)}")
+                candles = []
+            to_push, _ = self._filter_contiguous_candles(asset, tf, candles, last_proc=0, obs_ts=obs_ts)
+            asset_raw_staged[tf] = to_push
+            if inter_tf_sleep_s > 0:
+                await asyncio.sleep(inter_tf_sleep_s)
+
+        anchor_by_tf = {
+            tf: int(self.outcome_tracker.get_stream_last_ts(asset, tf, clean_only_when_closed=True) or 0)
+            if self.outcome_tracker
+            else 0
+            for tf in cfg["timeframes"]
+        }
+        synced_staged = self._trim_unpaired_shared_tail(asset, asset_raw_staged, anchor_by_tf=anchor_by_tf)
+        for tf in cfg["timeframes"]:
+            buf = self._bufs[asset][tf]
+            for c in synced_staged.get(tf, []):
+                self._push_if_not_older(buf, c)
+            logger.info(f"  [{asset} {tf}] loaded {len(buf)} candles")
+            if len(buf) > 0:
+                ind = _compute_indicators_with_zone(buf)
+                self._latest_indicators.setdefault(asset, {})[tf] = ind
+                self._seed_rules_from_buffer(asset, tf, buf)
+        return (asset, list(cfg.get("timeframes", [])), asset_raw_staged, synced_staged, {})
+
+    async def _finalize_late_yahoo_init(self, asset: str, init_task: asyncio.Task) -> None:
+        """Complete deferred Yahoo startup warmup under _get_portfolio_apply_lock and flush waiting entries."""
+        try:
+            spec = await init_task
+        except asyncio.CancelledError:
+            return
+        except Exception as exc:
+            logger.warning(f"[{asset}] Deferred startup init failed: {redact(exc)}")
+            spec = None
+        finally:
+            self._inflight_yahoo_assets.discard(asset)
+
+        async with self._get_portfolio_apply_lock():
+            if spec is not None:
+                self._replay_synced_and_backfill_portfolio([spec])
+            self._flush_deferred_capital_entries()
+
     async def _init_buffers(self) -> None:
         logger.info("Pre-filling circular buffers with historical data...")
         portfolio_specs: list[tuple[str, list[str], dict[str, list[Candle]], dict[str, list[Candle]], dict[str, int]]] = []
+        yahoo_init_tasks: dict[str, asyncio.Task] = {}
+
         for asset, cfg in CONFIG["assets"].items():
             if not cfg.get("enabled", True):
                 logger.info(
                     f"  [{asset}] skipped ({cfg.get('disabled_reason', 'disabled')})"
                 )
                 continue
-            self._bufs[asset] = {}
-            obs_ts = self._effective_observed_ts(cfg)
-            asset_raw_staged: dict[str, list[Candle]] = {}
-            for tf in cfg["timeframes"]:
-                buf = CircularBuffer(CONFIG["buffer_size"], asset, tf)
-                self._bufs[asset][tf] = buf
-                self._startup_history_cutoff_ts[(asset, tf)] = max(
-                    self._startup_history_cutoff_ts.get((asset, tf), 0), int(obs_ts)
-                )
-                candles = await self._fetch_from_checkpoint(asset, cfg, tf, obs_ts=obs_ts, min_limit=300)
-                to_push, _ = self._filter_contiguous_candles(asset, tf, candles, last_proc=0, obs_ts=obs_ts)
-                asset_raw_staged[tf] = to_push
-                await asyncio.sleep(1)   # respect rate limits during init
+            if cfg.get("source") == "yahoo":
+                self._bufs[asset] = {tf: CircularBuffer(CONFIG["buffer_size"], asset, tf) for tf in cfg["timeframes"]}
+                self._inflight_yahoo_assets.add(asset)
+                try:
+                    yahoo_init_tasks[asset] = asyncio.create_task(
+                        self._init_single_asset_buffers(asset, cfg, inter_tf_sleep_s=0.0)
+                    )
+                except Exception:
+                    self._inflight_yahoo_assets.discard(asset)
+                    raise
+                continue
+            spec = await self._init_single_asset_buffers(asset, cfg, inter_tf_sleep_s=1.0)
+            portfolio_specs.append(spec)
 
-            # WP-3: Trim unpaired shared-close tail (e.g. 1h has T+4h while 4h is missing T+4h or empty) before pushing/advising
-            anchor_by_tf = {
-                tf: int(self.outcome_tracker.get_stream_last_ts(asset, tf, clean_only_when_closed=True) or 0)
-                if self.outcome_tracker
-                else 0
-                for tf in cfg["timeframes"]
-            }
-            synced_staged = self._trim_unpaired_shared_tail(asset, asset_raw_staged, anchor_by_tf=anchor_by_tf)
-            for tf in cfg["timeframes"]:
-                buf = self._bufs[asset][tf]
-                for c in synced_staged.get(tf, []):
-                    self._push_if_not_older(buf, c)
-                logger.info(f"  [{asset} {tf}] loaded {len(buf)} candles")
-                if len(buf) > 0:
-                    ind = _compute_indicators_with_zone(buf)
-                    self._latest_indicators.setdefault(asset, {})[tf] = ind
-                    self._seed_rules_from_buffer(asset, tf, buf)
-            portfolio_specs.append((asset, list(cfg.get("timeframes", [])), asset_raw_staged, synced_staged, {}))
+        if yahoo_init_tasks:
+            startup_grace = max(
+                0.0,
+                float(getattr(self, "_startup_yahoo_grace_seconds", CONFIG.get("yahoo_startup_grace_seconds", 5.0))),
+            )
+            await asyncio.wait(yahoo_init_tasks.values(), timeout=startup_grace)
+            for asset, yt in yahoo_init_tasks.items():
+                if yt.done():
+                    self._inflight_yahoo_assets.discard(asset)
+                    if not yt.cancelled() and yt.exception() is None:
+                        portfolio_specs.append(yt.result())
+                    elif yt.exception() is not None:
+                        logger.warning(f"[{asset}] Startup init error: {redact(yt.exception())}")
+                else:
+                    late_init = asyncio.create_task(self._finalize_late_yahoo_init(asset, yt))
+                    self._background_yahoo_tasks.add(late_init)
+                    late_init.add_done_callback(self._background_yahoo_tasks.discard)
 
-        # Replay all portfolio assets chronologically across shared timestamps so slots & free_cash match live ordering
-        self._replay_synced_and_backfill_portfolio(portfolio_specs)
+        async with self._get_portfolio_apply_lock():
+            self._replay_synced_and_backfill_portfolio(portfolio_specs)
 
     def _effective_stream_checkpoint(self, asset: str, tf: str, buf: Optional[CircularBuffer]) -> int:
         """
@@ -11354,6 +11433,159 @@ class IndicatorOrchestrator:
             self._portfolio_apply_lock = asyncio.Lock()
         return self._portfolio_apply_lock
 
+    def _get_scheduler_wakeup_event(self) -> asyncio.Event:
+        """Lazy asyncio.Event waking _portfolio_scheduler_loop on urgent non-Yahoo retries."""
+        if self._scheduler_wakeup_event is None:
+            self._scheduler_wakeup_event = asyncio.Event()
+        return self._scheduler_wakeup_event
+
+    def _on_pending_simultaneous_batch_updated(self, asset: str) -> None:
+        """Start dedicated non-blocking retry task for Yahoo batches or wake scheduler for sync batches."""
+        cfg = CONFIG.get("assets", {}).get(asset, {})
+        if cfg.get("source") == "yahoo":
+            self._schedule_pending_yahoo_retry(asset)
+        elif self._scheduler_wakeup_event is not None:
+            self._scheduler_wakeup_event.set()
+
+    def _schedule_pending_yahoo_retry(self, asset: str) -> None:
+        """Ensure at most one background retry loop handles a Yahoo asset's _pending_simultaneous_batches entry."""
+        existing = self._yahoo_retry_tasks.get(asset)
+        if existing is not None and not existing.done():
+            return
+        if asset not in self._pending_simultaneous_batches:
+            return
+
+        async def _retry_runner() -> None:
+            try:
+                while True:
+                    pending = self._pending_simultaneous_batches.get(asset)
+                    if pending is None:
+                        break
+                    target_close_ts, due_tfs, attempts, first_ts = pending
+                    max_att = int(getattr(self, "_pending_batch_max_attempts", 6))
+                    ttl_sec = float(getattr(self, "_pending_batch_ttl_seconds", 300.0))
+                    is_cme_closed = (
+                        asset in _CME_WEEKEND_CLOSED_ASSETS
+                        and all(
+                            _is_xau_weekend_closed_close_ts(int(target_close_ts), tf_sec=TF_SECONDS.get(dtf, 3600))
+                            for dtf in (due_tfs or ["1h"])
+                        )
+                    )
+                    if is_cme_closed or attempts >= max_att or (time.time() - first_ts) >= ttl_sec:
+                        self._pending_simultaneous_batches.pop(asset, None)
+                        logger.warning(f"[{asset}] Expired pending batch target_close_ts={target_close_ts}; resuming normal schedule.")
+                        break
+                    wait = float(getattr(self, "_pending_batch_retry_seconds", 5.0))
+                    if wait > 0:
+                        await asyncio.sleep(wait)
+                    if asset in self._inflight_yahoo_assets:
+                        await asyncio.sleep(max(0.05, wait))
+                        continue
+                    cur_pending = self._pending_simultaneous_batches.get(asset)
+                    if cur_pending is None:
+                        break
+                    p_ts, p_tfs, _, _ = cur_pending
+                    await self._process_portfolio_close(
+                        {asset: list(p_tfs)},
+                        target_close_ts=int(p_ts),
+                        retry_delay_seconds=3.0 if wait >= 1.0 else 0.0,
+                    )
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.error(f"[YahooRetry:{asset}] deferred batch error: {redact(exc)}")
+
+        task = asyncio.create_task(_retry_runner())
+        self._yahoo_retry_tasks[asset] = task
+        self._background_yahoo_tasks.add(task)
+        def _cleanup(t: asyncio.Task) -> None:
+            self._background_yahoo_tasks.discard(t)
+            if self._yahoo_retry_tasks.get(asset) is t:
+                self._yahoo_retry_tasks.pop(asset, None)
+        task.add_done_callback(_cleanup)
+
+    def _has_inflight_yahoo_open_position_at(self, ts_step: int, exclude_asset: Optional[str] = None) -> bool:
+        """True if an in-flight Yahoo asset holds an active open track not yet evaluated at `ts_step`."""
+        if not self.outcome_tracker or not self._inflight_yahoo_assets:
+            return False
+        live_open_statuses = (
+            TrackStatus.OPEN.value,
+            TrackStatus.PARTIAL_TP1.value,
+            TrackStatus.PARTIAL_TP2.value,
+        )
+        for y_asset in self._inflight_yahoo_assets:
+            if exclude_asset is not None and y_asset == exclude_asset:
+                continue
+            for tf in CONFIG.get("assets", {}).get(y_asset, {}).get("timeframes", ("1h", "4h")):
+                tr = self.outcome_tracker._active_tracks.get(f"{y_asset}_{tf}")
+                if tr is not None and tr.status in live_open_statuses:
+                    last_ev = tr.last_evaluated_candle_ts if tr.last_evaluated_candle_ts is not None else tr.created_at_ts
+                    if int(last_ev) < int(ts_step):
+                        return True
+        return False
+
+    def _execute_pass3b_entry(
+        self,
+        a: str,
+        tf: str,
+        next_c: Candle,
+        adv_next: Optional[TradeAdvice],
+        ts_step: int,
+        halt_set: Optional[set[str]] = None,
+        db_halt_set: Optional[set[str]] = None,
+    ) -> bool:
+        """Run Pass 3b pending-entry fill + new track creation for (a, tf) at `ts_step`. Returns False on SQLite error."""
+        live_open_statuses = (
+            TrackStatus.OPEN.value,
+            TrackStatus.PARTIAL_TP1.value,
+            TrackStatus.PARTIAL_TP2.value,
+        )
+        if not self.outcome_tracker or tf not in CONFIG.get("TRACKER_ENABLED_TIMEFRAMES", ["1h", "4h"]):
+            return True
+        cur_tr = self.outcome_tracker._active_tracks.get(f"{a}_{tf}")
+        if cur_tr is None or cur_tr.status not in live_open_statuses:
+            self.outcome_tracker.process_closed_candle(
+                asset=a,
+                timeframe=tf,
+                candle=next_c,
+                latest_advice=adv_next,
+            )
+            if self.outcome_tracker._stream_write_failed.get((a, tf), False):
+                self._consume_tracker_lifecycle_events()
+                if halt_set is not None:
+                    halt_set.add(tf)
+                if db_halt_set is not None:
+                    db_halt_set.add(tf)
+                return False
+            lc_events = self._consume_tracker_lifecycle_events()
+            should_dispatch_lc = (ts_step > self._startup_history_cutoff_ts.get((a, tf), 0))
+            self._dispatch_tracker_lifecycle_events(lc_events, dispatch_alerts=should_dispatch_lc)
+        if adv_next:
+            if not self._create_track_and_dispatch_advice(a, tf, adv_next, candle_ts=ts_step):
+                self._pending_advice_inserts[(a, tf)] = (ts_step, adv_next)
+                if halt_set is not None:
+                    halt_set.add(tf)
+                if db_halt_set is not None:
+                    db_halt_set.add(tf)
+                return False
+        return True
+
+    def _flush_deferred_capital_entries(self) -> None:
+        """Flush parked Pass 3b capital-allocation entries in chronological + portfolio order once inflight Yahoo exits clear."""
+        if not self._deferred_capital_entries_by_ts:
+            return
+        cfg_assets = CONFIG.get("assets", {})
+        cfg_order = {a: idx for idx, a in enumerate(cfg_assets.keys())}
+        for d_ts in sorted(list(self._deferred_capital_entries_by_ts.keys())):
+            if self._has_inflight_yahoo_open_position_at(d_ts):
+                break
+            entries = self._deferred_capital_entries_by_ts.pop(d_ts, [])
+            for a, tf, next_c, adv_next in sorted(
+                entries,
+                key=lambda item: (cfg_order.get(item[0], len(cfg_order)), item[0], TIMEFRAME_ORDER.get(item[1], 99)),
+            ):
+                self._execute_pass3b_entry(a, tf, next_c, adv_next, ts_step=d_ts)
+
     async def _finalize_late_yahoo_fetch(
         self,
         asset: str,
@@ -11365,12 +11597,15 @@ class IndicatorOrchestrator:
         try:
             _, fetched_map = await fetch_task
         except asyncio.CancelledError:
+            self._inflight_yahoo_assets.discard(asset)
             return
         except Exception as exc:
             logger.warning(f"[{asset}] Late Yahoo fetch failed: {redact(exc)}")
-            return
-        finally:
             self._inflight_yahoo_assets.discard(asset)
+            async with self._get_portfolio_apply_lock():
+                self._flush_deferred_capital_entries()
+            return
+        self._inflight_yahoo_assets.discard(asset)
         await self._process_portfolio_close(
             {asset: due_tfs},
             target_close_ts=target_close_ts,
@@ -11457,7 +11692,18 @@ class IndicatorOrchestrator:
                     raise
 
             if sync_tasks:
-                for a, fetched_map in await asyncio.gather(*sync_tasks.values()):
+                try:
+                    sync_results = await asyncio.gather(*sync_tasks.values())
+                except BaseException:
+                    if yahoo_tasks:
+                        for yt in yahoo_tasks.values():
+                            if not yt.done():
+                                yt.cancel()
+                        await asyncio.gather(*yahoo_tasks.values(), return_exceptions=True)
+                        for a in yahoo_tasks:
+                            self._inflight_yahoo_assets.discard(a)
+                    raise
+                for a, fetched_map in sync_results:
                     all_fetched[a] = fetched_map
 
             if yahoo_tasks:
@@ -11580,6 +11826,7 @@ class IndicatorOrchestrator:
                             )
                             if asset not in self._pending_simultaneous_batches:
                                 self._pending_simultaneous_batches[asset] = (blocked_ts, list(blocked_req_tfs), 1, time.time())
+                                self._on_pending_simultaneous_batch_updated(asset)
                             to_push = [c for c in to_push if int(c.ts) < blocked_ts]
                             new_closed = [c for c in new_closed if int(c.ts) < blocked_ts]
                             staged[tf] = (buf, last_proc, to_push, new_closed)
@@ -11619,6 +11866,7 @@ class IndicatorOrchestrator:
                             )
                         else:
                             self._pending_simultaneous_batches[asset] = (int(target_close_ts), list(due_tfs), attempts, first_ts)
+                            self._on_pending_simultaneous_batch_updated(asset)
                             logger.warning(
                                 f"[{asset}] Deferring simultaneous close batch target_close_ts={target_close_ts} "
                                 f"(attempt {attempts}/{max_att}, missing contiguous={missing_tfs}); processing earlier ready bars first."
@@ -11725,6 +11973,7 @@ class IndicatorOrchestrator:
                             )
                             if a not in self._pending_simultaneous_batches:
                                 self._pending_simultaneous_batches[a] = (ts_step, list(req_tfs), 1, time.time())
+                                self._on_pending_simultaneous_batch_updated(a)
                             for rtf in req_tfs:
                                 halted_tfs_by_asset[a].add(rtf)
                             continue
@@ -11794,32 +12043,28 @@ class IndicatorOrchestrator:
                         continue
                     adv_next = step_advices.get((a, tf))
                     if self.outcome_tracker and tf in enabled_tfs:
-                        if (a, tf) not in processed_open_live:
-                            self.outcome_tracker.process_closed_candle(
-                                asset=a,
-                                timeframe=tf,
-                                candle=next_c,
-                                latest_advice=adv_next,
-                            )
-                            if self.outcome_tracker._stream_write_failed.get((a, tf), False):
-                                self._consume_tracker_lifecycle_events()
-                                halted_tfs_by_asset[a].add(tf)
-                                db_halted_tfs_by_asset[a].add(tf)
-                                continue
-                            lc_events = self._consume_tracker_lifecycle_events()
-                            should_dispatch_lc = (ts_step > self._startup_history_cutoff_ts.get((a, tf), 0))
-                            self._dispatch_tracker_lifecycle_events(lc_events, dispatch_alerts=should_dispatch_lc)
-                        if adv_next:
-                            if not self._create_track_and_dispatch_advice(a, tf, adv_next, candle_ts=ts_step):
-                                self._pending_advice_inserts[(a, tf)] = (ts_step, adv_next)
-                                halted_tfs_by_asset[a].add(tf)
-                                db_halted_tfs_by_asset[a].add(tf)
-                                continue
+                        if self._has_inflight_yahoo_open_position_at(ts_step, exclude_asset=a):
+                            q_list = self._deferred_capital_entries_by_ts.setdefault(ts_step, [])
+                            if not any(qa == a and qtf == tf for qa, qtf, _, _ in q_list):
+                                q_list.append((a, tf, next_c, adv_next))
+                        elif not self._execute_pass3b_entry(
+                            a, tf, next_c, adv_next, ts_step,
+                            halt_set=halted_tfs_by_asset[a], db_halt_set=db_halted_tfs_by_asset[a],
+                        ):
+                            continue
                     self._last_processed_close_ts[(a, tf)] = ts_step
                     self._prune_retry_queue_for_stream(a, tf, ts_step)
 
+            # Flush any earlier parked Pass 3b entries if waiting Yahoo open exits have resolved
+            self._flush_deferred_capital_entries()
+
             # Backfill any unsynced tail bars chronologically across assets without crossing unfilled limit bars
             if self.outcome_tracker:
+                deferred_pairs = {
+                    (da, dtf, d_ts)
+                    for d_ts, items in self._deferred_capital_entries_by_ts.items()
+                    for da, dtf, _, _ in items
+                }
                 unsynced_live: list[tuple[int, int, int, str, str, Candle]] = []
                 for a in ordered_assets:
                     for tf in asset_due_map.get(a, []):
@@ -11827,6 +12072,8 @@ class IndicatorOrchestrator:
                             continue
                         if f"{a}_{tf}" in self.outcome_tracker._active_tracks and raw_to_push_by_asset_tf.get((a, tf)):
                             for uc in raw_to_push_by_asset_tf[(a, tf)]:
+                                if (a, tf, int(uc.ts)) in deferred_pairs:
+                                    continue
                                 unsynced_live.append((int(uc.ts), asset_rank_map.get(a, 0), TIMEFRAME_ORDER.get(tf, 99), a, tf, uc))
                 deferred_live_streams: set[tuple[str, str]] = set()
                 for _, _, _, ua, utf, uc in sorted(unsynced_live, key=lambda x: (x[0], x[1], x[2])):
@@ -11924,6 +12171,7 @@ class IndicatorOrchestrator:
             if cfg.get("enabled", True) and any(tf in supported for tf in cfg.get("timeframes", []))
         ]
         logger.info(f"Synchronized portfolio scheduler loop started for assets={active_assets}")
+        wakeup_ev = self._get_scheduler_wakeup_event()
         while True:
             pending_assets: dict[str, list[str]] = {}
             pending_ts_by_asset: dict[str, int] = {}
@@ -11947,6 +12195,9 @@ class IndicatorOrchestrator:
                 ):
                     self._pending_simultaneous_batches.pop(asset, None)
                     logger.warning(f"[{asset}] Expired pending batch target_close_ts={target_close_ts}; resuming normal schedule.")
+                    continue
+                if CONFIG.get("assets", {}).get(asset, {}).get("source") == "yahoo":
+                    self._schedule_pending_yahoo_retry(asset)
                     continue
                 pending_assets[asset] = list(due_tfs)
                 pending_ts_by_asset[asset] = int(target_close_ts)
@@ -11974,7 +12225,28 @@ class IndicatorOrchestrator:
             min_close_ts = min(int(s[1]) for s in schedules.values())
             co_closing_assets = {a: list(s[2]) for a, s in schedules.items() if int(s[1]) == min_close_ts}
             wait = max(0.0, max(float(schedules[a][0]) for a in co_closing_assets))
-            await asyncio.sleep(wait)
+            wakeup_ev.clear()
+            if wait > 0:
+                sleep_task = asyncio.create_task(asyncio.sleep(wait))
+                wake_task = asyncio.create_task(wakeup_ev.wait())
+                try:
+                    done_tasks, pending_tasks = await asyncio.wait(
+                        {sleep_task, wake_task},
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                except asyncio.CancelledError:
+                    sleep_task.cancel()
+                    wake_task.cancel()
+                    await asyncio.gather(sleep_task, wake_task, return_exceptions=True)
+                    raise
+                for pt in pending_tasks:
+                    pt.cancel()
+                if pending_tasks:
+                    await asyncio.gather(*pending_tasks, return_exceptions=True)
+                if wake_task in done_tasks and sleep_task not in done_tasks:
+                    continue
+            else:
+                await asyncio.sleep(0)
             try:
                 await self._process_portfolio_close(
                     co_closing_assets,
