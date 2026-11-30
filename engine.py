@@ -4978,6 +4978,83 @@ class DiscordNotifier:
             return redact("\n".join(lines))
         return redact(f"ℹ️ {ev_type} | {asset} {tf} | {direction} | Giá: {DiscordNotifier._fmt_price(event.get('price'))}")
 
+    @staticmethod
+    def format_telegram_advice_alert(asset: str, timeframe: str, advice: Any) -> str:
+        """Build detailed redacted Telegram alert for X5-DCA TradeAdvice (preserving full risk fields)."""
+        adv = DiscordNotifier._advice_dict(advice)
+        action = str(adv.get("action", "WAIT")).upper()
+        conf = adv.get("confidence", "")
+        conf_score = adv.get("confidence_score", 0)
+        entry_px = adv.get("entry_price") if adv.get("entry_price") is not None else adv.get("entry_zone")
+        dca_px = adv.get("dca_trigger_price")
+        liq_px = adv.get("liquidation_proxy_price")
+        sl_rule = adv.get("sl_rule") or (
+            "Chưa đặt SL cứng trước TP1 · Tự động dời SL về giá vốn bình quân khi chốt TP1"
+        )
+        tp_levels = adv.get("tp_levels") or []
+        tp_parts = []
+        for lvl in tp_levels[:3]:
+            if not isinstance(lvl, dict):
+                continue
+            raw_pct = float(lvl.get("close_pct", 0) or 0)
+            pct_disp = int(round(raw_pct * 100)) if 0 < raw_pct <= 1 else int(round(raw_pct))
+            tp_parts.append(
+                f"{lvl.get('label', 'TP')}={DiscordNotifier._fmt_price(lvl.get('price'))} "
+                f"(+{lvl.get('margin_profit_pct', 0)}%/{pct_disp}%)"
+            )
+        msg = (
+            f"**[X5-DCA ADVICE] {asset} {timeframe} · {action}** ({conf} {conf_score}/5)\n"
+            f"Entry: `{DiscordNotifier._fmt_price(entry_px)}` ({adv.get('entry_type', 'now')})\n"
+            f"DCA Trigger (-80% margin): `{DiscordNotifier._fmt_price(dca_px)}`\n"
+            f"Liq Proxy (-97.5% margin): `{DiscordNotifier._fmt_price(liq_px)}`\n"
+            f"SL Rule: Breakeven sau TP1 — {sl_rule}\n"
+            f"Targets: {' | '.join(tp_parts) if tp_parts else '--'}"
+        )
+        return redact(msg)
+
+    @staticmethod
+    def format_telegram_lifecycle_event(event: dict) -> str:
+        """Build detailed redacted Telegram message for X5-DCA position lifecycle events."""
+        ev_type = str(event.get("event_type", "")).upper()
+        asset = str(event.get("asset", ""))
+        tf = str(event.get("timeframe", ""))
+        direction = str(event.get("direction", ""))
+        if ev_type == "DCA_FILLED":
+            msg = (
+                f"**[DCA_FILLED] {asset} {tf} ({direction})**\n"
+                f"DCA Count: `#{event.get('dca_count', 1)}` | "
+                f"DCA Fill Price: `{DiscordNotifier._fmt_price(event.get('dca_fill_price'))}`\n"
+                f"Avg Entry mới: `{DiscordNotifier._fmt_price(event.get('avg_entry'))}` | "
+                f"Margin Balance: `${float(event.get('margin_balance', 0.0)):.4f} USDT`"
+            )
+        elif ev_type == "BREAKEVEN_SL_ACTIVATED":
+            sl_px = event.get("sl_price") if event.get("sl_price") is not None else event.get("avg_entry")
+            msg = (
+                f"**[BREAKEVEN_SL_ACTIVATED] {asset} {tf} ({direction}) · TP1 Hit**\n"
+                f"SL Hòa vốn (`sl_price = avg_entry`): `{DiscordNotifier._fmt_price(sl_px)}` "
+                f"(avg_entry=`{DiscordNotifier._fmt_price(event.get('avg_entry'))}`)\n"
+                f"Trạng thái: DCA đã khóa (DCA Locked)"
+            )
+        elif ev_type == "ORDER_EXPIRED":
+            entry_px = event.get("planned_entry") if event.get("planned_entry") is not None else event.get("price")
+            msg = (
+                f"**[ORDER_EXPIRED] {asset} {tf} ({direction})**\n"
+                f"Entry: `{DiscordNotifier._fmt_price(entry_px)}`"
+            )
+        elif ev_type == "LIQUIDATED":
+            msg = (
+                f"**[LIQUIDATED] {asset} {tf} ({direction})**\n"
+                f"Liquidation Price: `{DiscordNotifier._fmt_price(event.get('liquidation_price'))}`\n"
+                f"forfeited_margin=`${float(event.get('forfeited_margin', 0.0)):.4f}` | "
+                f"margin_refund=`${float(event.get('margin_refund', 0.0)):.4f}`"
+            )
+        else:
+            msg = (
+                f"**[{ev_type}] {asset} {tf} ({direction})**\n"
+                f"Price: `{DiscordNotifier._fmt_price(event.get('price'))}`"
+            )
+        return redact(msg)
+
     def get_rate_limit_until(self) -> float:
         """Return epoch timestamp until which current webhook URL is rate-limited (0.0 if none)."""
         if not self._webhook_url:
@@ -5218,6 +5295,16 @@ class DiscordNotifier:
 
     async def dispatch_signal(self, sig: Signal, now_ts: Optional[float] = None) -> bool:
         ts_now = time.time() if now_ts is None else float(now_ts)
+        is_rule = str(sig.signal_type) in _RULE_ENGINE_SIGNAL_TYPES
+        if not _is_discord_signal_allowed(
+            sig.signal_type,
+            flag_key=("DISCORD_RULE_SIGNALS_ENABLED" if is_rule else None),
+        ):
+            self._record_outcome(sig, "suppressed")
+            logger.debug(
+                f"[DiscordNotifier] Blocked {sig.asset} {sig.timeframe} {sig.signal_type} by Discord alert whitelist/policy"
+            )
+            return False
         reason = self._is_suppressed(sig, ts_now)
         if reason is not None:
             outcome_label = "inflight" if reason in ("inflight_dedup", "inflight_cooldown") else "suppressed"
@@ -11317,11 +11404,18 @@ class IndicatorOrchestrator:
     def _record_and_schedule_x5_signal(self, sig: Signal, dispatch_alerts: bool = True) -> None:
         stream_q = self._recent_signals_by_stream.setdefault((sig.asset, sig.timeframe), deque(maxlen=50))
         existing_keys = {(s.get("signal_type"), s.get("ts")) for s in stream_q}
+        will_external = bool(
+            dispatch_alerts
+            and (self._notifier is not None or self._tg is not None)
+            and self._is_signal_dispatch_allowed(sig.signal_type, is_rule_signal=False)
+        )
         if (sig.signal_type, sig.ts) not in existing_keys:
+            if not will_external:
+                logger.info(f">> [SIGNAL DETECTED] [{sig.asset} {sig.timeframe}] {sig.signal_type} @ {sig.price:.4f}")
             sig_dict = sig.to_dict()
             self._recent_signals.appendleft(sig_dict)
             stream_q.appendleft(sig_dict)
-        if dispatch_alerts and (self._notifier is not None or self._tg is not None):
+        if will_external:
             deliv_key = (sig.asset, sig.timeframe, sig.signal_type, int(sig.ts))
             self._schedule_signal_dispatch(sig, deliv_key)
 
@@ -11333,14 +11427,20 @@ class IndicatorOrchestrator:
         """Record lifecycle events and schedule non-blocking alerts honoring channel policy (text only, no embeds)."""
         if not dispatch_alerts or not events:
             return []
+        is_telegram = self._active_dispatch_channel() == "telegram"
         signals: list[Signal] = []
         for ev in events:
             ev_type = str(ev["event_type"])
+            msg_text = (
+                DiscordNotifier.format_telegram_lifecycle_event(ev)
+                if is_telegram
+                else DiscordNotifier.format_lifecycle_event(ev)
+            )
             sig = Signal(
                 asset=str(ev["asset"]),
                 timeframe=str(ev["timeframe"]),
                 signal_type=ev_type,
-                message=DiscordNotifier.format_lifecycle_event(ev),
+                message=msg_text,
                 price=float(ev.get("price", 0.0) or 0.0),
                 ts=int(ev["candle_ts"]),
                 embed=None,
@@ -11399,11 +11499,17 @@ class IndicatorOrchestrator:
         ref_px = getattr(advice, "entry_price", None) or getattr(advice, "entry_zone", None) or 0.0
         conf_val = getattr(advice, "confidence", None)
         conf_score_val = getattr(advice, "confidence_score", None)
+        is_telegram = self._active_dispatch_channel() == "telegram"
+        msg_text = (
+            DiscordNotifier.format_telegram_advice_alert(asset, tf, advice)
+            if is_telegram
+            else DiscordNotifier.format_advice_alert(asset, tf, advice)
+        )
         sig = Signal(
             asset=asset,
             timeframe=tf,
             signal_type=sig_type,
-            message=DiscordNotifier.format_advice_alert(asset, tf, advice),
+            message=msg_text,
             price=float(ref_px),
             ts=int(candle_ts),
             embed=None,
@@ -11432,13 +11538,16 @@ class IndicatorOrchestrator:
         ts_int = int(candle_ts)
         for sig in sigs:
             sig.ts = ts_int
+            will_external = bool(dispatch_alerts and self._is_signal_dispatch_allowed(sig.signal_type, is_rule_signal=True))
             if (sig.signal_type, sig.ts) not in existing_keys:
                 logger.info(f"  >> {sig.signal_type}")
+                if dispatch_alerts and not will_external:
+                    logger.info(f">> [SIGNAL DETECTED] [{sig.asset} {sig.timeframe}] {sig.signal_type} @ {sig.price:.4f}")
                 sig_dict = sig.to_dict()
                 self._recent_signals.appendleft(sig_dict)
                 stream_q.appendleft(sig_dict)
                 existing_keys.add((sig.signal_type, sig.ts))
-            if dispatch_alerts and self._is_signal_dispatch_allowed(sig.signal_type, is_rule_signal=True):
+            if will_external:
                 deliv_key = (asset, tf, sig.signal_type, ts_int)
                 if self._schedule_signal_dispatch(sig, deliv_key) is not None:
                     dispatched_types.add(sig.signal_type)

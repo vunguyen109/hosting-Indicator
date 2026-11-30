@@ -2606,7 +2606,7 @@ class TestWP2AndTrackerAndMTFAndDiscordAndQ1(unittest.TestCase):
             await server.start_server()
             base = f"http://127.0.0.1:{server.port}"
             try:
-                # 1. HTTP 204 success + dedup/cooldown + alert_history
+                # 1. HTTP 204 success + dedup/cooldown + alert_history (explicitly opt into rule signal for transport test)
                 dn_ok = DiscordNotifier(
                     f"{base}/api/webhooks/111/secret_ok_token_xyz",
                     alert_cooldown_minutes=15,
@@ -2614,8 +2614,16 @@ class TestWP2AndTrackerAndMTFAndDiscordAndQ1(unittest.TestCase):
                     allow_loopback_for_test=True,
                 )
                 sig = Signal(asset="BTC", timeframe="1h", signal_type="EMA_CROSS_UP", message="Golden Cross", price=60000.0)
-                sent1 = await dn_ok.dispatch_signal(sig, now_ts=1000.0)
-                sent2 = await dn_ok.dispatch_signal(sig, now_ts=1010.0)  # suppressed by dedup
+                _orig_wl = CONFIG.get("DISCORD_ALERT_WHITELIST")
+                _orig_rule = CONFIG.get("DISCORD_RULE_SIGNALS_ENABLED")
+                CONFIG["DISCORD_ALERT_WHITELIST"] = ("EMA_CROSS_UP",)
+                CONFIG["DISCORD_RULE_SIGNALS_ENABLED"] = True
+                try:
+                    sent1 = await dn_ok.dispatch_signal(sig, now_ts=1000.0)
+                    sent2 = await dn_ok.dispatch_signal(sig, now_ts=1010.0)  # suppressed by dedup
+                finally:
+                    CONFIG["DISCORD_ALERT_WHITELIST"] = _orig_wl
+                    CONFIG["DISCORD_RULE_SIGNALS_ENABLED"] = _orig_rule
                 self.assertTrue(sent1)
                 self.assertFalse(sent2)
                 self.assertEqual(len(dn_ok.alert_history), 1)
@@ -3018,11 +3026,19 @@ class TestRound2AuditFixes(unittest.TestCase):
             s1 = Signal(asset="BTC", timeframe="1h", signal_type="EMA_CROSS_UP", message="S1", price=100.0)
             s2 = Signal(asset="BTC", timeframe="1h", signal_type="EMA_CROSS_UP", message="S2", price=100.0)
             s3 = Signal(asset="BTC", timeframe="1h", signal_type="BB_BREAKOUT_UP", message="S3", price=100.0)
-            res = await asyncio.gather(
-                dn.dispatch_signal(s1, now_ts=1000.0),
-                dn.dispatch_signal(s2, now_ts=1000.0),
-                dn.dispatch_signal(s3, now_ts=1000.0),
-            )
+            _orig_wl = CONFIG.get("DISCORD_ALERT_WHITELIST")
+            _orig_rule = CONFIG.get("DISCORD_RULE_SIGNALS_ENABLED")
+            CONFIG["DISCORD_ALERT_WHITELIST"] = ("EMA_CROSS_UP", "BB_BREAKOUT_UP")
+            CONFIG["DISCORD_RULE_SIGNALS_ENABLED"] = True
+            try:
+                res = await asyncio.gather(
+                    dn.dispatch_signal(s1, now_ts=1000.0),
+                    dn.dispatch_signal(s2, now_ts=1000.0),
+                    dn.dispatch_signal(s3, now_ts=1000.0),
+                )
+            finally:
+                CONFIG["DISCORD_ALERT_WHITELIST"] = _orig_wl
+                CONFIG["DISCORD_RULE_SIGNALS_ENABLED"] = _orig_rule
             self.assertEqual(sum(1 for x in res if x), 1)
             self.assertEqual(len(send_calls), 1)
 
@@ -8316,22 +8332,30 @@ class TestRound24AuditFixes(unittest.TestCase):
             s1 = Signal(asset="BTC", timeframe="1h", signal_type="EMA_CROSS_UP", message="s1", price=100.0, ts=1700006400)
             s2 = Signal(asset="BTC", timeframe="1h", signal_type="ATR_SPIKE", message="s2", price=100.0, ts=1700006400)
 
-            with patch("engine.time.time", side_effect=lambda: now_box[0]), \
-                 patch("engine.asyncio.sleep", side_effect=_adv_sleep):
-                # Starts at 1000, sleeps 45s on 429, succeeds at 1045 -> cooldown/dedup/history ts must be 1045!
-                self.assertTrue(await notifier.dispatch_signal(s1))
-                self.assertEqual(notifier.alert_history[0]["ts"], 1045)
+            _orig_wl = CONFIG.get("DISCORD_ALERT_WHITELIST")
+            _orig_rule = CONFIG.get("DISCORD_RULE_SIGNALS_ENABLED")
+            CONFIG["DISCORD_ALERT_WHITELIST"] = ("EMA_CROSS_UP", "ATR_SPIKE")
+            CONFIG["DISCORD_RULE_SIGNALS_ENABLED"] = True
+            try:
+                with patch("engine.time.time", side_effect=lambda: now_box[0]), \
+                     patch("engine.asyncio.sleep", side_effect=_adv_sleep):
+                    # Starts at 1000, sleeps 45s on 429, succeeds at 1045 -> cooldown/dedup/history ts must be 1045!
+                    self.assertTrue(await notifier.dispatch_signal(s1))
+                    self.assertEqual(notifier.alert_history[0]["ts"], 1045)
 
-                # At t=1061 (only 16s after delivery at 1045 < 60s cooldown): MUST suppress s2!
-                now_box[0] = 1061.0
-                self.assertFalse(await notifier.dispatch_signal(s2))
-                self.assertEqual(notifier.get_last_outcome(s2), "suppressed")
-                self.assertEqual(sess.calls, 2)
+                    # At t=1061 (only 16s after delivery at 1045 < 60s cooldown): MUST suppress s2!
+                    now_box[0] = 1061.0
+                    self.assertFalse(await notifier.dispatch_signal(s2))
+                    self.assertEqual(notifier.get_last_outcome(s2), "suppressed")
+                    self.assertEqual(sess.calls, 2)
 
-                # At t=1106 (61s after 1045): s2 sends cleanly
-                now_box[0] = 1106.0
-                self.assertTrue(await notifier.dispatch_signal(s2))
-                self.assertEqual(sess.calls, 3)
+                    # At t=1106 (61s after 1045): s2 sends cleanly
+                    now_box[0] = 1106.0
+                    self.assertTrue(await notifier.dispatch_signal(s2))
+                    self.assertEqual(sess.calls, 3)
+            finally:
+                CONFIG["DISCORD_ALERT_WHITELIST"] = _orig_wl
+                CONFIG["DISCORD_RULE_SIGNALS_ENABLED"] = _orig_rule
 
         asyncio.run(_run())
 
@@ -11494,9 +11518,17 @@ __outOfOrderTest().catch((e) => { console.error(e); process.exit(1); });
                 # 1) Same (asset, tf, event_type, candle_ts) deduped; indicator stream does NOT block lifecycle event
                 sig_rule = Signal(asset="BTC", timeframe="1h", signal_type="EMA_CROSS_UP", message="Rule", price=100.0, ts=5000)
                 sig_dca = Signal(asset="BTC", timeframe="1h", signal_type="DCA_FILLED", message="DCA1", price=84.0, ts=5000)
-                self.assertTrue(await notifier.dispatch_signal(sig_rule, now_ts=1000.0))
-                self.assertTrue(await notifier.dispatch_signal(sig_dca, now_ts=1001.0))
-                self.assertFalse(await notifier.dispatch_signal(sig_dca, now_ts=1002.0))
+                _orig_wl = CONFIG.get("DISCORD_ALERT_WHITELIST")
+                _orig_rule = CONFIG.get("DISCORD_RULE_SIGNALS_ENABLED")
+                CONFIG["DISCORD_ALERT_WHITELIST"] = ("EMA_CROSS_UP", "DCA_FILLED")
+                CONFIG["DISCORD_RULE_SIGNALS_ENABLED"] = True
+                try:
+                    self.assertTrue(await notifier.dispatch_signal(sig_rule, now_ts=1000.0))
+                    self.assertTrue(await notifier.dispatch_signal(sig_dca, now_ts=1001.0))
+                    self.assertFalse(await notifier.dispatch_signal(sig_dca, now_ts=1002.0))
+                finally:
+                    CONFIG["DISCORD_ALERT_WHITELIST"] = _orig_wl
+                    CONFIG["DISCORD_RULE_SIGNALS_ENABLED"] = _orig_rule
                 self.assertEqual(len(sent_msgs), 2)
 
                 # 2) DB rollback clears lifecycle events (no phantom Discord alert)
@@ -12000,6 +12032,171 @@ globalThis.fetch = async (url) => ({ ok: true, json: async () => (url === '/api/
                         await wd.run()
 
                 self.assertEqual(tg_calls, ["EMA_CROSS_UP", "DISK_SENT"])
+
+        asyncio.run(_run())
+
+    def test_round3_major1_direct_discord_notifier_blocks_rule_and_non_whitelist_with_testserver(self):
+        """[R1] Direct DiscordNotifier.dispatch_signal() enforces whitelist/flags and emits 0 HTTP POSTs for suppressed types."""
+        from aiohttp import web
+        from aiohttp.test_utils import TestServer
+        from engine import DiscordNotifier, Signal
+
+        async def _run():
+            received: list[dict] = []
+
+            async def _webhook_handler(request):
+                received.append(await request.json())
+                return web.Response(status=204)
+
+            app = web.Application()
+            app.router.add_post("/api/webhooks/333/r3_direct_tok", _webhook_handler)
+            server = TestServer(app)
+            await server.start_server()
+            webhook_url = f"http://{server.host}:{server.port}/api/webhooks/333/r3_direct_tok"
+            notifier = DiscordNotifier(webhook_url, allow_loopback_for_test=True)
+            try:
+                sig_rule = Signal(asset="BTC", timeframe="1h", signal_type="EMA_CROSS_UP", message="rule", price=100.0, ts=6000)
+                sig_liq = Signal(asset="BTC", timeframe="1h", signal_type="LIQUIDATED", message="liq", price=78.9605, ts=6000)
+                sig_dca = Signal(asset="BTC", timeframe="1h", signal_type="DCA_FILLED", message="dca", price=84.0, ts=6000)
+
+                self.assertFalse(await notifier.dispatch_signal(sig_rule, now_ts=1000.0))
+                self.assertEqual(notifier.get_last_outcome(sig_rule), "suppressed")
+                self.assertFalse(await notifier.dispatch_signal(sig_liq, now_ts=1001.0))
+                self.assertEqual(notifier.get_last_outcome(sig_liq), "suppressed")
+                self.assertEqual(len(received), 0)
+
+                self.assertTrue(await notifier.dispatch_signal(sig_dca, now_ts=1002.0))
+                self.assertEqual(len(received), 1)
+                self.assertEqual(received[0]["content"], "dca")
+            finally:
+                await notifier.close()
+                await server.close()
+
+        asyncio.run(_run())
+
+    def test_round3_major2_telegram_channel_preserves_detailed_liquidation_and_advice(self):
+        """[REGRESSION] Telegram channel keeps full liquidation & X5-DCA risk fields while Discord remains minimal."""
+        from engine import Signal, TelegramDispatcher, make_advice
+
+        async def _run():
+            with tempfile.TemporaryDirectory() as tmp_dir:
+                orch = IndicatorOrchestrator(tracker_db_path=os.path.join(tmp_dir, "r3_m2_tg.db"))
+                sent_texts: list[str] = []
+
+                class _CaptureTg(TelegramDispatcher):
+                    def __init__(self):
+                        super().__init__("YOUR_BOT_TOKEN", "YOUR_CHAT_ID")
+                    async def send(self, text: str, retries: int = 3):
+                        sent_texts.append(text)
+                        return True
+                    async def dispatch_signal(self, sig: Signal):
+                        await self.send(sig.message)
+                        return True
+
+                orch._notifier = None
+                orch._tg = _CaptureTg()
+
+                adv = make_advice("BUY", "Cao", entry_price=100.0)
+                orch.dispatch_advice_alert("BTC", "1h", adv, 7000, dispatch_alerts=True)
+                orch._dispatch_tracker_lifecycle_events([{
+                    "event_type": "LIQUIDATED",
+                    "asset": "BTC",
+                    "timeframe": "1h",
+                    "direction": "LONG",
+                    "price": 78.9605,
+                    "liquidation_price": 78.9605,
+                    "forfeited_margin": 12.34,
+                    "margin_refund": 0.05,
+                    "candle_ts": 7100,
+                }], dispatch_alerts=True)
+                await asyncio.gather(*list(orch._active_dispatch_tasks))
+
+                self.assertEqual(len(sent_texts), 2)
+                self.assertIn("[X5-DCA ADVICE] BTC 1h", sent_texts[0])
+                self.assertIn("DCA Trigger (-80% margin)", sent_texts[0])
+                self.assertIn("Liq Proxy (-97.5% margin)", sent_texts[0])
+                self.assertIn("[LIQUIDATED] BTC 1h (LONG)", sent_texts[1])
+                self.assertIn("Liquidation Price", sent_texts[1])
+                self.assertIn("78.9605", sent_texts[1])
+                self.assertIn("forfeited_margin=`$12.3400`", sent_texts[1])
+                self.assertIn("margin_refund=`$0.0500`", sent_texts[1])
+
+        asyncio.run(_run())
+
+    def test_round3_major3_local_signal_detected_logs_preserved_when_suppressed_or_empty_webhook(self):
+        """[R1] Local `[SIGNAL DETECTED]` logs remain emitted for EMA_CROSS_UP & LIQUIDATED even with 0 Discord POSTs."""
+        from aiohttp import web
+        from aiohttp.test_utils import TestServer
+        from engine import DiscordNotifier, Signal, logger
+
+        async def _run():
+            received: list[dict] = []
+
+            async def _webhook_handler(request):
+                received.append(await request.json())
+                return web.Response(status=204)
+
+            app = web.Application()
+            app.router.add_post("/api/webhooks/444/r3_log_tok", _webhook_handler)
+            server = TestServer(app)
+            await server.start_server()
+            webhook_url = f"http://{server.host}:{server.port}/api/webhooks/444/r3_log_tok"
+            notifier_live = DiscordNotifier(webhook_url, allow_loopback_for_test=True)
+            notifier_empty = DiscordNotifier("")
+            try:
+                with tempfile.TemporaryDirectory() as tmp_dir:
+                    # Case A: Web/Console mode (empty webhook)
+                    orch_empty = IndicatorOrchestrator(tracker_db_path=os.path.join(tmp_dir, "m3_empty.db"))
+                    orch_empty._notifier = notifier_empty
+                    orch_empty._rules.evaluate = lambda ind: [
+                        Signal(asset="BTC", timeframe="1h", signal_type="EMA_CROSS_UP", message="gc", price=100.0, ts=8000),
+                    ]
+                    with self.assertLogs(logger, level="INFO") as cm_empty:
+                        orch_empty._evaluate_rules_for_candle("BTC", "1h", {"asset": "BTC", "timeframe": "1h", "close": 100.0}, 8000, dispatch_alerts=True)
+                        orch_empty._dispatch_tracker_lifecycle_events([{
+                            "event_type": "LIQUIDATED",
+                            "asset": "BTC",
+                            "timeframe": "1h",
+                            "direction": "LONG",
+                            "price": 78.9605,
+                            "liquidation_price": 78.9605,
+                            "forfeited_margin": 10.0,
+                            "margin_refund": 0.0,
+                            "candle_ts": 8000,
+                        }], dispatch_alerts=True)
+                        await asyncio.gather(*list(orch_empty._active_dispatch_tasks))
+                    joined_empty = "\n".join(cm_empty.output)
+                    self.assertIn("[SIGNAL DETECTED] [BTC 1h] EMA_CROSS_UP @ 100.0000", joined_empty)
+                    self.assertIn("[SIGNAL DETECTED] [BTC 1h] LIQUIDATED @ 78.9605", joined_empty)
+
+                    # Case B: Discord webhook enabled -> 0 POSTs for blocked types AND local [SIGNAL DETECTED] still logged
+                    orch_live = IndicatorOrchestrator(tracker_db_path=os.path.join(tmp_dir, "m3_live.db"))
+                    orch_live._notifier = notifier_live
+                    orch_live._rules.evaluate = lambda ind: [
+                        Signal(asset="BTC", timeframe="1h", signal_type="EMA_CROSS_UP", message="gc", price=100.0, ts=9000),
+                    ]
+                    with self.assertLogs(logger, level="INFO") as cm_live:
+                        orch_live._evaluate_rules_for_candle("BTC", "1h", {"asset": "BTC", "timeframe": "1h", "close": 100.0}, 9000, dispatch_alerts=True)
+                        orch_live._dispatch_tracker_lifecycle_events([{
+                            "event_type": "LIQUIDATED",
+                            "asset": "BTC",
+                            "timeframe": "1h",
+                            "direction": "LONG",
+                            "price": 78.9605,
+                            "liquidation_price": 78.9605,
+                            "forfeited_margin": 10.0,
+                            "margin_refund": 0.0,
+                            "candle_ts": 9000,
+                        }], dispatch_alerts=True)
+                        await asyncio.gather(*list(orch_live._active_dispatch_tasks))
+                    joined_live = "\n".join(cm_live.output)
+                    self.assertIn("[SIGNAL DETECTED] [BTC 1h] EMA_CROSS_UP @ 100.0000", joined_live)
+                    self.assertIn("[SIGNAL DETECTED] [BTC 1h] LIQUIDATED @ 78.9605", joined_live)
+                    self.assertEqual(len(received), 0)
+            finally:
+                await notifier_live.close()
+                await notifier_empty.close()
+                await server.close()
 
         asyncio.run(_run())
 
