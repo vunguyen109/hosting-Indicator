@@ -12819,6 +12819,88 @@ class TestYahooFinanceCommodities(unittest.TestCase):
         self.assertEqual(rows_late, rows_ontime)
         self.assertAlmostEqual(cash_late, cash_ontime, places=6)
 
+        async def _run_warmup_scenario(late_wti: bool) -> tuple[dict[str, str], float]:
+            with tempfile.TemporaryDirectory() as tmp_dir:
+                db_path = os.path.join(tmp_dir, f"m2_warmup_{'late' if late_wti else 'ontime'}.db")
+                orch = IndicatorOrchestrator(tracker_db_path=db_path)
+                orch._startup_yahoo_grace_seconds = 0.02
+                tr = orch.outcome_tracker
+
+                for a, tp1_px in (("ETH", 3100.0), ("XAU", 2700.0), ("SOL", 200.0), ("BRENT", 95.0), ("WTI", 82.0)):
+                    adv_open = TradeAdvice(
+                        action="BUY", confidence="Cao", confidence_score=4,
+                        entry_type="now", entry_price=80.0 if a == "WTI" else tp1_px * 0.9,
+                        take_profit_1=tp1_px,
+                        tp_levels=[
+                            {"label": "TP1", "price": 80.5 if a == "WTI" else tp1_px},
+                            {"label": "TP2", "price": 81.0 if a == "WTI" else tp1_px * 1.02},
+                            {"label": "TP3", "price": 81.5 if a == "WTI" else tp1_px * 1.04},
+                        ],
+                    )
+                    tr.maybe_create_track(a, "1h", adv_open, candle_ts=t0 - 3600)
+                    tr.process_closed_candle(a, "1h", Candle(ts=t0, open=adv_open.entry_price, high=adv_open.entry_price * 1.001, low=adv_open.entry_price * 0.999, close=adv_open.entry_price))
+                    tr.consume_lifecycle_events()
+
+                btc_adv = TradeAdvice(
+                    action="BUY", confidence="Cao", confidence_score=4,
+                    entry_type="wait_pullback", entry_zone=90000.0,
+                    take_profit_1=90900.0,
+                    tp_levels=[{"label": "TP1", "price": 90900.0}, {"label": "TP2", "price": 91350.0}, {"label": "TP3", "price": 91800.0}],
+                )
+                tr.maybe_create_track("BTC", "1h", btc_adv, candle_ts=t0)
+
+                btc_hist = [Candle(ts=t0 - (59 - i) * 3600, open=90100.0, high=90200.0, low=90050.0, close=90100.0) for i in range(60)]
+                wti_hist = [Candle(ts=t0 - (59 - i) * 3600, open=80.0, high=80.2, low=79.8, close=80.0) for i in range(60)]
+                btc_bar = Candle(ts=t1, open=90050.0, high=90100.0, low=89950.0, close=90080.0)
+                wti_bar = Candle(ts=t1, open=80.1, high=82.0, low=80.0, close=81.8)
+                wti_gate = asyncio.Event()
+                if not late_wti:
+                    wti_gate.set()
+
+                async def _mock_fetch(asset, cfg, tf, limit=5, observed_at_utc=None, start_ts_utc=None):
+                    if asset == "BTC":
+                        return btc_hist + [btc_bar]
+                    if asset == "WTI":
+                        await wti_gate.wait()
+                        return wti_hist + [wti_bar]
+                    return []
+
+                orig_assets = dict(CONFIG["assets"])
+                try:
+                    CONFIG["assets"] = {
+                        "BTC": {**orig_assets["BTC"], "enabled": True, "timeframes": ["1h"]},
+                        "WTI": {**orig_assets["WTI"], "enabled": True, "timeframes": ["1h"]},
+                    }
+                    orch._fetch = _mock_fetch
+                    orch._effective_observed_ts = lambda cfg, now_ts=None: t1 + 30
+                    orch._compute_advice_for_asset = lambda *a, **kw: None
+                    orch._rules.evaluate = lambda *a, **kw: []
+
+                    await orch._init_buffers()
+                    if late_wti:
+                        self.assertEqual(orch._last_processed_close_ts[("BTC", "1h")], t1)
+                        self.assertIn("WTI", orch._inflight_yahoo_assets)
+                        wti_gate.set()
+                        if orch._background_yahoo_tasks:
+                            await asyncio.gather(*list(orch._background_yahoo_tasks))
+                finally:
+                    CONFIG["assets"] = orig_assets
+
+                conn = sqlite3.connect(db_path)
+                try:
+                    rows = dict(conn.execute("SELECT asset, status FROM signal_tracks").fetchall())
+                finally:
+                    conn.close()
+                return rows, float(tr.free_cash)
+
+        w_rows_ontime, w_cash_ontime = asyncio.run(_run_warmup_scenario(late_wti=False))
+        w_rows_late, w_cash_late = asyncio.run(_run_warmup_scenario(late_wti=True))
+
+        self.assertEqual(w_rows_ontime["WTI"], TrackStatus.CLOSED_TP3.value)
+        self.assertEqual(w_rows_ontime["BTC"], TrackStatus.OPEN.value)
+        self.assertEqual(w_rows_late, w_rows_ontime)
+        self.assertAlmostEqual(w_cash_late, w_cash_ontime, places=6)
+
     def test_m3_late_yahoo_missing_4h_pending_retry_wakes_and_resolves_before_ttl(self):
         """[M3] When _portfolio_scheduler_loop sleeps long after BTC, late WTI missing 4h spawns auto-retry resolving within seconds."""
         from engine import IndicatorOrchestrator, TF_SECONDS

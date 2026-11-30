@@ -10324,6 +10324,7 @@ class IndicatorOrchestrator:
             )
             try:
                 for ts_step in all_timeline_ts:
+                    self._flush_deferred_capital_entries(max_ts=ts_step - 1)
                     # 1. Push & compute indicators + rules + MTF advice ONLY for synchronized bars at ts_step
                     raw_sync_items = [
                         (a, tf, c)
@@ -10400,10 +10401,35 @@ class IndicatorOrchestrator:
                                     db_halted_tfs_by_asset[a].add(tf)
 
                     # 3b. Evaluate PENDING_ENTRY fills, create new tracks, and advance checkpoints
+                    if not self._has_inflight_yahoo_open_position_at(ts_step):
+                        self._flush_deferred_capital_entries(max_ts=ts_step)
                     for a, tf, bar_c, is_sync in ordered_tracker_items:
                         if tf in halted_tfs_by_asset[a] or tf in db_halted_tfs_by_asset[a]:
                             continue
                         if self.outcome_tracker and tf in enabled_tfs:
+                            if self._has_inflight_yahoo_open_position_at(ts_step, exclude_asset=a):
+                                adv_deferred = (
+                                    step_advices.get((a, tf))
+                                    if (is_sync and not has_empty_peer_by_asset[a])
+                                    else None
+                                )
+                                q_list = self._deferred_capital_entries_by_ts.setdefault(ts_step, [])
+                                if not any(qa == a and qtf == tf for qa, qtf, _, _ in q_list):
+                                    q_list.append((a, tf, bar_c, adv_deferred))
+                                if is_sync:
+                                    orig_b = orig_bufs_by_asset[a].get(tf)
+                                    orig_latest_ts = int(orig_b.latest.ts) if (orig_b and orig_b.latest) else 0
+                                    synced_bars_tf = synced_by_asset[a].get(tf, [])
+                                    synced_last_ts = int(synced_bars_tf[-1].ts) if synced_bars_tf else 0
+                                    if orig_latest_ts > 0 and synced_last_ts >= orig_latest_ts:
+                                        cp_val = min(orig_latest_ts, int(ts_step))
+                                        if cp_val > pending_cps_by_asset[a].get(tf, 0):
+                                            pending_cps_by_asset[a][tf] = cp_val
+                                    elif orig_latest_ts > 0 and int(ts_step) <= orig_latest_ts and synced_bars_tf:
+                                        cp_val = int(ts_step)
+                                        if cp_val > pending_cps_by_asset[a].get(tf, 0):
+                                            pending_cps_by_asset[a][tf] = cp_val
+                                continue
                             if (a, tf) not in processed_open:
                                 if is_sync:
                                     self.outcome_tracker.process_closed_candle(
@@ -10475,6 +10501,8 @@ class IndicatorOrchestrator:
             finally:
                 for asset, orig_bufs in orig_bufs_by_asset.items():
                     self._bufs[asset] = orig_bufs
+
+        self._flush_deferred_capital_entries()
 
         # Restore indicators/rules/tail advice on committed buffers and checkpoints
         for asset in [spec[0] for spec in asset_specs]:
@@ -11570,13 +11598,15 @@ class IndicatorOrchestrator:
                 return False
         return True
 
-    def _flush_deferred_capital_entries(self) -> None:
+    def _flush_deferred_capital_entries(self, max_ts: Optional[int] = None) -> None:
         """Flush parked Pass 3b capital-allocation entries in chronological + portfolio order once inflight Yahoo exits clear."""
         if not self._deferred_capital_entries_by_ts:
             return
         cfg_assets = CONFIG.get("assets", {})
         cfg_order = {a: idx for idx, a in enumerate(cfg_assets.keys())}
         for d_ts in sorted(list(self._deferred_capital_entries_by_ts.keys())):
+            if max_ts is not None and d_ts > int(max_ts):
+                break
             if self._has_inflight_yahoo_open_position_at(d_ts):
                 break
             entries = self._deferred_capital_entries_by_ts.pop(d_ts, [])
@@ -11944,6 +11974,7 @@ class IndicatorOrchestrator:
                 TrackStatus.PARTIAL_TP2.value,
             )
             for ts_step in sorted(portfolio_bars_by_ts.keys()):
+                self._flush_deferred_capital_entries(max_ts=ts_step - 1)
                 step_items_all = [
                     (a, tf, c)
                     for a, tf, c in portfolio_bars_by_ts[ts_step]
@@ -12038,6 +12069,8 @@ class IndicatorOrchestrator:
                                 self._dispatch_tracker_lifecycle_events(lc_events, dispatch_alerts=should_dispatch_lc)
 
                 # Pass 3b: Pending entry fills, new track creation, and stream checkpoints
+                if not self._has_inflight_yahoo_open_position_at(ts_step):
+                    self._flush_deferred_capital_entries(max_ts=ts_step)
                 for a, tf, next_c in step_items_sorted:
                     if tf in halted_tfs_by_asset[a]:
                         continue
