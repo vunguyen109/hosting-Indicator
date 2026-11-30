@@ -5974,23 +5974,31 @@ class YahooFinanceFetcher:
         n_rows = min(len(timestamps), len(opens), len(highs), len(lows), len(closes))
         for i in range(n_rows):
             raw_ts = timestamps[i]
-            if raw_ts is None:
+            if raw_ts is None or isinstance(raw_ts, bool):
                 continue
             try:
-                open_ts = int(raw_ts)
+                ts_f = float(raw_ts)
+                if not math.isfinite(ts_f) or not ts_f.is_integer():
+                    continue
+                open_ts = int(ts_f)
                 if (open_ts % 3600) != 0:
                     continue
-                if any(x is None for x in (opens[i], highs[i], lows[i], closes[i])):
+                if any(
+                    x is None or isinstance(x, bool)
+                    for x in (opens[i], highs[i], lows[i], closes[i])
+                ):
+                    continue
+                if i >= len(vols) or vols[i] is None or isinstance(vols[i], bool):
                     continue
                 o = float(opens[i])
                 h = float(highs[i])
                 l = float(lows[i])
                 c = float(closes[i])
-                v = float(vols[i]) if i < len(vols) and vols[i] is not None else 0.0
-            except (TypeError, ValueError):
+                v = float(vols[i])
+            except (TypeError, ValueError, OverflowError):
                 continue
 
-            if not (all(math.isfinite(x) and x > 0.0 for x in (o, h, l, c)) and math.isfinite(v)):
+            if not (all(math.isfinite(x) and x > 0.0 for x in (o, h, l, c)) and math.isfinite(v) and v >= 0.0):
                 continue
             if h < l:
                 continue
@@ -6007,7 +6015,7 @@ class YahooFinanceFetcher:
                 high=h,
                 low=l,
                 close=c,
-                volume=max(0.0, v),
+                volume=v,
                 open_ts_utc=open_ts,
             )
 
@@ -6036,7 +6044,7 @@ class YahooFinanceFetcher:
                 high=max(x.high for x in group),
                 low=min(x.low for x in group),
                 close=group[-1].close,
-                volume=sum(max(0.0, float(x.volume)) for x in group),
+                volume=sum(float(x.volume) for x in group),
                 open_ts_utc=b_open,
             ))
         return out
@@ -6054,16 +6062,20 @@ class YahooFinanceFetcher:
             return []
 
         obs_ts = int(observed_at_utc) if observed_at_utc is not None else int(time.time())
+        tf_sec = TF_SECONDS.get(interval, 3600)
         params: dict[str, Any] = {
             "interval": yahoo_interval,
             "includePrePost": "false",
         }
-        if start_ts_utc is not None and (obs_ts - int(start_ts_utc)) <= 58 * 86400:
-            p1 = max(1, int(start_ts_utc))
-            p2 = max(p1 + 3600, obs_ts + 3600)
-            params["period1"] = str(p1)
-            params["period2"] = str(p2)
-        elif interval == "4h" or limit > 80 or start_ts_utc is not None:
+        if start_ts_utc is not None:
+            aligned_p1 = max(1, ((int(start_ts_utc) - 1) // tf_sec) * tf_sec)
+            if (obs_ts - aligned_p1) <= 58 * 86400:
+                p2 = max(aligned_p1 + tf_sec, obs_ts + 3600)
+                params["period1"] = str(aligned_p1)
+                params["period2"] = str(p2)
+            else:
+                params["range"] = "60d"
+        elif interval == "4h" or limit > 80:
             params["range"] = "60d"
         else:
             params["range"] = "5d"
@@ -6072,6 +6084,7 @@ class YahooFinanceFetcher:
             "User-Agent": "Mozilla/5.0 (compatible; QuantIndicatorEngine/1.0)",
             "Accept": "application/json",
         }
+        req_timeout = aiohttp.ClientTimeout(total=float(CONFIG.get("yahoo_request_timeout_seconds", 10.0)))
 
         async with self.lock:
             payload: Optional[dict] = None
@@ -6081,7 +6094,7 @@ class YahooFinanceFetcher:
                     await asyncio.sleep(self._min_gap - gap)
                 url = f"{host}/v8/finance/chart/{symbol}"
                 try:
-                    async with self._session.get(url, params=params, headers=headers) as resp:
+                    async with self._session.get(url, params=params, headers=headers, timeout=req_timeout) as resp:
                         self._last_call = time.time()
                         if resp.status != 200:
                             logger.warning(f"YahooFinance {symbol}/{interval} ({host}): HTTP {resp.status}")
@@ -9655,6 +9668,9 @@ class IndicatorOrchestrator:
         self._binance:                 Optional[BinanceFetcher]      = None
         self._twelve:                  Optional[TwelveDataFetcher]   = None
         self._yahoo:                   Optional[YahooFinanceFetcher] = None
+        self._background_yahoo_tasks:  set[asyncio.Task]             = set()
+        self._inflight_yahoo_assets:   set[str]                      = set()
+        self._portfolio_apply_lock:    Optional[asyncio.Lock]        = None
         self._dashboard:               Optional[DashboardServer]    = None
         self._start_time:              float                        = time.time()
         self._latest_indicators:       dict[str, dict[str, dict]]   = {}
@@ -9899,7 +9915,7 @@ class IndicatorOrchestrator:
                 has_newer = any(int(c.ts) > anchor for c in closed_valid)
                 if not matches_grid and has_newer:
                     is_off_grid = False
-                    if asset == "XAU":
+                    if asset in _CME_WEEKEND_CLOSED_ASSETS:
                         is_off_grid = (anchor % tf_sec != 0) and all(int(c.ts) % tf_sec == 0 for c in closed_valid)
                     elif asset == "OIL":
                         ny_tz = _get_nyse_tz()
@@ -10769,7 +10785,7 @@ class IndicatorOrchestrator:
             return co_closing
         for tf in tfs:
             tf_sec = TF_SECONDS.get(tf, 3600)
-            if asset == "XAU" and _is_xau_weekend_closed_close_ts(ts_int, tf_sec=tf_sec):
+            if asset in _CME_WEEKEND_CLOSED_ASSETS and _is_xau_weekend_closed_close_ts(ts_int, tf_sec=tf_sec):
                 continue
             if tf_sec > 0 and (ts_int % tf_sec) == 0:
                 co_closing.append(tf)
@@ -11332,16 +11348,49 @@ class IndicatorOrchestrator:
                     self._schedule_signal_dispatch(p_sig, p_key)
         return sigs
 
+    def _get_portfolio_apply_lock(self) -> asyncio.Lock:
+        """Lazy asyncio.Lock serializing portfolio stage/replay commits across live & late Yahoo callbacks."""
+        if self._portfolio_apply_lock is None:
+            self._portfolio_apply_lock = asyncio.Lock()
+        return self._portfolio_apply_lock
+
+    async def _finalize_late_yahoo_fetch(
+        self,
+        asset: str,
+        due_tfs: list[str],
+        fetch_task: asyncio.Task,
+        target_close_ts: Optional[int],
+    ) -> None:
+        """Finish a deferred slow Yahoo fetch in background and apply cleanly under _get_portfolio_apply_lock."""
+        try:
+            _, fetched_map = await fetch_task
+        except asyncio.CancelledError:
+            return
+        except Exception as exc:
+            logger.warning(f"[{asset}] Late Yahoo fetch failed: {redact(exc)}")
+            return
+        finally:
+            self._inflight_yahoo_assets.discard(asset)
+        await self._process_portfolio_close(
+            {asset: due_tfs},
+            target_close_ts=target_close_ts,
+            retry_delay_seconds=0.0,
+            max_retries=0,
+            _prefetched={asset: fetched_map},
+        )
+
     async def _process_portfolio_close(
         self,
         asset_due_map: dict[str, list[str]],
         target_close_ts: Optional[int] = None,
         retry_delay_seconds: float = 0.0,
         max_retries: int = 2,
+        _prefetched: Optional[dict[str, dict[str, list[Candle]]]] = None,
     ) -> dict[str, dict[str, Optional[TradeAdvice]]]:
         """
         Synchronized multi-asset live scheduler path sharing deterministic portfolio ordering
         (open exits BEFORE pending entries at each timestamp in canonical asset/tf order).
+        Non-Yahoo healthy assets never block waiting on slow/hanging Yahoo fetches.
         """
         if not asset_due_map:
             return {}
@@ -11353,31 +11402,17 @@ class IndicatorOrchestrator:
         )
         if not ordered_assets:
             return {}
-        asset_rank_map = {a: idx for idx, a in enumerate(ordered_assets)}
 
         now_utc = int(time.time())
         enabled_tfs = CONFIG.get("TRACKER_ENABLED_TIMEFRAMES", ["1h", "4h"])
         self._flush_deferred_retries()
 
-        # Phase 1: Fetch & stage all participating assets and timeframes concurrently
-        results_by_asset: dict[str, dict[str, Optional[TradeAdvice]]] = {a: {} for a in ordered_assets}
-        target_results_by_asset: dict[str, dict[str, Optional[TradeAdvice]]] = {a: {} for a in ordered_assets}
-        is_simul_batch_by_asset: dict[str, bool] = {}
-        target_deferred_by_asset: dict[str, bool] = {a: False for a in ordered_assets}
-        active_tfs_by_asset: dict[str, set[str]] = {}
-        halted_tfs_by_asset: dict[str, set[str]] = {a: set() for a in ordered_assets}
-        db_halted_tfs_by_asset: dict[str, set[str]] = {a: set() for a in ordered_assets}
-        refresh_tfs_by_asset: dict[str, set[str]] = {a: set() for a in ordered_assets}
-        raw_to_push_by_asset_tf: dict[tuple[str, str], list[Candle]] = {}
-        portfolio_bars_by_ts: dict[int, list[tuple[str, str, Candle]]] = {}
-
+        # Phase 1: Fetch concurrently, isolating slow Yahoo sources from ready Binance/TwelveData sources
         async def _fetch_asset_due(asset: str) -> tuple[str, dict[str, list[Candle]]]:
             cfg = cfg_assets[asset]
             due_tfs = list(asset_due_map.get(asset, []))
             obs_ts = self._effective_observed_ts(cfg, now_ts=now_utc)
             is_simul_batch = (target_close_ts is not None and len(due_tfs) > 1)
-            is_simul_batch_by_asset[asset] = is_simul_batch
-            active_tfs_by_asset[asset] = set(self._bufs.get(asset, {}).keys()) | set(due_tfs)
 
             async def _fetch_one(tf: str) -> tuple[str, list[Candle]]:
                 self._process_timeframe(asset, tf)
@@ -11401,349 +11436,426 @@ class IndicatorOrchestrator:
             pairs = await asyncio.gather(*[_fetch_one(tf) for tf in due_tfs])
             return asset, dict(pairs)
 
-        all_fetched = dict(await asyncio.gather(*[_fetch_asset_due(a) for a in ordered_assets]))
-
-        staged_by_asset: dict[str, dict[str, tuple[CircularBuffer, int, list[Candle], list[Candle]]]] = {}
-        for asset in ordered_assets:
-            cfg = cfg_assets[asset]
-            obs_ts = self._effective_observed_ts(cfg, now_ts=now_utc)
-            due_tfs = list(asset_due_map.get(asset, []))
-            is_simul_batch = is_simul_batch_by_asset[asset]
-            active_asset_tfs = active_tfs_by_asset[asset]
-            staged: dict[str, tuple[CircularBuffer, int, list[Candle], list[Candle]]] = {}
-            fetched_map = all_fetched.get(asset, {})
-
-            for tf in due_tfs:
-                candles = fetched_map.get(tf, [])
-                buf = self._bufs.setdefault(asset, {}).get(tf)
-                if buf is None:
-                    buf = CircularBuffer(CONFIG["buffer_size"], asset, tf)
-                    self._bufs[asset][tf] = buf
-                last_proc = self._effective_stream_checkpoint(asset, tf, buf)
-                merged_by_ts: dict[int, Candle] = {}
-                if len(buf) > 0:
-                    for bc in buf._buf:
-                        merged_by_ts[int(bc.ts)] = bc
-                for sc in (candles or []):
-                    if int(sc.ts) <= int(obs_ts):
-                        merged_by_ts[int(sc.ts)] = sc
-                combined_candles = [merged_by_ts[k] for k in sorted(merged_by_ts)]
-                if not combined_candles:
-                    logger.warning(f"No candles: {asset} {tf}")
-                    staged[tf] = (buf, last_proc, [], [])
-                    raw_to_push_by_asset_tf[(asset, tf)] = []
+        all_fetched: dict[str, dict[str, list[Candle]]] = {}
+        if _prefetched is not None:
+            for a in ordered_assets:
+                if a in _prefetched:
+                    all_fetched[a] = _prefetched[a]
+        else:
+            sync_assets = [a for a in ordered_assets if cfg_assets[a].get("source") != "yahoo"]
+            yahoo_assets = [a for a in ordered_assets if cfg_assets[a].get("source") == "yahoo"]
+            sync_tasks = {a: asyncio.create_task(_fetch_asset_due(a)) for a in sync_assets}
+            yahoo_tasks: dict[str, asyncio.Task] = {}
+            for a in yahoo_assets:
+                if a in self._inflight_yahoo_assets:
                     continue
-                to_push, new_closed = self._filter_contiguous_candles(
-                    asset, tf, combined_candles, last_proc=last_proc, obs_ts=obs_ts
-                )
-                staged[tf] = (buf, last_proc, to_push, new_closed)
-                raw_to_push_by_asset_tf[(asset, tf)] = list(to_push)
+                self._inflight_yahoo_assets.add(a)
+                try:
+                    yahoo_tasks[a] = asyncio.create_task(_fetch_asset_due(a))
+                except Exception:
+                    self._inflight_yahoo_assets.discard(a)
+                    raise
 
-            if not is_simul_batch:
+            if sync_tasks:
+                for a, fetched_map in await asyncio.gather(*sync_tasks.values()):
+                    all_fetched[a] = fetched_map
+
+            if yahoo_tasks:
+                if not sync_assets:
+                    try:
+                        done_list = await asyncio.gather(*yahoo_tasks.values(), return_exceptions=True)
+                        for a, res_item in zip(yahoo_tasks.keys(), done_list):
+                            if isinstance(res_item, Exception):
+                                logger.warning(f"[{a}] Yahoo fetch failed: {redact(res_item)}")
+                                all_fetched[a] = {}
+                            else:
+                                all_fetched[a] = res_item[1]
+                    finally:
+                        for a in yahoo_tasks:
+                            self._inflight_yahoo_assets.discard(a)
+                else:
+                    grace_s = max(0.0, float(getattr(self, "_portfolio_yahoo_grace_seconds", CONFIG.get("yahoo_portfolio_grace_seconds", 0.05))))
+                    await asyncio.wait(yahoo_tasks.values(), timeout=grace_s)
+                    for a, yt in yahoo_tasks.items():
+                        if yt.done():
+                            self._inflight_yahoo_assets.discard(a)
+                            if not yt.cancelled() and yt.exception() is None:
+                                all_fetched[a] = yt.result()[1]
+                            elif yt.exception() is not None:
+                                logger.warning(f"[{a}] Yahoo fetch failed: {redact(yt.exception())}")
+                                all_fetched[a] = {}
+                        else:
+                            late_task = asyncio.create_task(
+                                self._finalize_late_yahoo_fetch(a, list(asset_due_map[a]), yt, target_close_ts)
+                            )
+                            self._background_yahoo_tasks.add(late_task)
+                            late_task.add_done_callback(self._background_yahoo_tasks.discard)
+
+        ordered_assets = [a for a in ordered_assets if a in all_fetched]
+        if not ordered_assets:
+            return {}
+
+        async with self._get_portfolio_apply_lock():
+            asset_rank_map = {a: idx for idx, a in enumerate(ordered_assets)}
+            results_by_asset: dict[str, dict[str, Optional[TradeAdvice]]] = {a: {} for a in ordered_assets}
+            target_results_by_asset: dict[str, dict[str, Optional[TradeAdvice]]] = {a: {} for a in ordered_assets}
+            is_simul_batch_by_asset: dict[str, bool] = {}
+            target_deferred_by_asset: dict[str, bool] = {a: False for a in ordered_assets}
+            active_tfs_by_asset: dict[str, set[str]] = {}
+            halted_tfs_by_asset: dict[str, set[str]] = {a: set() for a in ordered_assets}
+            db_halted_tfs_by_asset: dict[str, set[str]] = {a: set() for a in ordered_assets}
+            refresh_tfs_by_asset: dict[str, set[str]] = {a: set() for a in ordered_assets}
+            raw_to_push_by_asset_tf: dict[tuple[str, str], list[Candle]] = {}
+            portfolio_bars_by_ts: dict[int, list[tuple[str, str, Candle]]] = {}
+
+            for asset in ordered_assets:
+                cfg = cfg_assets[asset]
+                due_tfs = list(asset_due_map.get(asset, []))
+                is_simul_batch = (target_close_ts is not None and len(due_tfs) > 1)
+                is_simul_batch_by_asset[asset] = is_simul_batch
+                active_tfs_by_asset[asset] = set(self._bufs.get(asset, {}).keys()) | set(due_tfs)
+
+            staged_by_asset: dict[str, dict[str, tuple[CircularBuffer, int, list[Candle], list[Candle]]]] = {}
+            for asset in ordered_assets:
+                cfg = cfg_assets[asset]
+                obs_ts = self._effective_observed_ts(cfg, now_ts=now_utc)
+                due_tfs = list(asset_due_map.get(asset, []))
+                is_simul_batch = is_simul_batch_by_asset[asset]
+                active_asset_tfs = active_tfs_by_asset[asset]
+                staged: dict[str, tuple[CircularBuffer, int, list[Candle], list[Candle]]] = {}
+                fetched_map = all_fetched.get(asset, {})
+
+                for tf in due_tfs:
+                    candles = fetched_map.get(tf, [])
+                    buf = self._bufs.setdefault(asset, {}).get(tf)
+                    if buf is None:
+                        buf = CircularBuffer(CONFIG["buffer_size"], asset, tf)
+                        self._bufs[asset][tf] = buf
+                    last_proc = self._effective_stream_checkpoint(asset, tf, buf)
+                    merged_by_ts: dict[int, Candle] = {}
+                    if len(buf) > 0:
+                        for bc in buf._buf:
+                            merged_by_ts[int(bc.ts)] = bc
+                    for sc in (candles or []):
+                        if int(sc.ts) <= int(obs_ts):
+                            merged_by_ts[int(sc.ts)] = sc
+                    combined_candles = [merged_by_ts[k] for k in sorted(merged_by_ts)]
+                    if not combined_candles:
+                        logger.warning(f"No candles: {asset} {tf}")
+                        staged[tf] = (buf, last_proc, [], [])
+                        raw_to_push_by_asset_tf[(asset, tf)] = []
+                        continue
+                    to_push, new_closed = self._filter_contiguous_candles(
+                        asset, tf, combined_candles, last_proc=last_proc, obs_ts=obs_ts
+                    )
+                    staged[tf] = (buf, last_proc, to_push, new_closed)
+                    raw_to_push_by_asset_tf[(asset, tf)] = list(to_push)
+
+                if not is_simul_batch:
+                    for tf in due_tfs:
+                        buf, last_proc, to_push, new_closed = staged[tf]
+                        if not new_closed:
+                            continue
+                        blocked_ts: Optional[int] = None
+                        blocked_req_tfs: list[str] = []
+                        for c in new_closed:
+                            c_ts = int(c.ts)
+                            req_tfs = self._expected_co_closing_tfs(asset, c_ts, active_tfs=active_asset_tfs)
+                            if len(req_tfs) > 1:
+                                missing_other = [
+                                    rtf for rtf in req_tfs
+                                    if rtf != tf and not any(
+                                        int(bc.ts) == c_ts
+                                        for bc in self._bufs.get(asset, {}).get(rtf, CircularBuffer(1, asset, rtf))._buf
+                                    )
+                                ]
+                                if missing_other:
+                                    blocked_ts = c_ts
+                                    blocked_req_tfs = req_tfs
+                                    break
+                        if blocked_ts is not None:
+                            logger.warning(
+                                f"[{asset} {tf}] Halting single-TF catch-up before shared close ts={blocked_ts} "
+                                f"until co-closing timeframes {blocked_req_tfs} are synchronized."
+                            )
+                            if asset not in self._pending_simultaneous_batches:
+                                self._pending_simultaneous_batches[asset] = (blocked_ts, list(blocked_req_tfs), 1, time.time())
+                            to_push = [c for c in to_push if int(c.ts) < blocked_ts]
+                            new_closed = [c for c in new_closed if int(c.ts) < blocked_ts]
+                            staged[tf] = (buf, last_proc, to_push, new_closed)
+
+                target_deferred = False
+                if is_simul_batch:
+                    missing_tfs: list[str] = []
+                    for tf in due_tfs:
+                        buf, _, to_push, _ = staged[tf]
+                        in_push = any(int(c.ts) == int(target_close_ts) for c in to_push)
+                        in_buf = any(int(c.ts) == int(target_close_ts) for c in buf._buf)
+                        if not (in_push or in_buf):
+                            missing_tfs.append(tf)
+                    if missing_tfs:
+                        target_deferred = True
+                        prev_pending = self._pending_simultaneous_batches.get(asset)
+                        if prev_pending is not None and prev_pending[0] == int(target_close_ts):
+                            attempts = prev_pending[2] + 1
+                            first_ts = prev_pending[3]
+                        else:
+                            attempts = 1
+                            first_ts = time.time()
+                        max_att = int(getattr(self, "_pending_batch_max_attempts", 6))
+                        ttl_sec = float(getattr(self, "_pending_batch_ttl_seconds", 300.0))
+                        is_cme_closed = (
+                            asset in _CME_WEEKEND_CLOSED_ASSETS
+                            and all(
+                                _is_xau_weekend_closed_close_ts(int(target_close_ts), tf_sec=TF_SECONDS.get(dtf, 3600))
+                                for dtf in (due_tfs or ["1h"])
+                            )
+                        )
+                        if is_cme_closed or attempts >= max_att or (time.time() - first_ts) >= ttl_sec:
+                            self._pending_simultaneous_batches.pop(asset, None)
+                            logger.warning(
+                                f"[{asset}] Evicting stale/non-trading simultaneous batch target_close_ts={target_close_ts} "
+                                f"(attempts={attempts}, missing={missing_tfs})."
+                            )
+                        else:
+                            self._pending_simultaneous_batches[asset] = (int(target_close_ts), list(due_tfs), attempts, first_ts)
+                            logger.warning(
+                                f"[{asset}] Deferring simultaneous close batch target_close_ts={target_close_ts} "
+                                f"(attempt {attempts}/{max_att}, missing contiguous={missing_tfs}); processing earlier ready bars first."
+                            )
+                    else:
+                        self._pending_simultaneous_batches.pop(asset, None)
+                target_deferred_by_asset[asset] = target_deferred
+
                 for tf in due_tfs:
                     buf, last_proc, to_push, new_closed = staged[tf]
-                    if not new_closed:
-                        continue
-                    blocked_ts: Optional[int] = None
-                    blocked_req_tfs: list[str] = []
-                    for c in new_closed:
-                        c_ts = int(c.ts)
-                        req_tfs = self._expected_co_closing_tfs(asset, c_ts, active_tfs=active_asset_tfs)
-                        if len(req_tfs) > 1:
-                            missing_other = [
-                                rtf for rtf in req_tfs
-                                if rtf != tf and not any(
-                                    int(bc.ts) == c_ts
-                                    for bc in self._bufs.get(asset, {}).get(rtf, CircularBuffer(1, asset, rtf))._buf
-                                )
-                            ]
-                            if missing_other:
-                                blocked_ts = c_ts
-                                blocked_req_tfs = req_tfs
-                                break
-                    if blocked_ts is not None:
-                        logger.warning(
-                            f"[{asset} {tf}] Halting single-TF catch-up before shared close ts={blocked_ts} "
-                            f"until co-closing timeframes {blocked_req_tfs} are synchronized."
-                        )
-                        if asset not in self._pending_simultaneous_batches:
-                            self._pending_simultaneous_batches[asset] = (blocked_ts, list(blocked_req_tfs), 1, time.time())
-                        to_push = [c for c in to_push if int(c.ts) < blocked_ts]
-                        new_closed = [c for c in new_closed if int(c.ts) < blocked_ts]
-                        staged[tf] = (buf, last_proc, to_push, new_closed)
-
-            target_deferred = False
-            if is_simul_batch:
-                missing_tfs: list[str] = []
-                for tf in due_tfs:
-                    buf, _, to_push, _ = staged[tf]
-                    in_push = any(int(c.ts) == int(target_close_ts) for c in to_push)
-                    in_buf = any(int(c.ts) == int(target_close_ts) for c in buf._buf)
-                    if not (in_push or in_buf):
-                        missing_tfs.append(tf)
-                if missing_tfs:
-                    target_deferred = True
-                    prev_pending = self._pending_simultaneous_batches.get(asset)
-                    if prev_pending is not None and prev_pending[0] == int(target_close_ts):
-                        attempts = prev_pending[2] + 1
-                        first_ts = prev_pending[3]
-                    else:
-                        attempts = 1
-                        first_ts = time.time()
-                    max_att = int(getattr(self, "_pending_batch_max_attempts", 6))
-                    ttl_sec = float(getattr(self, "_pending_batch_ttl_seconds", 300.0))
-                    is_xau_closed = (
-                        asset == "XAU"
-                        and all(
-                            _is_xau_weekend_closed_close_ts(int(target_close_ts), tf_sec=TF_SECONDS.get(dtf, 3600))
-                            for dtf in (due_tfs or ["1h"])
-                        )
-                    )
-                    if is_xau_closed or attempts >= max_att or (time.time() - first_ts) >= ttl_sec:
-                        self._pending_simultaneous_batches.pop(asset, None)
-                        logger.warning(
-                            f"[{asset}] Evicting stale/non-trading simultaneous batch target_close_ts={target_close_ts} "
-                            f"(attempts={attempts}, missing={missing_tfs})."
-                        )
-                    else:
-                        self._pending_simultaneous_batches[asset] = (int(target_close_ts), list(due_tfs), attempts, first_ts)
-                        logger.warning(
-                            f"[{asset}] Deferring simultaneous close batch target_close_ts={target_close_ts} "
-                            f"(attempt {attempts}/{max_att}, missing contiguous={missing_tfs}); processing earlier ready bars first."
-                        )
-                else:
-                    self._pending_simultaneous_batches.pop(asset, None)
-            target_deferred_by_asset[asset] = target_deferred
-
-            for tf in due_tfs:
-                buf, last_proc, to_push, new_closed = staged[tf]
-                if last_proc == 0 and len(buf) == 0 and new_closed:
-                    boot_cutoff = int(target_close_ts) if target_close_ts is not None else int(new_closed[-1].ts)
-                    peer_starts = [int(staged[ptf][3][0].ts) for ptf in due_tfs if ptf != tf and staged[ptf][3]]
-                    if peer_starts:
-                        boot_cutoff = min(boot_cutoff, min(peer_starts))
-                    bootstrap_bars = [c for c in new_closed if int(c.ts) < boot_cutoff]
-                    live_new_closed = [c for c in new_closed if int(c.ts) >= boot_cutoff]
-                    for c in bootstrap_bars:
-                        self._push_if_not_older(buf, c)
-                    if bootstrap_bars and len(buf) > 0:
-                        ind_boot = _compute_indicators_with_zone(buf)
-                        self._latest_indicators.setdefault(asset, {})[tf] = ind_boot
-                        self._seed_rules_from_buffer(asset, tf, buf)
-                    new_closed = live_new_closed
-                    older_bars = [c for c in to_push if int(c.ts) < boot_cutoff]
-                else:
-                    older_bars = [c for c in to_push if int(c.ts) <= last_proc] if new_closed else list(to_push)
-                    if older_bars:
-                        if self._merge_historical_into_buffer(buf, older_bars) and len(buf) > 0:
-                            ind_merged = _compute_indicators_with_zone(buf)
-                            self._latest_indicators.setdefault(asset, {})[tf] = ind_merged
+                    if last_proc == 0 and len(buf) == 0 and new_closed:
+                        boot_cutoff = int(target_close_ts) if target_close_ts is not None else int(new_closed[-1].ts)
+                        peer_starts = [int(staged[ptf][3][0].ts) for ptf in due_tfs if ptf != tf and staged[ptf][3]]
+                        if peer_starts:
+                            boot_cutoff = min(boot_cutoff, min(peer_starts))
+                        bootstrap_bars = [c for c in new_closed if int(c.ts) < boot_cutoff]
+                        live_new_closed = [c for c in new_closed if int(c.ts) >= boot_cutoff]
+                        for c in bootstrap_bars:
+                            self._push_if_not_older(buf, c)
+                        if bootstrap_bars and len(buf) > 0:
+                            ind_boot = _compute_indicators_with_zone(buf)
+                            self._latest_indicators.setdefault(asset, {})[tf] = ind_boot
                             self._seed_rules_from_buffer(asset, tf, buf)
-                            refresh_tfs_by_asset[asset].add(tf)
-                        else:
-                            for c in older_bars:
-                                self._push_if_not_older(buf, c)
+                        new_closed = live_new_closed
+                        older_bars = [c for c in to_push if int(c.ts) < boot_cutoff]
+                    else:
+                        older_bars = [c for c in to_push if int(c.ts) <= last_proc] if new_closed else list(to_push)
+                        if older_bars:
+                            if self._merge_historical_into_buffer(buf, older_bars) and len(buf) > 0:
+                                ind_merged = _compute_indicators_with_zone(buf)
+                                self._latest_indicators.setdefault(asset, {})[tf] = ind_merged
+                                self._seed_rules_from_buffer(asset, tf, buf)
+                                refresh_tfs_by_asset[asset].add(tf)
+                            else:
+                                for c in older_bars:
+                                    self._push_if_not_older(buf, c)
 
-                if self.outcome_tracker and tf in enabled_tfs:
-                    pending_adv = self._pending_advice_inserts.get((asset, tf))
-                    if pending_adv is not None:
-                        p_ts, p_adv = pending_adv
-                        if not self._create_track_and_dispatch_advice(asset, tf, p_adv, candle_ts=p_ts):
-                            halted_tfs_by_asset[asset].add(tf)
-                            db_halted_tfs_by_asset[asset].add(tf)
-                            continue
-                        self._pending_advice_inserts.pop((asset, tf), None)
+                    if self.outcome_tracker and tf in enabled_tfs:
+                        pending_adv = self._pending_advice_inserts.get((asset, tf))
+                        if pending_adv is not None:
+                            p_ts, p_adv = pending_adv
+                            if not self._create_track_and_dispatch_advice(asset, tf, p_adv, candle_ts=p_ts):
+                                halted_tfs_by_asset[asset].add(tf)
+                                db_halted_tfs_by_asset[asset].add(tf)
+                                continue
+                            self._pending_advice_inserts.pop((asset, tf), None)
 
-                if not new_closed:
-                    if self.outcome_tracker and to_push and f"{asset}_{tf}" in self.outcome_tracker._active_tracks:
-                        self.outcome_tracker.backfill_active_tracks(asset, tf, to_push)
+                    if not new_closed:
+                        if self.outcome_tracker and to_push and f"{asset}_{tf}" in self.outcome_tracker._active_tracks:
+                            self.outcome_tracker.backfill_active_tracks(asset, tf, to_push)
+                            self._dispatch_live_tracker_events()
+                            if not self.outcome_tracker.last_backfill_ok:
+                                halted_tfs_by_asset[asset].add(tf)
+                                db_halted_tfs_by_asset[asset].add(tf)
+                        continue
+
+                    if self.outcome_tracker and tf in enabled_tfs and older_bars and f"{asset}_{tf}" in self.outcome_tracker._active_tracks:
+                        self.outcome_tracker.backfill_active_tracks(asset, tf, older_bars)
                         self._dispatch_live_tracker_events()
                         if not self.outcome_tracker.last_backfill_ok:
                             halted_tfs_by_asset[asset].add(tf)
                             db_halted_tfs_by_asset[asset].add(tf)
+                            continue
+
+                    for c in new_closed:
+                        if target_deferred and target_close_ts is not None and int(c.ts) >= int(target_close_ts):
+                            continue
+                        portfolio_bars_by_ts.setdefault(int(c.ts), []).append((asset, tf, c))
+                staged_by_asset[asset] = staged
+
+            # Phase 2: Unified chronological portfolio replay across ALL due assets & timeframes
+            live_open_statuses = (
+                TrackStatus.OPEN.value,
+                TrackStatus.PARTIAL_TP1.value,
+                TrackStatus.PARTIAL_TP2.value,
+            )
+            for ts_step in sorted(portfolio_bars_by_ts.keys()):
+                step_items_all = [
+                    (a, tf, c)
+                    for a, tf, c in portfolio_bars_by_ts[ts_step]
+                    if tf not in halted_tfs_by_asset[a]
+                ]
+                if not step_items_all:
                     continue
 
-                if self.outcome_tracker and tf in enabled_tfs and older_bars and f"{asset}_{tf}" in self.outcome_tracker._active_tracks:
-                    self.outcome_tracker.backfill_active_tracks(asset, tf, older_bars)
-                    self._dispatch_live_tracker_events()
-                    if not self.outcome_tracker.last_backfill_ok:
-                        halted_tfs_by_asset[asset].add(tf)
-                        db_halted_tfs_by_asset[asset].add(tf)
-                        continue
+                # Check WP-3 co-closing completeness independently per asset before evaluating ts_step
+                ready_items: list[tuple[str, str, Candle]] = []
+                items_by_asset: dict[str, list[tuple[str, Candle]]] = {}
+                for a, tf, c in step_items_all:
+                    items_by_asset.setdefault(a, []).append((tf, c))
+                for a, a_items in items_by_asset.items():
+                    req_tfs = self._expected_co_closing_tfs(a, ts_step, active_tfs=active_tfs_by_asset[a])
+                    if len(req_tfs) > 1:
+                        step_tf_set = {tf for tf, _ in a_items}
+                        missing_co = [
+                            rtf for rtf in req_tfs
+                            if rtf not in step_tf_set
+                            and not any(int(bc.ts) == ts_step for bc in self._bufs.get(a, {}).get(rtf, CircularBuffer(1, a, rtf))._buf)
+                        ]
+                        if missing_co:
+                            logger.warning(
+                                f"[{a}] Halting catch-up replay before shared close ts={ts_step}; "
+                                f"waiting for missing co-closing timeframes {missing_co}."
+                            )
+                            if a not in self._pending_simultaneous_batches:
+                                self._pending_simultaneous_batches[a] = (ts_step, list(req_tfs), 1, time.time())
+                            for rtf in req_tfs:
+                                halted_tfs_by_asset[a].add(rtf)
+                            continue
+                    for tf, c in a_items:
+                        ready_items.append((a, tf, c))
+                if not ready_items:
+                    continue
 
-                for c in new_closed:
-                    if target_deferred and target_close_ts is not None and int(c.ts) >= int(target_close_ts):
-                        continue
-                    portfolio_bars_by_ts.setdefault(int(c.ts), []).append((asset, tf, c))
-            staged_by_asset[asset] = staged
+                step_items_sorted = sorted(
+                    ready_items,
+                    key=lambda item: (asset_rank_map.get(item[0], 0), TIMEFRAME_ORDER.get(item[1], 99)),
+                )
 
-        # Phase 2: Unified chronological portfolio replay across ALL due assets & timeframes
-        live_open_statuses = (
-            TrackStatus.OPEN.value,
-            TrackStatus.PARTIAL_TP1.value,
-            TrackStatus.PARTIAL_TP2.value,
-        )
-        for ts_step in sorted(portfolio_bars_by_ts.keys()):
-            step_items_all = [
-                (a, tf, c)
-                for a, tf, c in portfolio_bars_by_ts[ts_step]
-                if tf not in halted_tfs_by_asset[a]
-            ]
-            if not step_items_all:
-                continue
-
-            # Check WP-3 co-closing completeness independently per asset before evaluating ts_step
-            ready_items: list[tuple[str, str, Candle]] = []
-            items_by_asset: dict[str, list[tuple[str, Candle]]] = {}
-            for a, tf, c in step_items_all:
-                items_by_asset.setdefault(a, []).append((tf, c))
-            for a, a_items in items_by_asset.items():
-                req_tfs = self._expected_co_closing_tfs(a, ts_step, active_tfs=active_tfs_by_asset[a])
-                if len(req_tfs) > 1:
-                    step_tf_set = {tf for tf, _ in a_items}
-                    missing_co = [
-                        rtf for rtf in req_tfs
-                        if rtf not in step_tf_set
-                        and not any(int(bc.ts) == ts_step for bc in self._bufs.get(a, {}).get(rtf, CircularBuffer(1, a, rtf))._buf)
-                    ]
-                    if missing_co:
-                        logger.warning(
-                            f"[{a}] Halting catch-up replay before shared close ts={ts_step}; "
-                            f"waiting for missing co-closing timeframes {missing_co}."
-                        )
-                        if a not in self._pending_simultaneous_batches:
-                            self._pending_simultaneous_batches[a] = (ts_step, list(req_tfs), 1, time.time())
-                        for rtf in req_tfs:
-                            halted_tfs_by_asset[a].add(rtf)
-                        continue
-                for tf, c in a_items:
-                    ready_items.append((a, tf, c))
-            if not ready_items:
-                continue
-
-            step_items_sorted = sorted(
-                ready_items,
-                key=lambda item: (asset_rank_map.get(item[0], 0), TIMEFRAME_ORDER.get(item[1], 99)),
-            )
-
-            step_inds: dict[tuple[str, str], Optional[dict]] = {}
-            for a, tf, next_c in step_items_sorted:
-                buf = self._bufs[a][tf]
-                self._push_if_not_older(buf, next_c)
-                ind_next = _compute_indicators_as_of(buf, ts_step)
-                step_inds[(a, tf)] = ind_next
-                if ind_next is not None:
-                    self._latest_indicators.setdefault(a, {})[tf] = ind_next
-                    rsi = f"{ind_next['rsi']:.1f}" if ind_next.get("rsi") is not None else "N/A"
-                    atr = f"{ind_next['atr']:.4f}" if ind_next.get("atr") is not None else "N/A"
-                    logger.info(f"[{a} {tf}] close={next_c.close:.4f} RSI={rsi} ATR={atr}")
-                    cutoff_ts = self._startup_history_cutoff_ts.get((a, tf), 0)
-                    should_dispatch = (ts_step > cutoff_ts)
-                    self._evaluate_rules_for_candle(a, tf, ind_next, ts_step, dispatch_alerts=should_dispatch)
-
-            step_advices: dict[tuple[str, str], Optional[TradeAdvice]] = {}
-            for a, tf, _ in step_items_sorted:
-                ind_next = step_inds.get((a, tf))
-                adv_next: Optional[TradeAdvice] = None
-                if ind_next is not None:
-                    adv_next = self._compute_advice_for_asset(a, tf, ind_next, decision_ts_utc=ts_step)
-                    results_by_asset[a][tf] = adv_next
-                    if is_simul_batch_by_asset[a] and target_close_ts is not None and ts_step == int(target_close_ts):
-                        target_results_by_asset[a][tf] = adv_next
-                step_advices[(a, tf)] = adv_next
-
-            # Pass 3a: Open position exits/lifecycles FIRST across ALL assets & timeframes at ts_step
-            processed_open_live: set[tuple[str, str]] = set()
-            if self.outcome_tracker:
+                step_inds: dict[tuple[str, str], Optional[dict]] = {}
                 for a, tf, next_c in step_items_sorted:
-                    if tf not in enabled_tfs or tf in halted_tfs_by_asset[a]:
+                    buf = self._bufs[a][tf]
+                    self._push_if_not_older(buf, next_c)
+                    ind_next = _compute_indicators_as_of(buf, ts_step)
+                    step_inds[(a, tf)] = ind_next
+                    if ind_next is not None:
+                        self._latest_indicators.setdefault(a, {})[tf] = ind_next
+                        rsi = f"{ind_next['rsi']:.1f}" if ind_next.get("rsi") is not None else "N/A"
+                        atr = f"{ind_next['atr']:.4f}" if ind_next.get("atr") is not None else "N/A"
+                        logger.info(f"[{a} {tf}] close={next_c.close:.4f} RSI={rsi} ATR={atr}")
+                        cutoff_ts = self._startup_history_cutoff_ts.get((a, tf), 0)
+                        should_dispatch = (ts_step > cutoff_ts)
+                        self._evaluate_rules_for_candle(a, tf, ind_next, ts_step, dispatch_alerts=should_dispatch)
+
+                step_advices: dict[tuple[str, str], Optional[TradeAdvice]] = {}
+                for a, tf, _ in step_items_sorted:
+                    ind_next = step_inds.get((a, tf))
+                    adv_next: Optional[TradeAdvice] = None
+                    if ind_next is not None:
+                        adv_next = self._compute_advice_for_asset(a, tf, ind_next, decision_ts_utc=ts_step)
+                        results_by_asset[a][tf] = adv_next
+                        if is_simul_batch_by_asset[a] and target_close_ts is not None and ts_step == int(target_close_ts):
+                            target_results_by_asset[a][tf] = adv_next
+                    step_advices[(a, tf)] = adv_next
+
+                # Pass 3a: Open position exits/lifecycles FIRST across ALL assets & timeframes at ts_step
+                processed_open_live: set[tuple[str, str]] = set()
+                if self.outcome_tracker:
+                    for a, tf, next_c in step_items_sorted:
+                        if tf not in enabled_tfs or tf in halted_tfs_by_asset[a]:
+                            continue
+                        cur_tr = self.outcome_tracker._active_tracks.get(f"{a}_{tf}")
+                        if cur_tr is not None and cur_tr.status in live_open_statuses:
+                            self.outcome_tracker.process_closed_candle(
+                                asset=a,
+                                timeframe=tf,
+                                candle=next_c,
+                                latest_advice=step_advices.get((a, tf)),
+                            )
+                            processed_open_live.add((a, tf))
+                            if self.outcome_tracker._stream_write_failed.get((a, tf), False):
+                                self._consume_tracker_lifecycle_events()
+                                halted_tfs_by_asset[a].add(tf)
+                                db_halted_tfs_by_asset[a].add(tf)
+                            else:
+                                lc_events = self._consume_tracker_lifecycle_events()
+                                should_dispatch_lc = (ts_step > self._startup_history_cutoff_ts.get((a, tf), 0))
+                                self._dispatch_tracker_lifecycle_events(lc_events, dispatch_alerts=should_dispatch_lc)
+
+                # Pass 3b: Pending entry fills, new track creation, and stream checkpoints
+                for a, tf, next_c in step_items_sorted:
+                    if tf in halted_tfs_by_asset[a]:
                         continue
-                    cur_tr = self.outcome_tracker._active_tracks.get(f"{a}_{tf}")
-                    if cur_tr is not None and cur_tr.status in live_open_statuses:
-                        self.outcome_tracker.process_closed_candle(
-                            asset=a,
-                            timeframe=tf,
-                            candle=next_c,
-                            latest_advice=step_advices.get((a, tf)),
-                        )
-                        processed_open_live.add((a, tf))
-                        if self.outcome_tracker._stream_write_failed.get((a, tf), False):
-                            self._consume_tracker_lifecycle_events()
-                            halted_tfs_by_asset[a].add(tf)
-                            db_halted_tfs_by_asset[a].add(tf)
-                        else:
+                    adv_next = step_advices.get((a, tf))
+                    if self.outcome_tracker and tf in enabled_tfs:
+                        if (a, tf) not in processed_open_live:
+                            self.outcome_tracker.process_closed_candle(
+                                asset=a,
+                                timeframe=tf,
+                                candle=next_c,
+                                latest_advice=adv_next,
+                            )
+                            if self.outcome_tracker._stream_write_failed.get((a, tf), False):
+                                self._consume_tracker_lifecycle_events()
+                                halted_tfs_by_asset[a].add(tf)
+                                db_halted_tfs_by_asset[a].add(tf)
+                                continue
                             lc_events = self._consume_tracker_lifecycle_events()
                             should_dispatch_lc = (ts_step > self._startup_history_cutoff_ts.get((a, tf), 0))
                             self._dispatch_tracker_lifecycle_events(lc_events, dispatch_alerts=should_dispatch_lc)
+                        if adv_next:
+                            if not self._create_track_and_dispatch_advice(a, tf, adv_next, candle_ts=ts_step):
+                                self._pending_advice_inserts[(a, tf)] = (ts_step, adv_next)
+                                halted_tfs_by_asset[a].add(tf)
+                                db_halted_tfs_by_asset[a].add(tf)
+                                continue
+                    self._last_processed_close_ts[(a, tf)] = ts_step
+                    self._prune_retry_queue_for_stream(a, tf, ts_step)
 
-            # Pass 3b: Pending entry fills, new track creation, and stream checkpoints
-            for a, tf, next_c in step_items_sorted:
-                if tf in halted_tfs_by_asset[a]:
-                    continue
-                adv_next = step_advices.get((a, tf))
-                if self.outcome_tracker and tf in enabled_tfs:
-                    if (a, tf) not in processed_open_live:
-                        self.outcome_tracker.process_closed_candle(
-                            asset=a,
-                            timeframe=tf,
-                            candle=next_c,
-                            latest_advice=adv_next,
-                        )
-                        if self.outcome_tracker._stream_write_failed.get((a, tf), False):
-                            self._consume_tracker_lifecycle_events()
-                            halted_tfs_by_asset[a].add(tf)
-                            db_halted_tfs_by_asset[a].add(tf)
+            # Backfill any unsynced tail bars chronologically across assets without crossing unfilled limit bars
+            if self.outcome_tracker:
+                unsynced_live: list[tuple[int, int, int, str, str, Candle]] = []
+                for a in ordered_assets:
+                    for tf in asset_due_map.get(a, []):
+                        if tf not in enabled_tfs or tf in db_halted_tfs_by_asset[a]:
                             continue
-                        lc_events = self._consume_tracker_lifecycle_events()
-                        should_dispatch_lc = (ts_step > self._startup_history_cutoff_ts.get((a, tf), 0))
-                        self._dispatch_tracker_lifecycle_events(lc_events, dispatch_alerts=should_dispatch_lc)
-                    if adv_next:
-                        if not self._create_track_and_dispatch_advice(a, tf, adv_next, candle_ts=ts_step):
-                            self._pending_advice_inserts[(a, tf)] = (ts_step, adv_next)
-                            halted_tfs_by_asset[a].add(tf)
-                            db_halted_tfs_by_asset[a].add(tf)
-                            continue
-                self._last_processed_close_ts[(a, tf)] = ts_step
-                self._prune_retry_queue_for_stream(a, tf, ts_step)
-
-        # Backfill any unsynced tail bars chronologically across assets without crossing unfilled limit bars
-        if self.outcome_tracker:
-            unsynced_live: list[tuple[int, int, int, str, str, Candle]] = []
-            for a in ordered_assets:
-                for tf in asset_due_map.get(a, []):
-                    if tf not in enabled_tfs or tf in db_halted_tfs_by_asset[a]:
+                        if f"{a}_{tf}" in self.outcome_tracker._active_tracks and raw_to_push_by_asset_tf.get((a, tf)):
+                            for uc in raw_to_push_by_asset_tf[(a, tf)]:
+                                unsynced_live.append((int(uc.ts), asset_rank_map.get(a, 0), TIMEFRAME_ORDER.get(tf, 99), a, tf, uc))
+                deferred_live_streams: set[tuple[str, str]] = set()
+                for _, _, _, ua, utf, uc in sorted(unsynced_live, key=lambda x: (x[0], x[1], x[2])):
+                    if (ua, utf) in deferred_live_streams or utf in db_halted_tfs_by_asset[ua]:
                         continue
-                    if f"{a}_{tf}" in self.outcome_tracker._active_tracks and raw_to_push_by_asset_tf.get((a, tf)):
-                        for uc in raw_to_push_by_asset_tf[(a, tf)]:
-                            unsynced_live.append((int(uc.ts), asset_rank_map.get(a, 0), TIMEFRAME_ORDER.get(tf, 99), a, tf, uc))
-            deferred_live_streams: set[tuple[str, str]] = set()
-            for _, _, _, ua, utf, uc in sorted(unsynced_live, key=lambda x: (x[0], x[1], x[2])):
-                if (ua, utf) in deferred_live_streams or utf in db_halted_tfs_by_asset[ua]:
-                    continue
-                self.outcome_tracker.backfill_active_tracks(ua, utf, [uc], stop_on_unsynced_unfilled_limit=True)
-                self._dispatch_live_tracker_events()
-                if not self.outcome_tracker.last_backfill_ok:
-                    db_halted_tfs_by_asset[ua].add(utf)
-                    continue
-                tr = self.outcome_tracker._active_tracks.get(f"{ua}_{utf}")
-                if tr is not None and tr.status == TrackStatus.PENDING_ENTRY.value and tr.entry_type != "now":
-                    last_ev = tr.last_evaluated_candle_ts if tr.last_evaluated_candle_ts is not None else tr.created_at_ts
-                    if int(uc.ts) > int(last_ev):
-                        deferred_live_streams.add((ua, utf))
+                    self.outcome_tracker.backfill_active_tracks(ua, utf, [uc], stop_on_unsynced_unfilled_limit=True)
+                    self._dispatch_live_tracker_events()
+                    if not self.outcome_tracker.last_backfill_ok:
+                        db_halted_tfs_by_asset[ua].add(utf)
+                        continue
+                    tr = self.outcome_tracker._active_tracks.get(f"{ua}_{utf}")
+                    if tr is not None and tr.status == TrackStatus.PENDING_ENTRY.value and tr.entry_type != "now":
+                        last_ev = tr.last_evaluated_candle_ts if tr.last_evaluated_candle_ts is not None else tr.created_at_ts
+                        if int(uc.ts) > int(last_ev):
+                            deferred_live_streams.add((ua, utf))
 
-        for a in ordered_assets:
-            if refresh_tfs_by_asset[a]:
-                self._refresh_published_advice(a, sorted(set(self._bufs.get(a, {}).keys())))
+            for a in ordered_assets:
+                if refresh_tfs_by_asset[a]:
+                    self._refresh_published_advice(a, sorted(set(self._bufs.get(a, {}).keys())))
 
-        out: dict[str, dict[str, Optional[TradeAdvice]]] = {}
-        for a in ordered_assets:
-            if target_deferred_by_asset[a]:
-                out[a] = {}
-            elif is_simul_batch_by_asset[a] and target_results_by_asset[a]:
-                out[a] = target_results_by_asset[a]
-            else:
-                out[a] = results_by_asset[a]
-        return out
+            out: dict[str, dict[str, Optional[TradeAdvice]]] = {}
+            for a in ordered_assets:
+                if target_deferred_by_asset[a]:
+                    out[a] = {}
+                elif is_simul_batch_by_asset[a] and target_results_by_asset[a]:
+                    out[a] = target_results_by_asset[a]
+                else:
+                    out[a] = results_by_asset[a]
+            return out
 
     async def _process_asset_close(
         self,
@@ -12010,6 +12122,13 @@ class IndicatorOrchestrator:
             for t in tasks:
                 t.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
+            bg_yahoo = list(self._background_yahoo_tasks)
+            for bt in bg_yahoo:
+                bt.cancel()
+            if bg_yahoo:
+                await asyncio.gather(*bg_yahoo, return_exceptions=True)
+            self._background_yahoo_tasks.clear()
+            self._inflight_yahoo_assets.clear()
             if self._dashboard:
                 await self._dashboard.stop()
             if self._session:

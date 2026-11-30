@@ -1,41 +1,38 @@
-# REPORT (Executor) — Task 4 Round 1 (Yahoo Finance Commodities)
+# REPORT (Executor) — Task 4 Round 2 (Yahoo Finance Commodities)
 
 ## Đã làm
-- **`[R1]` `YahooFinanceFetcher` & Cập nhật `CONFIG["assets"]` (`engine.py`)**:
-  - Thêm `YahooFinanceFetcher` (`engine.py:5919-6120`) thuần `aiohttp` (không cần API key, giữ nguyên `requirements.txt`):
-    - `INTERVAL_MAP = {"1h": "60m", "4h": "60m"}` (không chứa `15m`).
-    - Lazy `asyncio.Lock` + throttle `min_gap` + `User-Agent`, tự động fallback `query1.finance.yahoo.com` → `query2.finance.yahoo.com` khi gặp HTTP `429`/lỗi/exception, log qua `redact()`.
-    - `_parse_and_filter_1h_bars()` chuẩn UTC (`ts = close_ts_utc = open_ts_utc + 3600`), lọc bar `null`/NaN/`<= 0`, bar đóng lệch giờ (`open_ts % 3600 != 0`, vd `:30` early-close), bar chưa đóng (`close_ts > obs_ts`), và bar phẳng cuối tuần (`not _xau_interval_intersects_session` và `o == h == l == c` và `v == 0`).
-    - `_resample_1h_to_4h()` tổng hợp bucket 4 giờ chuẩn UTC (`(open_ts // 14400) * 14400`), bỏ bucket chưa đóng (`bucket_close > obs_ts`), hỗ trợ `start_ts_utc` pagination + `range=60d`/`5d`.
-  - Cập nhật `CONFIG["assets"]` (`engine.py:283-305`): bật `XAG` (`source: "yahoo"`, `symbol: "SI=F"`, gỡ `disabled_reason`), gỡ `OIL` (`USO`), thay bằng `WTI` (`source: "yahoo"`, `symbol: "CL=F"`) và `BRENT` (`source: "yahoo"`, `symbol: "BZ=F"`). Thêm `"yahoo_poll_offset_seconds": 20`.
-- **`[R2]` Orchestrator Routing, Settle Delay & Lịch phiên (`engine.py`)**:
-  - Tách `_CME_WEEKEND_CLOSED_ASSETS = frozenset({"XAU", "XAG", "WTI", "BRENT"})` và `_poll_offset_for_cfg(cfg)` (`engine.py:5901-5916`) làm Single Source of Truth.
-  - Khởi tạo `self._yahoo = YahooFinanceFetcher(self._session)` trong `_init_session()`, định tuyến `src == "yahoo"` trong `_fetch()`, áp dụng settle delay `20s` trong `_effective_observed_ts()`, `_next_asset_schedule()`, `_asset_loop()`, và đặt `is_sparse_src` cho `("twelvedata", "yahoo")` trong `_fetch_from_checkpoint()`.
-  - Áp dụng bỏ qua đóng cửa cuối tuần `Fri 22:00 UTC -> Sun 22:00 UTC` đồng bộ cho `_CME_WEEKEND_CLOSED_ASSETS` trong `_count_session_bars_between()`, `_expected_next_session_close_ts()`, `_next_asset_schedule()`, `_portfolio_scheduler_loop()`, `_asset_scheduler_loop()`, đồng thời giữ nguyên helper/nhánh `OIL` legacy cho dữ liệu SQLite cũ.
-  - `POST /api/config` (`engine.py:9561-9569`) khi cập nhật TwelveData key chỉ reload các asset `twelvedata` đang `enabled=True` (vd `["XAU"]`).
-- **`[R3]` Web Dashboard UI (`HTML_DASHBOARD` trong `engine.py`)**:
-  - Cập nhật tab tài sản & filter Performance (`XAG`, `WTI`, `BRENT`), fallback danh sách asset, `ASSET_TABLE_NAMES`, `ASSET_LABELS` (giữ `'OIL'` fallback cho lịch sử SQLite), và nhãn TwelveData key `(Cho Vàng XAU)`.
-- **`[R4]` Unit & Integration Tests (`test_engine.py`)**:
-  - Cập nhật `test_4h_timeframe_integration`, `test_15m_key_still_present_in_schema`, `test_config_contains_eth_and_xag`, `test_html_dashboard_contains_eth_and_xag_and_no_undefined`, `test_wp2_scheduler_oil_phase_offset_xag_disabled_and_data_quality_migration`.
-  - Thêm `TestYahooFinanceCommodities` kiểm chứng qua `aiohttp.test_utils.TestServer`: `INTERVAL_MAP` (không có `15m`), parse `1h` + resample `4h` UTC + lọc `null`/unclosed/`:30`/weekend-flat, fallback `host1 -> host2` khi HTTP 429, `asyncio.Lock` serialize, Orchestrator routing/settle/weekend-skip/reload, và `ConfluenceDecisionEngine.decide()` cho `XAG`, `WTI`, `BRENT`.
+- **Blocker (`[engine.py:5980]` — Timestamp không hữu hạn gây `OverflowError`)**:
+  - Sửa `YahooFinanceFetcher._parse_and_filter_1h_bars()` kiểm tra `raw_ts is None or isinstance(raw_ts, bool)`, ép `ts_f = float(raw_ts)`, yêu cầu `math.isfinite(ts_f)` và `ts_f.is_integer()`, và bắt `(TypeError, ValueError, OverflowError)` theo từng dòng để bỏ qua dòng lỗi (`1e309`) mà không làm hỏng phần còn lại hay dừng `_init_buffers()`/`run()`.
+- **Major 1 (`[engine.py:10772, 11496]` `[R2]` — Đồng bộ cuối tuần CME cho `XAG`, `WTI`, `BRENT`)**:
+  - Cập nhật `_expected_co_closing_tfs()` (`engine.py:10786`), `_process_portfolio_close()` nhánh hủy batch đóng cửa (`engine.py:11607`), và `_filter_contiguous_candles()` kiểm tra `suspect_tz` (`engine.py:9916`) từ `asset == "XAU"` sang `asset in _CME_WEEKEND_CLOSED_ASSETS`. Tại mốc `00:00 UTC` thứ Bảy, cả 4 mã (`XAU`, `XAG`, `WTI`, `BRENT`) trả `["4h"]`, không kẹt chờ nến `1h` đã đóng phiên.
+- **Major 2 (`[engine.py:11404]` `[R2 / Bất biến 3]` — Không để Yahoo chậm chặn nguồn khỏe & chống ghi trùng)**:
+  - Tách luồng fetch trong `_process_portfolio_close()` (`engine.py:11351-11517`): chạy fetch song song nhưng khi có nguồn không phải Yahoo (`BTC`, `ETH`, `XAU`), sau khi các nguồn chính xong và hết cửa sổ ân hạn ngắn (`_portfolio_yahoo_grace_seconds = 0.05`), các asset Yahoo chưa trả kết quả được chuyển sang background `_finalize_late_yahoo_fetch()` (`_background_yahoo_tasks` + `_inflight_yahoo_assets`), còn `BTC`/`ETH`/`XAU` đi thẳng qua staging/replay và tiến checkpoint ngay.
+  - Bảo vệ pha Stage + Phase 2 replay bằng `self._get_portfolio_apply_lock()` và chuẩn hóa luồng apply `_prefetched` qua `_filter_contiguous_candles` để dữ liệu Yahoo về muộn không bao giờ ghi trùng hoặc xung đột. Giải phóng `_background_yahoo_tasks` sạch sẽ trong `run()` `finally:`.
+- **Major 3 (`[engine.py:6062]` `[R1]` — Backfill `4h` giữa bucket làm lệch OHLCV)**:
+  - Trong `YahooFinanceFetcher.fetch_candles()`, căn lùi `period1` về mốc mở của bucket `tf_sec` (`aligned_p1 = max(1, ((int(start_ts_utc) - 1) // tf_sec) * tf_sec)`) trước khi tổng hợp `1h -> 4h` rồi mới lọc `c.ts >= start_ts_utc` và `[:limit]`, đảm bảo OHLCV `4h` khớp tuyệt đối dù `start_ts_utc` nằm giữa bucket.
+- **Major 4 (`[engine.py:5989, 6010]` `[R1]` — Volume `null`/thiếu/âm)**:
+  - Sửa `_parse_and_filter_1h_bars()` yêu cầu `volume` hiện diện, không phải `bool`, `math.isfinite(v)` và `v >= 0.0`; loại bỏ dòng có volume `null`, thiếu hoặc âm thay vì ép về `0.0`, giữ nguyên `0.0` thực cho bộ lọc nến phẳng cuối tuần.
+- **Major 5 (`[test_engine.py:12125]` `[R4]` — Test fallback Yahoo đủ cả `429` và `500` + hồi quy Blocker + Major 1..4)**:
+  - Cập nhật `test_host_fallback_on_429_and_lock_serialization` chạy kiểm thử `TestServer` cho cả `429` và `500`, xác nhận thứ tự gọi `["h1", "h2", "h1", "h2"]`.
+  - Bổ sung `test_blocker_non_finite_timestamp_and_major4_strict_volume_validation` (gồm cả startup `IndicatorOrchestrator.run()` với `1e309`), `test_major3_4h_backfill_mid_bucket_start_ts_matches_full_ohlcv`, `test_major1_cme_weekend_co_closing_tfs_and_saturday_0000_utc_sync` (cả startup/trim & poll), và `test_major2_slow_yahoo_fetch_never_blocks_btc_and_prevents_duplicate_late_writes`.
 
 ## Kiểm tra đồng bộ & hồi quy (Peer-Path Check)
-- Đã đồng bộ hóa `_poll_offset_for_cfg`, `_CME_WEEKEND_CLOSED_ASSETS`, và giữ nguyên nhánh `OIL` cũ cho lịch sử DB + các test NYSE legacy.
+- Rà soát toàn bộ vị trí `asset == "XAU"` trong `engine.py`: tất cả kiểm tra đóng cửa cuối tuần CME đều đã hợp nhất qua `_CME_WEEKEND_CLOSED_ASSETS`.
+- Đã chạy đầy đủ Pre-Audit Gate sau lần sửa cuối.
 
 ## File đã thay đổi
 - `engine.py`
 - `test_engine.py`
 - `handoff/REPORT.md`
-- `handoff/history/REPORT_commodities_yahoo_r1.md`
+- `handoff/history/REPORT_commodities_yahoo_r2.md`
 
 ## Cách kiểm tra / lệnh đã chạy và kết quả
-- `python -m pytest -q`: **238 passed in 66.64s**.
+- `python -m pytest -q`: **242 passed in 84.60s**.
 - `python -m pytest test_x5dca_simulation.py -q`: **13 passed in 0.03s**.
 - `git diff --check -- engine.py test_engine.py`: thoát mã **0**.
 
 ## Chưa làm / hạn chế / chưa test
-- Không gọi live API Yahoo Finance trong `pytest` (toàn bộ qua `TestServer` mock); trước đó đã probe thực tế `SI=F`, `CL=F`, `BZ=F` trả về 1.422 nến `60m` (60d).
-- Chưa chạy Codex Auditor Round 1 vì Codex CLI đang hết quota cho tới 2:03 PM.
+- Không gọi mạng Yahoo Finance thật trong test tự động (`Non-Goals`); toàn bộ dùng `aiohttp.test_utils.TestServer`.
 
 ## Câu hỏi cho người giám sát
 - Không có.

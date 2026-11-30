@@ -12117,48 +12117,331 @@ class TestYahooFinanceCommodities(unittest.TestCase):
                 "error": None,
             }
         }
-        hits = {"h1": 0, "h2": 0}
-        enter_times: list[float] = []
 
-        async def h1_handler(_request: web.Request) -> web.Response:
-            hits["h1"] += 1
-            return web.json_response({"chart": {"error": {"code": "Too Many Requests"}}}, status=429)
+        for fail_status in (429, 500):
+            call_order: list[str] = []
+            enter_times: list[float] = []
 
-        async def h2_handler(_request: web.Request) -> web.Response:
-            hits["h2"] += 1
-            enter_times.append(_time.monotonic())
-            return web.json_response(ok_payload)
+            async def h1_handler(_request: web.Request, _st=fail_status) -> web.Response:
+                call_order.append("h1")
+                return web.json_response({"chart": {"error": {"code": f"HTTP_{_st}"}}}, status=_st)
+
+            async def h2_handler(_request: web.Request) -> web.Response:
+                call_order.append("h2")
+                enter_times.append(_time.monotonic())
+                return web.json_response(ok_payload)
+
+            async def _run():
+                app1 = web.Application()
+                app1.router.add_get("/v8/finance/chart/{symbol}", h1_handler)
+                app2 = web.Application()
+                app2.router.add_get("/v8/finance/chart/{symbol}", h2_handler)
+                s1, s2 = TestServer(app1), TestServer(app2)
+                await s1.start_server()
+                await s2.start_server()
+                async with aiohttp.ClientSession() as sess:
+                    try:
+                        yf = YahooFinanceFetcher(
+                            sess,
+                            min_gap=0.05,
+                            base_urls=(f"http://127.0.0.1:{s1.port}", f"http://127.0.0.1:{s2.port}"),
+                        )
+                        r1, r2 = await asyncio.gather(
+                            yf.fetch_candles("CL=F", "1h", limit=5, observed_at_utc=obs_ts),
+                            yf.fetch_candles("BZ=F", "1h", limit=5, observed_at_utc=obs_ts),
+                        )
+                    finally:
+                        await s1.close()
+                        await s2.close()
+                return r1, r2
+
+            r1, r2 = asyncio.run(_run())
+            self.assertEqual(len(r1), 1, f"status={fail_status}")
+            self.assertEqual(len(r2), 1, f"status={fail_status}")
+            self.assertEqual(call_order, ["h1", "h2", "h1", "h2"])
+            self.assertGreaterEqual(enter_times[1] - enter_times[0], 0.04)
+
+    def test_blocker_non_finite_timestamp_and_major4_strict_volume_validation(self):
+        from unittest.mock import patch
+        import aiohttp
+        from aiohttp import web
+        from aiohttp.test_utils import TestServer
+        from engine import DashboardServer, IndicatorOrchestrator, YahooFinanceFetcher
+
+        # Tuesday 2026-11-24 12:00 UTC -> active session hours
+        t0 = 1795521600
+        t1, t2, t3, t4 = t0, t0 + 3600, t0 + 7200, t0 + 10800
+        obs_ts = t4 + 7200
+        raw_body = (
+            '{"chart":{"result":[{"timestamp":[1e309,'
+            f"{t1},{t2},{t3},{t4}"
+            '],"indicators":{"quote":[{"open":[40.0,41.0,42.0,43.0,44.0],'
+            '"high":[40.5,41.5,42.5,43.5,44.5],'
+            '"low":[39.5,40.5,41.5,42.5,43.5],'
+            '"close":[40.2,41.2,42.2,43.2,44.2],'
+            '"volume":[100,null,-7,0,150]}]}}],"error":null}}'
+        )
+
+        async def handler(_request: web.Request) -> web.Response:
+            return web.Response(text=raw_body, content_type="application/json")
 
         async def _run():
-            app1 = web.Application()
-            app1.router.add_get("/v8/finance/chart/{symbol}", h1_handler)
-            app2 = web.Application()
-            app2.router.add_get("/v8/finance/chart/{symbol}", h2_handler)
-            s1, s2 = TestServer(app1), TestServer(app2)
-            await s1.start_server()
-            await s2.start_server()
+            app = web.Application()
+            app.router.add_get("/v8/finance/chart/{symbol}", handler)
+            server = TestServer(app)
+            await server.start_server()
+            base_url = f"http://127.0.0.1:{server.port}"
+            try:
+                async with aiohttp.ClientSession() as sess:
+                    yf = YahooFinanceFetcher(sess, min_gap=0.0, base_urls=(base_url,))
+                    bars = await yf.fetch_candles("SI=F", "1h", limit=10, observed_at_utc=obs_ts)
+                self.assertEqual([b.open_ts_utc for b in bars], [t3, t4])
+                self.assertEqual(bars[0].volume, 0.0)
+                self.assertEqual(bars[1].volume, 150.0)
+
+                # Startup run() with inf timestamp in Yahoo TestServer must not crash and must reach scheduler
+                with tempfile.TemporaryDirectory() as tmp_dir:
+                    orch = IndicatorOrchestrator(tracker_db_path=os.path.join(tmp_dir, "yh_startup.db"))
+                    scheduler_entered = {"ok": False}
+
+                    class _NoopDash:
+                        def __init__(self, *a, **kw):
+                            pass
+                        async def start(self):
+                            return None
+                        async def stop(self):
+                            return None
+
+                    async def _fake_sched(self):
+                        scheduler_entered["ok"] = True
+                        raise asyncio.CancelledError()
+
+                    async def _abort_loop(self):
+                        raise asyncio.CancelledError()
+
+                    orig_yf = YahooFinanceFetcher
+                    def _test_yf(sess, **kw):
+                        return orig_yf(sess, min_gap=0.0, base_urls=(base_url,))
+
+                    async def _mock_non_yahoo(asset, cfg, tf, limit=2, observed_at_utc=None, start_ts_utc=None):
+                        if cfg.get("source") == "yahoo":
+                            return await orch._yahoo.fetch_candles(cfg["symbol"], tf, limit=limit, observed_at_utc=observed_at_utc, start_ts_utc=start_ts_utc)
+                        return []
+
+                    orig_state = CONFIG["state_file"]
+                    CONFIG["state_file"] = os.path.join(tmp_dir, "yh_start_state.json")
+                    try:
+                        with patch("engine.DashboardServer", _NoopDash), \
+                             patch("engine.YahooFinanceFetcher", _test_yf), \
+                             patch.object(IndicatorOrchestrator, "_portfolio_scheduler_loop", _fake_sched), \
+                             patch.object(IndicatorOrchestrator, "_notifier_retry_loop", _abort_loop), \
+                             patch.object(IndicatorOrchestrator, "_flush_loop", _abort_loop), \
+                             patch.object(IndicatorOrchestrator, "_effective_observed_ts", lambda _self, cfg, now_ts=None: obs_ts):
+                            orig_fetch = IndicatorOrchestrator._fetch
+                            async def _routed_fetch(self_o, asset, cfg, tf, limit=2, observed_at_utc=None, start_ts_utc=None):
+                                if cfg.get("source") == "yahoo":
+                                    return await orig_fetch(self_o, asset, cfg, tf, limit=limit, observed_at_utc=observed_at_utc, start_ts_utc=start_ts_utc)
+                                return []
+                            with patch.object(IndicatorOrchestrator, "_fetch", _routed_fetch):
+                                try:
+                                    await orch.run()
+                                except asyncio.CancelledError:
+                                    pass
+                        self.assertTrue(scheduler_entered["ok"])
+                        self.assertEqual(len(orch._bufs["XAG"]["1h"]), 2)
+                    finally:
+                        CONFIG["state_file"] = orig_state
+            finally:
+                await server.close()
+
+        asyncio.run(_run())
+
+    def test_major3_4h_backfill_mid_bucket_start_ts_matches_full_ohlcv(self):
+        import aiohttp
+        from aiohttp import web
+        from aiohttp.test_utils import TestServer
+        from engine import YahooFinanceFetcher
+
+        # Monday 2026-11-23 12:00 UTC (aligned 4h open)
+        t12 = 1795435200
+        obs_ts = t12 + 8 * 3600 + 20
+        all_rows = [
+            (t12 + 0 * 3600, 100.0, 102.0, 99.0, 101.0, 10.0),
+            (t12 + 1 * 3600, 101.0, 103.0, 100.0, 102.0, 20.0),
+            (t12 + 2 * 3600, 102.0, 105.0, 101.0, 104.0, 30.0),
+            (t12 + 3 * 3600, 104.0, 104.5, 101.5, 103.0, 40.0),
+            (t12 + 4 * 3600, 103.0, 106.0, 102.0, 105.0, 50.0),
+            (t12 + 5 * 3600, 105.0, 107.0, 104.0, 106.0, 60.0),
+            (t12 + 6 * 3600, 106.0, 108.0, 105.0, 107.0, 70.0),
+            (t12 + 7 * 3600, 107.0, 109.0, 106.0, 108.0, 80.0),
+        ]
+        seen_p1: list[Optional[str]] = []
+
+        async def handler(request: web.Request) -> web.Response:
+            p1_raw = request.query.get("period1")
+            seen_p1.append(p1_raw)
+            p1 = int(p1_raw) if p1_raw is not None else 0
+            rows = [r for r in all_rows if r[0] >= p1]
+            return web.json_response({
+                "chart": {
+                    "result": [{
+                        "timestamp": [r[0] for r in rows],
+                        "indicators": {
+                            "quote": [{
+                                "open": [r[1] for r in rows],
+                                "high": [r[2] for r in rows],
+                                "low": [r[3] for r in rows],
+                                "close": [r[4] for r in rows],
+                                "volume": [r[5] for r in rows],
+                            }]
+                        },
+                    }],
+                    "error": None,
+                }
+            })
+
+        async def _run():
+            app = web.Application()
+            app.router.add_get("/v8/finance/chart/{symbol}", handler)
+            server = TestServer(app)
+            await server.start_server()
             async with aiohttp.ClientSession() as sess:
                 try:
-                    yf = YahooFinanceFetcher(
-                        sess,
-                        min_gap=0.05,
-                        base_urls=(f"http://127.0.0.1:{s1.port}", f"http://127.0.0.1:{s2.port}"),
-                    )
-                    r1, r2 = await asyncio.gather(
-                        yf.fetch_candles("CL=F", "1h", limit=5, observed_at_utc=obs_ts),
-                        yf.fetch_candles("BZ=F", "1h", limit=5, observed_at_utc=obs_ts),
-                    )
+                    yf = YahooFinanceFetcher(sess, min_gap=0.0, base_urls=(f"http://127.0.0.1:{server.port}",))
+                    c_full = await yf.fetch_candles("SI=F", "4h", limit=10, observed_at_utc=obs_ts)
+                    # Backfill starting mid-bucket at 13:00 UTC inside [12:00..16:00)
+                    c_mid = await yf.fetch_candles("SI=F", "4h", limit=10, observed_at_utc=obs_ts, start_ts_utc=t12 + 3600)
                 finally:
-                    await s1.close()
-                    await s2.close()
-            return r1, r2
+                    await server.close()
+            return c_full, c_mid
 
-        r1, r2 = asyncio.run(_run())
-        self.assertEqual(len(r1), 1)
-        self.assertEqual(len(r2), 1)
-        self.assertEqual(hits["h1"], 2)
-        self.assertEqual(hits["h2"], 2)
-        self.assertGreaterEqual(enter_times[1] - enter_times[0], 0.04)
+        c_full, c_mid = asyncio.run(_run())
+        self.assertEqual(seen_p1[1], str(t12))
+        self.assertEqual(len(c_full), 2)
+        self.assertEqual(len(c_mid), 2)
+        self.assertEqual(c_mid[0].ts, c_full[0].ts)
+        self.assertAlmostEqual(c_mid[0].open, 100.0)
+        self.assertAlmostEqual(c_mid[0].volume, 100.0)
+        self.assertEqual(
+            (c_mid[0].open, c_mid[0].high, c_mid[0].low, c_mid[0].close, c_mid[0].volume),
+            (c_full[0].open, c_full[0].high, c_full[0].low, c_full[0].close, c_full[0].volume),
+        )
+
+    def test_major1_cme_weekend_co_closing_tfs_and_saturday_0000_utc_sync(self):
+        from engine import IndicatorOrchestrator
+
+        # Saturday 2026-11-28 00:00:00 UTC:
+        # 4h bar [20:00..00:00) overlaps Fri active hours -> valid; 1h bar [23:00..00:00) is closed on CME!
+        sat_0000 = 1795824000
+        thu_2000 = sat_0000 - 28 * 3600
+
+        async def _run():
+            with tempfile.TemporaryDirectory() as tmp_dir:
+                orch = IndicatorOrchestrator(tracker_db_path=os.path.join(tmp_dir, "m1_sat.db"))
+                for a in ("XAU", "XAG", "WTI", "BRENT"):
+                    self.assertEqual(
+                        orch._expected_co_closing_tfs(a, sat_0000, active_tfs={"1h", "4h"}),
+                        ["4h"],
+                    )
+
+                # Startup/trim & poll at Saturday 00:00 UTC keep 4h bar [20:00..00:00) intact even without 1h bar at 00:00
+                bars_1h = [Candle(ts=sat_0000 - i * 3600, open=40.0, high=41.0, low=39.0, close=40.5) for i in range(1, 5)][::-1]
+                bars_4h = [
+                    Candle(ts=sat_0000 - 4 * 3600, open=40.0, high=41.0, low=39.0, close=40.2),
+                    Candle(ts=sat_0000, open=40.2, high=41.5, low=39.8, close=41.0),
+                ]
+                synced = orch._trim_unpaired_shared_tail("WTI", {"1h": bars_1h, "4h": bars_4h})
+                self.assertEqual(synced["4h"][-1].ts, sat_0000)
+
+                # Live poll on WTI 4h at Saturday 00:00 UTC (while 1h is already weekend-closed) advances 4h without blocking
+                buf_1h = CircularBuffer(300, "WTI", "1h")
+                buf_4h = CircularBuffer(300, "WTI", "4h")
+                for i in range(1, 60):
+                    ts_b = thu_2000 - (60 - i) * 3600
+                    buf_1h.push(Candle(ts=ts_b, open=80.0, high=81.0, low=79.0, close=80.0))
+                for b in bars_1h:
+                    buf_1h.push(b)
+                for j in range(1, 60):
+                    buf_4h.push(Candle(ts=sat_0000 - j * 14400, open=80.0, high=81.0, low=79.0, close=80.0))
+                orch._bufs["WTI"] = {"1h": buf_1h, "4h": buf_4h}
+                orch._last_processed_close_ts[("WTI", "1h")] = sat_0000 - 3600
+                orch._last_processed_close_ts[("WTI", "4h")] = sat_0000 - 14400
+
+                async def _mock_fetch(asset, cfg, tf, limit=5, observed_at_utc=None, start_ts_utc=None):
+                    return bars_4h if tf == "4h" else bars_1h
+
+                orch._fetch = _mock_fetch
+                orch._effective_observed_ts = lambda cfg, now_ts=None: sat_0000 + 30
+                await orch._process_portfolio_close({"WTI": ["4h"]}, target_close_ts=sat_0000)
+                self.assertEqual(orch._last_processed_close_ts[("WTI", "4h")], sat_0000)
+                self.assertNotIn("WTI", orch._pending_simultaneous_batches)
+
+        asyncio.run(_run())
+
+    def test_major2_slow_yahoo_fetch_never_blocks_btc_and_prevents_duplicate_late_writes(self):
+        from engine import IndicatorOrchestrator
+
+        t0 = 1795435200
+        t1 = t0 + 3600
+
+        async def _run():
+            with tempfile.TemporaryDirectory() as tmp_dir:
+                orch = IndicatorOrchestrator(tracker_db_path=os.path.join(tmp_dir, "m2_nonblock.db"))
+                orch._portfolio_yahoo_grace_seconds = 0.02
+                buf_btc = CircularBuffer(300, "BTC", "1h")
+                buf_wti = CircularBuffer(300, "WTI", "1h")
+                for i in range(60):
+                    ts_i = t0 - (59 - i) * 3600
+                    buf_btc.push(Candle(ts=ts_i, open=90000.0, high=90100.0, low=89900.0, close=90050.0))
+                    buf_wti.push(Candle(ts=ts_i, open=80.0, high=81.0, low=79.0, close=80.5))
+                orch._bufs["BTC"] = {"1h": buf_btc}
+                orch._bufs["WTI"] = {"1h": buf_wti}
+                orch._last_processed_close_ts[("BTC", "1h")] = t0
+                orch._last_processed_close_ts[("WTI", "1h")] = t0
+                orch._startup_history_cutoff_ts[("BTC", "1h")] = t0
+                orch._startup_history_cutoff_ts[("WTI", "1h")] = t0
+
+                btc_bar = Candle(ts=t1, open=90050.0, high=90200.0, low=90000.0, close=90150.0)
+                wti_bar = Candle(ts=t1, open=80.5, high=81.2, low=80.1, close=81.0)
+                wti_gate = asyncio.Event()
+                wti_calls = {"n": 0}
+
+                async def _mock_fetch(asset, cfg, tf, limit=5, observed_at_utc=None, start_ts_utc=None):
+                    if asset == "BTC":
+                        return [btc_bar]
+                    if asset == "WTI":
+                        wti_calls["n"] += 1
+                        await wti_gate.wait()
+                        return [wti_bar]
+                    return []
+
+                orch._fetch = _mock_fetch
+                orch._effective_observed_ts = lambda cfg, now_ts=None: t1 + 30
+
+                # While WTI is blocked on wti_gate, BTC advances checkpoint & buffer without waiting
+                await orch._process_portfolio_close({"BTC": ["1h"], "WTI": ["1h"]}, target_close_ts=t1)
+                self.assertEqual(orch._bufs["BTC"]["1h"].latest.ts, t1)
+                self.assertEqual(orch._last_processed_close_ts[("BTC", "1h")], t1)
+                self.assertEqual(orch._bufs["WTI"]["1h"].latest.ts, t0)
+                self.assertIn("WTI", orch._inflight_yahoo_assets)
+
+                # Release WTI late -> background completion updates WTI once without duplicate writes
+                wti_gate.set()
+                await asyncio.gather(*list(orch._background_yahoo_tasks))
+                self.assertEqual(orch._bufs["WTI"]["1h"].latest.ts, t1)
+                self.assertEqual(orch._last_processed_close_ts[("WTI", "1h")], t1)
+                self.assertNotIn("WTI", orch._inflight_yahoo_assets)
+
+                # Late duplicate replay of t1 MUST NOT push duplicate bars
+                pre_len = len(orch._bufs["WTI"]["1h"])
+                await orch._process_portfolio_close(
+                    {"WTI": ["1h"]},
+                    target_close_ts=t1,
+                    _prefetched={"WTI": {"1h": [wti_bar]}},
+                )
+                self.assertEqual(len(orch._bufs["WTI"]["1h"]), pre_len)
+
+        asyncio.run(_run())
 
     def test_orchestrator_yahoo_routing_settle_weekend_skip_and_reload(self):
         import datetime as _dt
