@@ -1,31 +1,42 @@
-VERDICT: APPROVED
-MODE: CONVERGENCE
+VERDICT: CHANGES_REQUESTED
+MODE: DISCOVERY
 # AUDIT (Auditor)
 
 ## Tóm tắt
 
-Đóng M2 [R2 / Bất biến 3], mục Major cuối cùng của vòng 3. Với cùng năm vị thế và cùng nến 1h, cả poll và replay lúc khởi động đều ghi WTI `closed_tp3`, BTC `open` và cho cùng `free_cash` dù WTI về đúng hạn hay muộn. Khi WTI còn chờ, checkpoint BTC đã tiến đến `t1` [test_engine.py:12880]. Hai bộ test đạt. Ngoại lệ của phép kiểm tra khoảng trắng trên toàn working tree được ghi ở cuối.
+Task 3 còn ba mục Major, đều tái hiện tại cả `99b7318` và HEAD `3a868cf`. Bộ test đạt 233/233 tại commit Task 3 và 248/248 tại HEAD. Các số dòng bên dưới tham chiếu HEAD.
+
+| Major ở Round 1 | Kết quả xác minh trên HEAD |
+|---|---|
+| 1. Whitelist Discord | Đã chặn ở orchestrator, kể cả khi bật riêng các cờ rule, startup và disk. Vẫn gửi được tín hiệu ngoài whitelist qua phương thức công khai `DiscordNotifier.dispatch_signal()`. Xem Major 1. |
+| 2. Nhãn độ tin cậy trên Dashboard | Đã đóng. Feed nhận `confidence` từ `TradeAdvice`. Test chạy JavaScript bằng Node xác nhận cả nhãn BUY mức Cao và SELL mức Trung bình. Webhook vẫn dùng text tối giản. [engine.py:8324] [test_engine.py:11957] |
+| 3. Telegram dự phòng | Đã khôi phục việc gửi rule và cảnh báo đĩa. Test xác nhận Telegram nhận một lần cho mỗi sự kiện. Kiểm tra nội dung thanh lý phát hiện một hồi quy cùng kênh. [test_engine.py:12002] Xem Major 2. |
+| 4. Độ phủ HTTP | Đã đóng các ca thiếu của Round 1. TestServer nhận BUY, SELL và `ORDER_EXPIRED` từ `INVALIDATED`. Suite còn kiểm tra hết hạn theo số nến, startup, BB/ATR, JSON chỉ có `content`, token giả được che trong trường hiển thị và DCA gửi lại sau HTTP 429. [test_engine.py:11116] [test_engine.py:11618] [test_engine.py:11814] |
 
 ## Blocker (bắt buộc sửa)
 
-Không có.
+Không phát hiện.
 
 ## Major
 
-Không còn mục mở. Replay xét lệnh đóng trước, giữ quyết định dùng vốn của BTC theo timestamp khi WTI còn chờ, rồi xét quyết định đó sau khi xử lý nến WTI cùng timestamp [engine.py:10404] [engine.py:10410] [engine.py:10602]. Giới hạn `max_ts` ngăn việc lấy trước các quyết định thuộc nến sau [engine.py:11609].
+1. [engine.py:5221] [R1] **Whitelist chưa áp dụng tại `DiscordNotifier.dispatch_signal()`.** Với whitelist và các cờ mặc định, cùng hai tín hiệu `EMA_CROSS_UP` và `LIQUIDATED` tạo 0 POST qua orchestrator nhưng tạo 2 POST khi gọi phương thức này trực tiếp trên cùng notifier. Test tại [test_engine.py:11497] thậm chí yêu cầu gửi EMA thành công ở cấu hình mặc định. Áp dụng điều kiện whitelist và cờ rule trước khi gửi HTTP tại notifier, ghi nhận kết quả bị chặn để tránh retry. Cho các test vận chuyển cần EMA bật quyền gửi một cách tường minh và thêm ca TestServer kỳ vọng 0 POST ở cấu hình mặc định.
+
+2. [engine.py:11343] [REGRESSION] **Telegram mất số tiền ký quỹ bị mất và được hoàn khi thanh lý.** Với cùng lệnh BUY BTC 1h, nhánh `_notifier=None` có `_tg` vẫn gọi Telegram đúng một lần. Ở `ce20181`, tin chứa giá thanh lý `$78.9605`, `forfeited_margin=$14.9704` và `margin_refund=$0.0000`. Ở cả hai bản sau, Telegram chỉ nhận loại sự kiện, mã, khung giờ, hướng và giá vì dùng text rút gọn của Discord tại [engine.py:4979]. Chọn formatter theo kênh để giữ các số tiền đã có trong tin Telegram. Bổ sung assertion trên chính nội dung truyền vào `TelegramDispatcher.send()`.
+
+3. [engine.py:11351] [engine.py:11441] [R1] **Bộ lọc Discord làm mất bản ghi chi tiết ở chế độ Web & Console.** Khi webhook trống, `ce20181` ghi hai dòng `[SIGNAL DETECTED]` cho EMA và thanh lý, kèm mã, khung giờ và giá. Cùng đầu vào trên HEAD, feed vẫn có cả hai sự kiện nhưng log chỉ còn tên EMA và dòng kết sổ của tracker. Giá thanh lý `78.9605` biến mất khỏi log. Ghi nhận sự kiện cục bộ trước khi lọc kênh HTTP, giữ giá và ngữ cảnh cho mỗi sự kiện. Kiểm tra đồng thời nội dung log và số POST bằng 0.
 
 ## Minor
 
-Không có.
+Không ghi nhận.
 
 ## Deferred Backlog (Không chặn APPROVED)
 
-Không có mục mới.
+Không ghi nhận.
 
 ## Đã xác minh (lệnh đã chạy, kết quả)
 
-- Đối chiếu `handoff/history/AUDIT_commodities_yahoo_r3.md` và `handoff/REPORT.md` với `git diff 4a662cc..e37ed6f -- engine.py test_engine.py`. HEAD là `e37ed6f`. Các file Python dùng để chạy test khớp HEAD.
-- Chạy riêng `TestYahooFinanceCommodities.test_m2_late_yahoo_preserves_sqlite_exits_before_entries_and_free_cash` và đọc giá trị trả về từ fixture. Sau khi tác vụ nền hoàn tất, trạng thái của cả sáu tài sản trong SQLite trùng nhau và `free_cash` của tracker bằng `25.828536250000006` trong cả bốn lần chạy. Test so sánh trạng thái và số dư cho poll tại [test_engine.py:12819] và warmup tại [test_engine.py:12900].
-- Đối chiếu DoD trong `handoff/TASK.md` với `git diff 9002f32..e37ed6f -- engine.py test_engine.py`. [R1] có cấu hình SI=F, CL=F, BZ=F, lọc và gộp nến UTC, khóa, throttle và fallback. [R2] có định tuyến Yahoo, settle 20 giây, lịch CME và reload theo nguồn TwelveData đang bật. [R3] cập nhật tab, bộ lọc, nhãn khóa XAU và giữ nhãn OIL cho lịch sử. [R4] có test HTTP giả lập, cấu hình, UI, scheduler và quyết định cho ba mã. Diff tổng không sửa schema SQLite hay `requirements.txt` và không thêm TODO hoặc placeholder triển khai.
-- Chạy trên bản sao nguồn trong thư mục tạm bằng Python 3.12.9, pytest 8.2.2 và aiohttp 3.13.3. `python -B -m pytest -p no:cacheprovider -q --tb=line` đạt **248 passed in 95.98s**. `python -B -m pytest -p no:cacheprovider test_x5dca_simulation.py -q --tb=line` đạt **13 passed in 0.07s**. Số test đạt khớp REPORT. Lần chạy này chưa xác minh riêng với aiohttp 3.9.5.
-- `git diff --check` giới hạn ở `engine.py test_engine.py` trả mã 0 trên cả hai dải commit và working tree. Lệnh không giới hạn đường dẫn trả mã 1 do khoảng trắng cuối dòng có sẵn tại [PROJECT_ARCHITECTURE.md:3] và [PROJECT_ARCHITECTURE.md:5]. Tệp này nằm ngoài cả hai diff được giao và lỗi đã được ghi nhận ở vòng 3.
+- Đã đọc `handoff/TASK.md`, `handoff/REPORT.md`, `handoff/history/AUDIT_discord_minimal_r1.md` và đối chiếu toàn bộ `git diff ce20181..99b7318 -- engine.py test_engine.py`. Đã kiểm tra lại các đường gọi Task 3 sau thay đổi `99b7318..3a868cf`. Hai file nguồn trong working tree khớp HEAD.
+- Chạy toàn bộ suite qua `pytest.main(["-q", "-p", "no:cacheprovider", "--tb=short"])` bằng `python -B` trong thư mục tạm chỉ chứa mã nguồn và test, với kết nối mạng giới hạn ở loopback. `99b7318` đạt **233 passed trong 75,54 giây**, khớp số test trong REPORT. `3a868cf` đạt **248 passed trong 97,25 giây**. Cả hai lần đều gồm `test_x5dca_simulation.py`.
+- `git diff --check ce20181..99b7318 -- engine.py test_engine.py` và `git diff --check ce20181..HEAD -- engine.py test_engine.py` đều thoát mã 0.
+- [R2] Đối chiếu điểm phát sự kiện sau khi lưu SQLite tại [engine.py:3814] và [engine.py:4024]. Các test kiểm tra rollback, khóa bốn thành phần và cutoff lịch sử đều pass. Payload từ tracker thật qua TestServer có giá DCA, `(+25% lệnh)`, TP mới và các TP còn lại khi kích hoạt SL.
+- Kiểm tra độc lập dùng TestServer loopback cho Major 1. Với Major 2 và 3, đã dùng cùng chuỗi nến tạo thanh lý trên `ce20181`, `99b7318` và `3a868cf`, thu nội dung gửi Telegram bằng hàm thay thế và thu log từ logger của engine.
