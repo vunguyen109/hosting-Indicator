@@ -13414,7 +13414,7 @@ class TestPortfolioConflictAndSlotPrecheck(unittest.TestCase):
                     db_fallback = os.path.join(tmp_dir, "r1_sql.db")
                     tr_sql = SignalOutcomeTracker(db_path=db_fallback)
                     self.assertIsNotNone(tr_sql.maybe_create_track("ETH", "4h", adv_sell, candle_ts=1000))
-                    # Same-timeframe pending blocks too (5th check in PENDING_ENTRY state)
+                    # Cross-timeframe pending blocks too (ETH 4h PENDING_ENTRY blocks ETH 1h)
                     self.assertIsNone(tr_sql.maybe_create_track("ETH", "1h", adv_sell, candle_ts=1000))
                     tr_sql._active_tracks.pop("ETH_4h", None)
                     self.assertIsNone(tr_sql.maybe_create_track("ETH", "1h", adv_sell, candle_ts=4600))
@@ -13566,7 +13566,8 @@ class TestPortfolioConflictAndSlotPrecheck(unittest.TestCase):
             self.assertEqual(rep_rows, [("4h", "SELL")])
 
     def test_r4_defensive_open_position_rejection_never_emits_order_expired_while_natural_expiry_does(self):
-        """[R4] Defensive sim.open_position() rejection closes EXPIRED without ORDER_EXPIRED Discord alert; natural expiry/INVALIDATED still emit."""
+        """[R4][R5] Defensive sim.open_position() rejection closes EXPIRED without ORDER_EXPIRED Discord alert via both tracker & _execute_pass3b_entry; natural expiry/INVALIDATED still emit."""
+        import sqlite3
         from aiohttp import web
         from aiohttp.test_utils import TestServer
         from engine import DiscordNotifier, make_advice
@@ -13585,33 +13586,71 @@ class TestPortfolioConflictAndSlotPrecheck(unittest.TestCase):
             notifier = DiscordNotifier(f"http://{server.host}:{server.port}/api/webhooks/777/r4_exp_tok", allow_loopback_for_test=True)
             try:
                 with tempfile.TemporaryDirectory() as tmp_dir:
-                    orch = IndicatorOrchestrator(tracker_db_path=os.path.join(tmp_dir, "r4_exp.db"))
+                    # Case A1: Tracker-level verification (consume_lifecycle_events == [])
+                    tr_unit = SignalOutcomeTracker(db_path=os.path.join(tmp_dir, "r4_unit.db"))
+                    adv_eth = make_advice("SELL", "Cao", entry_price=1660.0)
+                    tr_unit.maybe_create_track("ETH", "4h", adv_eth, candle_ts=1000)
+                    tr_unit.process_closed_candle("ETH", "4h", Candle(ts=15400, open=1660.0, high=1662.0, low=1658.0, close=1660.0))
+                    tr_unit.consume_lifecycle_events()
+
+                    _seed_legacy_pending_track(tr_unit, "ETH", "1h", adv_eth, candle_ts=15400)
+                    res_unit = tr_unit.process_closed_candle("ETH", "1h", Candle(ts=19000, open=1660.0, high=1661.0, low=1659.0, close=1660.0))
+                    self.assertEqual(res_unit.status, TrackStatus.EXPIRED.value)
+                    self.assertIn("REJECTED_CONCURRENT_SAME_ASSET", res_unit.result_note)
+                    self.assertEqual(tr_unit.consume_lifecycle_events(), [])
+
+                    # Case A2: Live Orchestrator dispatch path (_execute_pass3b_entry -> _dispatch_tracker_lifecycle_events -> TestServer)
+                    live_db = os.path.join(tmp_dir, "r4_live.db")
+                    orch = IndicatorOrchestrator(tracker_db_path=live_db)
                     orch._notifier = notifier
                     tr = orch.outcome_tracker
+                    orch._startup_history_cutoff_ts[("ETH", "1h")] = 0
+                    orch._startup_history_cutoff_ts[("XAU", "1h")] = 0
+                    orch._startup_history_cutoff_ts[("SOL", "1h")] = 0
 
-                    # Case A: Defensive rejection on pre-seeded ETH 1h SELL when ETH 4h SELL is OPEN -> 0 Discord alerts
-                    adv_eth = make_advice("SELL", "Cao", entry_price=1660.0)
                     tr.maybe_create_track("ETH", "4h", adv_eth, candle_ts=1000)
                     tr.process_closed_candle("ETH", "4h", Candle(ts=15400, open=1660.0, high=1662.0, low=1658.0, close=1660.0))
                     tr.consume_lifecycle_events()
 
                     _seed_legacy_pending_track(tr, "ETH", "1h", adv_eth, candle_ts=15400)
-                    res_rej = tr.process_closed_candle("ETH", "1h", Candle(ts=19000, open=1660.0, high=1661.0, low=1659.0, close=1660.0))
-                    self.assertEqual(res_rej.status, TrackStatus.EXPIRED.value)
-                    self.assertIn("REJECTED_CONCURRENT_SAME_ASSET", res_rej.result_note)
-                    self.assertEqual(tr.consume_lifecycle_events(), [])
+                    self.assertTrue(
+                        orch._execute_pass3b_entry(
+                            "ETH", "1h",
+                            Candle(ts=19000, open=1660.0, high=1661.0, low=1659.0, close=1660.0),
+                            adv_next=None,
+                            ts_step=19000,
+                        )
+                    )
                     await asyncio.gather(*list(orch._active_dispatch_tasks))
+                    conn = sqlite3.connect(live_db)
+                    try:
+                        eth_1h_row = conn.execute(
+                            "SELECT status, result_note FROM signal_tracks WHERE asset='ETH' AND timeframe='1h'"
+                        ).fetchone()
+                    finally:
+                        conn.close()
+                    self.assertIsNotNone(eth_1h_row)
+                    self.assertEqual(eth_1h_row[0], TrackStatus.EXPIRED.value)
+                    self.assertIn("REJECTED_CONCURRENT_SAME_ASSET", eth_1h_row[1])
                     self.assertEqual(len(received), 0)
 
-                    # Case B: Natural 5-bar timeout on XAU & INVALIDATED on SOL -> BOTH emit ORDER_EXPIRED
+                    # Case B: Positive controls via _execute_pass3b_entry on same notifier -> natural 5-bar timeout & INVALIDATED both emit ORDER_EXPIRED
                     adv_xau_lim = TradeAdvice(
                         action="BUY", confidence="Cao", confidence_score=4,
                         entry_type="wait_pullback", entry_zone=2500.0, take_profit_1=2550.0,
                     )
                     tr.maybe_create_track("XAU", "1h", adv_xau_lim, candle_ts=1000)
-                    for i in range(1, 6):
+                    for i in range(1, 5):
                         tr.process_closed_candle("XAU", "1h", Candle(ts=1000 + i * 3600, open=2600.0, high=2610.0, low=2590.0, close=2600.0))
-                    orch._dispatch_live_tracker_events()
+                        tr.consume_lifecycle_events()
+                    self.assertTrue(
+                        orch._execute_pass3b_entry(
+                            "XAU", "1h",
+                            Candle(ts=1000 + 5 * 3600, open=2600.0, high=2610.0, low=2590.0, close=2600.0),
+                            adv_next=None,
+                            ts_step=1000 + 5 * 3600,
+                        )
+                    )
                     await asyncio.gather(*list(orch._active_dispatch_tasks))
 
                     adv_sol_lim = TradeAdvice(
@@ -13624,8 +13663,14 @@ class TestPortfolioConflictAndSlotPrecheck(unittest.TestCase):
                         entry_type="wait_pullback", entry_zone=150.0, take_profit_1=155.0,
                         validity={"status": AdviceValidityStatus.INVALIDATED.value},
                     )
-                    tr.process_closed_candle("SOL", "1h", Candle(ts=4600, open=160.0, high=162.0, low=158.0, close=160.0), latest_advice=adv_sol_inv)
-                    orch._dispatch_live_tracker_events()
+                    self.assertTrue(
+                        orch._execute_pass3b_entry(
+                            "SOL", "1h",
+                            Candle(ts=4600, open=160.0, high=162.0, low=158.0, close=160.0),
+                            adv_next=adv_sol_inv,
+                            ts_step=4600,
+                        )
+                    )
                     await asyncio.gather(*list(orch._active_dispatch_tasks))
 
                     self.assertEqual(len(received), 2)
@@ -13636,6 +13681,253 @@ class TestPortfolioConflictAndSlotPrecheck(unittest.TestCase):
                 await server.close()
 
         asyncio.run(_run())
+
+    def test_r3_round2_major1_closed_4h_track_poll_restart_parity(self):
+        """[REGRESSION] Closed 4h track at 12:00 with 0 prior 1h tracks produces identical SQLite rows (only 4h SELL @ 16:00) on poll vs restart."""
+        import copy as _copy
+        import sqlite3
+        from engine import make_advice
+
+        t_1200 = 1795435200  # 12:00 UTC
+        t_1300 = t_1200 + 3600
+        t_1400 = t_1200 + 2 * 3600
+        t_1500 = t_1200 + 3 * 3600
+        t_1600 = t_1200 + 4 * 3600  # 16:00 UTC (shared 4h + 1h close)
+
+        bars_4h = [
+            Candle(ts=t_1200 - i * 14400, open=1700.0, high=1702.0, low=1698.0, close=1700.0)
+            for i in range(60, 0, -1)
+        ] + [
+            Candle(ts=t_1200, open=1700.0, high=1702.0, low=1650.0, close=1660.0),
+            Candle(ts=t_1600, open=1660.0, high=1662.0, low=1658.0, close=1659.0),
+        ]
+        bars_1h = [
+            Candle(ts=t_1200 - i * 3600, open=1700.0, high=1702.0, low=1698.0, close=1700.0)
+            for i in range(60, 0, -1)
+        ] + [
+            Candle(ts=t_1200, open=1700.0, high=1702.0, low=1698.0, close=1700.0),
+            Candle(ts=t_1300, open=1700.0, high=1701.0, low=1690.0, close=1692.0),
+            Candle(ts=t_1400, open=1692.0, high=1695.0, low=1688.0, close=1690.0),
+            Candle(ts=t_1500, open=1690.0, high=1692.0, low=1685.0, close=1688.0),
+            Candle(ts=t_1600, open=1688.0, high=1690.0, low=1655.0, close=1659.0),
+        ]
+
+        def _run_mode(mode: str):
+            async def _inner():
+                orig_assets = _copy.deepcopy(CONFIG["assets"])
+                orig_sleep = asyncio.sleep
+                try:
+                    with tempfile.TemporaryDirectory() as tmp_dir:
+                        db_path = os.path.join(tmp_dir, f"r2_m1_{mode}.db")
+                        tr = SignalOutcomeTracker(db_path=db_path)
+                        # Seed 1 closed 4h track closing at 12:00 UTC, and 0 tracks on 1h
+                        tr.maybe_create_track("ETH", "4h", make_advice("SELL", "Cao", entry_price=1700.0), candle_ts=t_1200 - 2 * 14400)
+                        tr.process_closed_candle("ETH", "4h", Candle(ts=t_1200 - 14400, open=1700.0, high=1701.0, low=1699.0, close=1700.0))
+                        tr.process_closed_candle("ETH", "4h", Candle(ts=t_1200, open=1700.0, high=1702.0, low=1650.0, close=1660.0))
+                        self.assertEqual(len(tr._active_tracks), 0)
+
+                        async def _no_sleep(*_a, **_kw):
+                            return None
+
+                        asyncio.sleep = _no_sleep
+                        CONFIG["assets"] = {
+                            "ETH": {**orig_assets["ETH"], "enabled": True, "timeframes": ["1h", "4h"]},
+                        }
+                        orch = IndicatorOrchestrator(outcome_tracker=tr)
+
+                        async def _mock_fetch(asset, cfg, tf, limit=5, observed_at_utc=None, start_ts_utc=None):
+                            src = bars_4h if tf == "4h" else bars_1h
+                            return [c for c in src if start_ts_utc is None or int(c.ts) >= int(start_ts_utc)]
+
+                        def _mock_advice(asset, tf, ind, decision_ts_utc=None):
+                            ts_d = int(decision_ts_utc or 0)
+                            if tf == "1h" and ts_d in (t_1300, t_1600):
+                                return make_advice("SELL", "Cao", entry_price=1690.0 if ts_d == t_1300 else 1659.0)
+                            if tf == "4h" and ts_d == t_1600:
+                                return make_advice("SELL", "Cao", entry_price=1659.0)
+                            return TradeAdvice(action="WAIT", confidence="Thấp", confidence_score=1)
+
+                        orch._fetch = _mock_fetch
+                        orch._effective_observed_ts = lambda cfg, now_ts=None: t_1600 + 30
+                        orch._rules.evaluate = lambda *a, **kw: []
+                        orch._compute_advice_for_asset = _mock_advice
+
+                        if mode == "restart":
+                            await orch._init_buffers()
+                        else:
+                            await orch._process_portfolio_close({"ETH": ["1h", "4h"]}, target_close_ts=t_1600)
+
+                        conn = sqlite3.connect(db_path)
+                        try:
+                            rows = conn.execute(
+                                "SELECT timeframe, signal_candle_ts, direction, status FROM signal_tracks WHERE asset='ETH' ORDER BY signal_candle_ts ASC, timeframe ASC"
+                            ).fetchall()
+                        finally:
+                            conn.close()
+                        return rows
+                finally:
+                    asyncio.sleep = orig_sleep
+                    CONFIG["assets"] = orig_assets
+
+            return asyncio.run(_inner())
+
+        rows_poll = _run_mode("poll")
+        rows_restart = _run_mode("restart")
+        self.assertEqual(rows_poll, rows_restart)
+        self.assertEqual(rows_poll, [
+            ("4h", t_1200 - 2 * 14400, "SELL", TrackStatus.CLOSED_TP3.value),
+            ("4h", t_1600, "SELL", TrackStatus.PENDING_ENTRY.value),
+        ])
+
+    def test_r3_round2_major2_4h_insert_db_error_defers_1h_and_recovers_4h_on_retry(self):
+        """[R3] Transient SQLite INSERT error on 4h holds same-asset same-direction 1h across live poll, replay, and deferred flush, recovering 4h on retry."""
+        import copy as _copy
+        import sqlite3
+        from engine import make_advice
+
+        t_1600 = 1795449600  # 16:00 UTC
+        t_1700 = t_1600 + 3600
+
+        def _make_one_shot_fail_tracker(db_path: str) -> tuple[SignalOutcomeTracker, dict]:
+            tr = SignalOutcomeTracker(db_path=db_path)
+            fail_state = {"fail_next_4h": True}
+            orig_save_status = tr._save_track_status
+
+            def _wrapped_save(track, insert_or_ignore=False):
+                if fail_state["fail_next_4h"] and track.asset == "ETH" and track.timeframe == "4h":
+                    fail_state["fail_next_4h"] = False
+                    return "error"
+                return orig_save_status(track, insert_or_ignore=insert_or_ignore)
+
+            tr._save_track_status = _wrapped_save
+            return tr, fail_state
+
+        def _seed_eth_bufs(orch: IndicatorOrchestrator, up_to_ts: int):
+            h1 = [Candle(ts=up_to_ts - (60 - i) * 3600, open=1700.0, high=1702.0, low=1698.0, close=1700.0) for i in range(60)]
+            h4 = [Candle(ts=up_to_ts - (60 - i) * 14400, open=1700.0, high=1702.0, low=1698.0, close=1700.0) for i in range(60)]
+            orch._bufs["ETH"] = {"1h": CircularBuffer(300, "ETH", "1h"), "4h": CircularBuffer(300, "ETH", "4h")}
+            for c in h1:
+                orch._bufs["ETH"]["1h"].push(c)
+            for c in h4:
+                orch._bufs["ETH"]["4h"].push(c)
+            return h1, h4
+
+        # (a) Live _process_portfolio_close
+        async def _run_live():
+            orig_assets = _copy.deepcopy(CONFIG["assets"])
+            try:
+                with tempfile.TemporaryDirectory() as tmp_dir:
+                    db_path = os.path.join(tmp_dir, "m2_live.db")
+                    tr, _ = _make_one_shot_fail_tracker(db_path)
+                    orch = IndicatorOrchestrator(outcome_tracker=tr)
+                    CONFIG["assets"] = {"ETH": {**orig_assets["ETH"], "enabled": True, "timeframes": ["1h", "4h"]}}
+                    _seed_eth_bufs(orch, t_1600)
+                    orch._last_processed_close_ts[("ETH", "1h")] = t_1600 - 3600
+                    orch._last_processed_close_ts[("ETH", "4h")] = t_1600 - 14400
+                    orch._rules.evaluate = lambda *a, **kw: []
+                    orch._compute_advice_for_asset = lambda asset, tf, ind, decision_ts_utc=None: make_advice("SELL", "Cao", entry_price=1699.0)
+
+                    b1_16 = Candle(ts=t_1600, open=1700.0, high=1702.0, low=1698.0, close=1699.0)
+                    b4_16 = Candle(ts=t_1600, open=1700.0, high=1702.0, low=1698.0, close=1699.0)
+                    b1_17 = Candle(ts=t_1700, open=1699.0, high=1700.0, low=1697.0, close=1698.0)
+
+                    async def _fetch_p1(asset, cfg, tf, limit=5, observed_at_utc=None, start_ts_utc=None):
+                        return [b1_16] if tf == "1h" else [b4_16]
+
+                    orch._fetch = _fetch_p1
+                    orch._effective_observed_ts = lambda cfg, now_ts=None: t_1600 + 30
+                    await orch._process_portfolio_close({"ETH": ["1h", "4h"]}, target_close_ts=t_1600)
+
+                    # After 1-shot 4h write failure: 0 rows in DB, both 4h and 1h parked
+                    conn = sqlite3.connect(db_path)
+                    try:
+                        rows1 = conn.execute("SELECT timeframe, direction FROM signal_tracks").fetchall()
+                    finally:
+                        conn.close()
+                    self.assertEqual(rows1, [])
+                    self.assertIn(("ETH", "4h"), orch._pending_advice_inserts)
+                    self.assertIn(("ETH", "1h"), orch._pending_advice_inserts)
+
+                    # Poll 2: ONLY 1h closes at 17:00 -> setup flush MUST still retry 4h first and persist ONLY 4h
+                    async def _fetch_p2(asset, cfg, tf, limit=5, observed_at_utc=None, start_ts_utc=None):
+                        return [b1_16, b1_17] if tf == "1h" else [b4_16]
+
+                    orch._fetch = _fetch_p2
+                    orch._effective_observed_ts = lambda cfg, now_ts=None: t_1700 + 30
+                    await orch._process_portfolio_close({"ETH": ["1h"]}, target_close_ts=t_1700)
+
+                    conn2 = sqlite3.connect(db_path)
+                    try:
+                        rows2 = conn2.execute("SELECT timeframe, signal_candle_ts, direction FROM signal_tracks").fetchall()
+                    finally:
+                        conn2.close()
+                    self.assertEqual(rows2, [("4h", t_1600, "SELL")])
+                    self.assertEqual(orch._pending_advice_inserts, {})
+            finally:
+                CONFIG["assets"] = orig_assets
+
+        asyncio.run(_run_live())
+
+        # (b) Replay _replay_synced_and_backfill_portfolio
+        with tempfile.TemporaryDirectory() as tmp_rep:
+            db_rep = os.path.join(tmp_rep, "m2_rep.db")
+            tr_rep, _ = _make_one_shot_fail_tracker(db_rep)
+            orch_rep = IndicatorOrchestrator(outcome_tracker=tr_rep)
+            h1, h4 = _seed_eth_bufs(orch_rep, t_1600)
+            b1_16 = Candle(ts=t_1600, open=1700.0, high=1702.0, low=1698.0, close=1699.0)
+            b4_16 = Candle(ts=t_1600, open=1700.0, high=1702.0, low=1698.0, close=1699.0)
+            orch_rep._rules.evaluate = lambda *a, **kw: []
+            orch_rep._compute_advice_for_asset = lambda asset, tf, ind, decision_ts_utc=None: make_advice("SELL", "Cao", entry_price=1699.0)
+            orch_rep._replay_synced_and_backfill_asset(
+                "ETH", ["1h", "4h"],
+                {"1h": h1 + [b1_16], "4h": h4 + [b4_16]},
+                {"1h": h1 + [b1_16], "4h": h4 + [b4_16]},
+                {"1h": t_1600 - 3600, "4h": t_1600 - 14400},
+            )
+            conn_r1 = sqlite3.connect(db_rep)
+            try:
+                self.assertEqual(conn_r1.execute("SELECT timeframe FROM signal_tracks").fetchall(), [])
+            finally:
+                conn_r1.close()
+            # Subsequent flush recovers ONLY 4h
+            orch_rep._flush_pending_advice_inserts_for_asset("ETH", {"1h", "4h"}, set(), set(), dispatch_live=False)
+            conn_r2 = sqlite3.connect(db_rep)
+            try:
+                self.assertEqual(conn_r2.execute("SELECT timeframe, signal_candle_ts, direction FROM signal_tracks").fetchall(), [("4h", t_1600, "SELL")])
+            finally:
+                conn_r2.close()
+            self.assertEqual(orch_rep._pending_advice_inserts, {})
+
+        # (c) Deferred capital entries flush (_flush_deferred_capital_entries)
+        orig_assets = _copy.deepcopy(CONFIG["assets"])
+        try:
+            with tempfile.TemporaryDirectory() as tmp_def:
+                db_def = os.path.join(tmp_def, "m2_def.db")
+                tr_def, _ = _make_one_shot_fail_tracker(db_def)
+                orch_def = IndicatorOrchestrator(outcome_tracker=tr_def)
+                CONFIG["assets"] = {"ETH": {**orig_assets["ETH"], "enabled": True, "timeframes": ["1h", "4h"]}}
+                b1_16 = Candle(ts=t_1600, open=1700.0, high=1702.0, low=1698.0, close=1699.0)
+                b4_16 = Candle(ts=t_1600, open=1700.0, high=1702.0, low=1698.0, close=1699.0)
+                adv_s = make_advice("SELL", "Cao", entry_price=1699.0)
+                orch_def._deferred_capital_entries_by_ts[t_1600] = [
+                    ("ETH", "1h", b1_16, adv_s),
+                    ("ETH", "4h", b4_16, adv_s),
+                ]
+                orch_def._flush_deferred_capital_entries(max_ts=t_1600)
+                conn_d1 = sqlite3.connect(db_def)
+                try:
+                    self.assertEqual(conn_d1.execute("SELECT timeframe FROM signal_tracks").fetchall(), [])
+                finally:
+                    conn_d1.close()
+                orch_def._flush_pending_advice_inserts_for_asset("ETH", {"1h", "4h"}, set(), set(), dispatch_live=True)
+                conn_d2 = sqlite3.connect(db_def)
+                try:
+                    self.assertEqual(conn_d2.execute("SELECT timeframe, signal_candle_ts, direction FROM signal_tracks").fetchall(), [("4h", t_1600, "SELL")])
+                finally:
+                    conn_d2.close()
+                self.assertEqual(orch_def._pending_advice_inserts, {})
+        finally:
+            CONFIG["assets"] = orig_assets
 
 
 if __name__ == "__main__":

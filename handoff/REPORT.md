@@ -1,42 +1,38 @@
-# REPORT (Executor) — Chặn Xung Đột Đa Khung & Pre-Check Danh Mục (`REJECTED_CONCURRENT_SAME_ASSET`) — Round 1
+# REPORT (Executor) — Chặn Xung Đột Đa Khung & Pre-Check Danh Mục (`REJECTED_CONCURRENT_SAME_ASSET`) — Round 2
 
-## Đã làm
-- **`[R1]` Chặn xung đột đa khung cùng `(asset, direction)` tại cổng Tracker (`engine.py`)**:
-  - Định nghĩa `_ACTIVE_TRACK_STATUSES = ("pending_entry", "open", "partial_tp1", "partial_tp2")` và helper Single Source of Truth `SignalOutcomeTracker._check_portfolio_eligibility(asset, timeframe, direction)`.
-  - Gọi helper từ `should_create_track()`: chặn tạo track mới nếu cùng `(asset, direction)` đã có bất kỳ track nào thuộc `_ACTIVE_TRACK_STATUSES` trên bất kỳ khung giờ nào (`REJECTED_CONCURRENT_SAME_ASSET`). Trường hợp ngược chiều vẫn được phép nếu thỏa `[R2]`.
-  - Bổ sung truy vấn phòng thủ trực tiếp trên SQLite (`WHERE asset = ? AND direction = ? AND status IN (...) LIMIT 1`) bên trong `maybe_create_track()` để chặn ngay cả khi cache `_active_tracks` chưa đồng bộ.
-- **`[R2]` Pre-check giới hạn slot (`MAX_ACTIVE_POSITIONS`) & vốn (`free_cash`) (`engine.py`)**:
-  - Bên trong `_check_portfolio_eligibility()`: tính `reserved_slots` gồm cả vị thế đang mở lẫn `PENDING_ENTRY`, từ chối khi `reserved_slots >= MAX_ACTIVE_POSITIONS` (`REJECTED_SLOT_LIMIT`).
-  - Tính `req_cash = fixed_margin + fixed_margin * LEVERAGE * TAKER_FEE`, kiểm tra `float(self.free_cash) - pending_cnt * req_cash < req_cash` (`REJECTED_INSUFFICIENT_FUNDS`).
-- **`[R3]` Ưu tiên khung `4h` trước `1h` tại các mốc đóng chung (`engine.py`)**:
-  - Giữ nguyên hoàn toàn `TIMEFRAME_ORDER = {"1h": 1, "4h": 2}` cho `ConfluenceDecisionEngine._get_relative_tf_label()`.
-  - Bổ sung `TRACKER_TF_PRIORITY = {"4h": 1, "1h": 2}` và `_tracker_tf_rank(tf)` dùng đồng nhất tại mọi vòng lặp portfolio/replay/deferred: `_replay_synced_and_backfill_portfolio()` (sắp xếp `ordered_asset_tfs`, `sync_items`, `ordered_tracker_items`), `_flush_deferred_capital_entries()`, `_process_portfolio_close()` (sắp xếp `due_tfs`, `step_items_sorted`, `unsynced_live`).
-  - Đồng bộ nhánh `tail_only` trong `_replay_synced_and_backfill_portfolio()` bằng `peer_cutoff = min(non_tail_starts)` (khi `not has_empty_peer`) để khớp chính xác với `boot_cutoff` của `_process_portfolio_close()` giữa các chế độ `restart`/`reload` và `poll`/`recovery`.
-- **`[R4]` Không bắn Discord `ORDER_EXPIRED` khi lớp phòng thủ `sim.open_position()` từ chối (`engine.py`)**:
-  - Giữ nguyên `sim.open_position()` trong `process_closed_candle()` làm defense-in-depth. Khi `pos is None`, vẫn đóng track `EXPIRED` với note `Từ chối mở vị thế khi khớp Entry ({reason_code}).` nhưng gán `self._last_lifecycle_events = []` và gọi `_commit_or_rollback(finish=True, persist_free_cash=False)` thay vì `_commit_pending_expired()`.
-  - Bảo toàn nguyên vẹn `ORDER_EXPIRED` cho lệnh chờ hết hạn 5 nến hoặc bị `INVALIDATED`.
-- **`[R5]` Cập nhật test hồi quy & bổ sung suite mới (`test_engine.py`)**:
-  - Thêm `_seed_legacy_pending_track()` phục vụ các test mô phỏng track pending tồn đọng trước khi áp gate mới hoặc test thứ tự Pass 3a trước Pass 3b.
-  - Cập nhật các cụm test cũ bị tác động trực tiếp (`TestRound29`, `TestRound30` Sub-case B, `TestRound31` dùng truy vấn đa khung `WHERE asset='XAU'`; `test_r6_2`, `test_r6_10`, `test_r6_14`, `_run_shared_close`, `_run_unsynced_vs_sync` và hai ca late-Yahoo kiểm chứng cổng chặn `[R1]`/`[R2]` + tiếp tục verify Pass 3a/3b parity qua `_seed_legacy_pending_track()`).
-  - Bổ sung `TestPortfolioConflictAndSlotPrecheck` với 4 test toàn diện (`test_r1_*`, `test_r2_*`, `test_r3_*`, `test_r4_*`) bao gồm `TestServer` mock HTTP thật.
+## Đã làm (Khắc phục toàn bộ 3 Major + 1 Minor từ Audit Round 1 `0b50219`)
+- **Major 1 (`[engine.py:10360-10465]` `[REGRESSION]` — `tail_only` `peer_cutoff` parity trong `_replay_synced_and_backfill_portfolio`)**:
+  - Giữ `replay_bars` bao gồm nến checkpoint `replay_after` (`inclusive=True`) cho chính stream đã có track đóng trong DB.
+  - Tính riêng `peer_start_ts` theo cùng quy tắc bootstrap của poll: khi `inclusive=True`, chỉ lấy `int(after_bars[0].ts)` với `after_bars = [c for c in replay_bars if int(c.ts) > replay_after]`; với các stream non-tail khác lấy `int(replay_bars[0].ts)`. Nhờ vậy `peer_cutoff = min(non_tail_starts)` không bao giờ kéo khung chưa có track quay ngược vào nến trước checkpoint (ví dụ 12:00 / 13:00 UTC) gây lệch giữa restart và poll.
+- **Major 2 (`[engine.py:11758-11819, 10360, 10644, 12174]` `[R3]` — Higher-TF pending-insert guard khi ghi `4h` lỗi)**:
+  - Thêm cặp helper Single Source of Truth trên `IndicatorOrchestrator`:
+    - `_is_blocked_by_higher_tf_pending_insert(asset, tf, direction, candle_ts)`: trả `True` nếu `_pending_advice_inserts` đang giữ một advice khung ưu tiên cao hơn (`_tracker_tf_rank(p_tf) < _tracker_tf_rank(tf)`) cùng `asset`, cùng `direction` và `p_ts <= candle_ts`.
+    - `_flush_pending_advice_inserts_for_asset(asset, enabled_tfs, halt_set, db_halt_set, dispatch_live)`: duyệt toàn bộ `_pending_advice_inserts` của `asset` theo thứ tự `_tracker_tf_rank` (`4h` trước `1h`), giữ `1h` ở trạng thái halted/parked nếu `4h` vẫn đang chờ hoặc tiếp tục lỗi, và dọn sạch khỏi hàng đợi khi `4h` tạo thành công (`1h` lúc này bị `[R1]` skip sạch với `_stream_create_status != "error"`).
+  - Gắn đồng bộ trên **cả 3 luồng**: live (`_process_portfolio_close` + `_execute_pass3b_entry`), replay (`_replay_synced_and_backfill_portfolio`), và deferred flush (`_flush_deferred_capital_entries` gọi `_execute_pass3b_entry`).
+- **Major 3 (`[test_engine.py]` `[R5]` — Test `REJECTED_*` đi qua luồng Orchestrator live `_execute_pass3b_entry` + `TestServer`)**:
+  - Giữ nguyên kiểm tra cấp tracker (`consume_lifecycle_events() == []`), đồng thời chạy riêng fixture Orchestrator qua `_execute_pass3b_entry()` với `TestServer` thật, kiểm tra SQLite lưu `expired` + `REJECTED_CONCURRENT_SAME_ASSET`, `0` HTTP POST, cùng hai ca đối chứng dương timeout 5 nến (`XAU 1h`) và `INVALIDATED` (`SOL 1h`) cho ra đủ `2` HTTP POST `ORDER_EXPIRED`.
+- **Minor (`[test_engine.py:13417]` `[R5]`)**:
+  - Sửa comment `"Same-timeframe pending blocks too"` thành `"Cross-timeframe pending blocks too"`.
+- **Bổ sung test hồi quy Round 2 (`[test_engine.py]`)**:
+  - `test_r3_round2_major1_closed_4h_track_poll_restart_parity`: tái hiện đúng DB 1 track `4h` đóng lúc `12:00 UTC` + `0` track `1h`, đối chứng SQLite giữa `poll` và `restart` trùng khớp tuyệt đối (chỉ tạo `4h SELL` lúc `16:00 UTC`, không phát sinh `1h` lúc `13:00 UTC`).
+  - `test_r3_round2_major2_4h_insert_db_error_defers_1h_and_recovers_4h_on_retry`: kiểm chứng lỗi ghi SQLite 1 lần của `4h` trên cả 3 nhánh live poll (kể cả poll kế tiếp chỉ có `1h` due), replay và `_flush_deferred_capital_entries` đều hoãn `1h` và phục hồi duy nhất `4h` khi DB ghi lại được.
 
 ## Kiểm tra đồng bộ & hồi quy (Peer-Path Check)
-- Rà soát toàn bộ điểm gọi `TIMEFRAME_ORDER` trong `engine.py`: chỉ còn định nghĩa ở `CONFIG`/`TIMEFRAME_ORDER` và `ConfluenceDecisionEngine._get_relative_tf_label()`; tất cả luồng phân bổ portfolio/replay/deferred/unsynced đều dùng `_tracker_tf_rank`.
-- Rà soát cả hai đường chạy `_init_buffers()`/`reload_asset_buffers()` (`_replay_synced_and_backfill_portfolio`) và live poll (`_process_portfolio_close`) đạt kết quả khớp nhau qua `TestRound29`, `TestRound30`, `TestRound31` và `TestPortfolioConflictAndSlotPrecheck.test_r3_*`.
-- Đã pass Pre-Audit Gate trước khi commit (`255 passed` toàn suite, `13 passed` simulation, `git diff --check` thoát mã `0`).
+- Cả 3 luồng Pass 3b (`_process_portfolio_close`, `_replay_synced_and_backfill_portfolio`, `_flush_deferred_capital_entries`) dùng chung `_is_blocked_by_higher_tf_pending_insert` và `_flush_pending_advice_inserts_for_asset` — không còn đoạn retry `_pending_advice_inserts` trùng lặp bên trong vòng lặp per-TF.
+- Đã pass Pre-Audit Gate (`py_compile`, `pytest -q`, `test_x5dca_simulation.py`, `git diff --check`) với 0 lỗi trước khi nộp.
 
 ## File đã thay đổi
-- `engine.py`: Thêm `TRACKER_TF_PRIORITY`, `_tracker_tf_rank`, `_check_portfolio_eligibility`, DB defense-in-depth trong `maybe_create_track`, tắt `ORDER_EXPIRED` khi `open_position() -> None`, cập nhật `_tracker_tf_rank` và đồng bộ `peer_cutoff` cho `tail_only`.
-- `test_engine.py`: Thêm `_seed_legacy_pending_track`, cập nhật các test cũ chịu tác động trực tiếp từ `[R1]`–`[R3]` và bổ sung `TestPortfolioConflictAndSlotPrecheck`.
+- `engine.py`: Đồng bộ `peer_start_ts` cho `tail_only`, thêm `_is_blocked_by_higher_tf_pending_insert`, `_flush_pending_advice_inserts_for_asset` và áp dụng đồng bộ trên live/replay/deferred flush.
+- `test_engine.py`: Cập nhật `test_r4_*` qua `_execute_pass3b_entry` + `TestServer`, sửa comment Minor ở `test_r1`, và thêm `test_r3_round2_major1_*`, `test_r3_round2_major2_*`.
 
 ## Cách kiểm tra / lệnh đã chạy và kết quả
 - `python -m py_compile engine.py test_engine.py` -> thoát mã `0`.
-- `python -m pytest -q` -> **255 passed in 87.30s (0:01:27)** (242 test từ `test_engine.py` + 13 test từ `test_x5dca_simulation.py`).
-- `python -m pytest test_x5dca_simulation.py -q` -> **13 passed in 0.04s**.
+- `python -m pytest -q` -> **257 passed in 84.66s (0:01:24)** (244 test từ `test_engine.py` + 13 test từ `test_x5dca_simulation.py`).
+- `python -m pytest test_x5dca_simulation.py -q` -> **13 passed in 0.03s**.
 - `git diff --check -- engine.py test_engine.py` -> thoát mã `0`.
 
 ## Chưa làm / hạn chế / chưa test
-- Không có. Không chỉnh sửa `x5dca_simulation.py`, schema SQLite hay dữ liệu lịch sử DB cũ trên server theo đúng `Non-Goals`.
+- Không có.
 
 ## Câu hỏi cho người giám sát
 - Không có.

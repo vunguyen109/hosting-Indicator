@@ -10357,27 +10357,28 @@ class IndicatorOrchestrator:
             db_halted_tfs_by_asset[asset] = set()
             pending_cps_by_asset[asset] = {}
 
-            per_tf_stage: dict[str, tuple[Optional[CircularBuffer], list[Candle], list[Candle], bool]] = {}
+            if self.outcome_tracker:
+                self._flush_pending_advice_inserts_for_asset(
+                    asset,
+                    enabled_tfs,
+                    halted_tfs_by_asset[asset],
+                    db_halted_tfs_by_asset[asset],
+                    dispatch_live=False,
+                )
+
+            per_tf_stage: dict[str, tuple[Optional[CircularBuffer], list[Candle], list[Candle], bool, Optional[int]]] = {}
             ordered_asset_tfs = sorted(asset_tfs, key=_tracker_tf_rank)
             for tf in ordered_asset_tfs:
                 orig_buf = orig_bufs.get(tf)
                 synced_bars = synced_staged.get(tf, [])
                 if not synced_bars:
-                    if tf in enabled_tfs:
+                    if tf in enabled_tfs and tf not in db_halted_tfs_by_asset[asset]:
                         for uc in raw_staged.get(tf, []):
                             unsynced_by_ts.setdefault(int(uc.ts), []).append((asset, tf, uc))
                     continue
 
-                if self.outcome_tracker and tf in enabled_tfs:
-                    pending_adv = self._pending_advice_inserts.get((asset, tf))
-                    if pending_adv is not None:
-                        p_ts, p_adv = pending_adv
-                        self.outcome_tracker.maybe_create_track(asset, tf, p_adv, candle_ts=p_ts)
-                        if self.outcome_tracker._stream_create_status.get((asset, tf)) == "error":
-                            halted_tfs_by_asset[asset].add(tf)
-                            db_halted_tfs_by_asset[asset].add(tf)
-                            continue
-                        self._pending_advice_inserts.pop((asset, tf), None)
+                if tf in db_halted_tfs_by_asset[asset]:
+                    continue
 
                 prev_cp = int(prev_cps.get(tf, 0))
                 active_tr = self.outcome_tracker._active_tracks.get(f"{asset}_{tf}") if self.outcome_tracker else None
@@ -10409,8 +10410,10 @@ class IndicatorOrchestrator:
                     orig_latest_ts = int(orig_buf.latest.ts) if (orig_buf and orig_buf.latest) else 0
                     synced_last_ts = int(synced_bars[-1].ts)
                     replay_bars = synced_bars[-1:] if synced_last_ts >= orig_latest_ts else []
+                    peer_start_ts: Optional[int] = None
                 elif has_empty_peer:
                     replay_bars = []
+                    peer_start_ts = None
                     if prev_cp == 0 and replay_after > 0:
                         self._last_processed_close_ts[(asset, tf)] = min(
                             int(orig_buf.latest.ts) if (orig_buf and orig_buf.latest) else int(replay_after),
@@ -10418,8 +10421,11 @@ class IndicatorOrchestrator:
                         )
                 elif inclusive:
                     replay_bars = [c for c in synced_bars if int(c.ts) >= replay_after]
+                    after_bars = [c for c in replay_bars if int(c.ts) > replay_after]
+                    peer_start_ts = int(after_bars[0].ts) if after_bars else None
                 else:
                     replay_bars = [c for c in synced_bars if int(c.ts) > replay_after]
+                    peer_start_ts = int(replay_bars[0].ts) if replay_bars else None
 
                 synced_last_ts_tf = int(synced_bars[-1].ts) if synced_bars else 0
                 if tf in enabled_tfs and not halted_tfs_by_asset[asset]:
@@ -10432,26 +10438,26 @@ class IndicatorOrchestrator:
                     for uc in unsynced_candidates:
                         unsynced_by_ts.setdefault(int(uc.ts), []).append((asset, tf, uc))
 
-                per_tf_stage[tf] = (orig_buf, synced_bars, replay_bars, tail_only)
+                per_tf_stage[tf] = (orig_buf, synced_bars, replay_bars, tail_only, peer_start_ts)
 
             non_tail_starts = [
-                int(rb[0].ts)
-                for _tf_k, (_ob, _sb, rb, is_tail) in per_tf_stage.items()
-                if not is_tail and rb
+                p_ts
+                for _tf_k, (_ob, _sb, _rb, is_tail, p_ts) in per_tf_stage.items()
+                if not is_tail and p_ts is not None
             ]
             if non_tail_starts and not has_empty_peer:
                 peer_cutoff = min(non_tail_starts)
                 for tf_k in list(per_tf_stage.keys()):
-                    ob_k, sb_k, rb_k, is_tail = per_tf_stage[tf_k]
+                    ob_k, sb_k, rb_k, is_tail, p_ts = per_tf_stage[tf_k]
                     if is_tail:
                         aligned_rb = [c for c in sb_k if int(c.ts) >= peer_cutoff]
                         if aligned_rb:
-                            per_tf_stage[tf_k] = (ob_k, sb_k, aligned_rb, is_tail)
+                            per_tf_stage[tf_k] = (ob_k, sb_k, aligned_rb, is_tail, p_ts)
 
             for tf in ordered_asset_tfs:
                 if tf not in per_tf_stage:
                     continue
-                orig_buf, synced_bars, replay_bars, _is_tail = per_tf_stage[tf]
+                orig_buf, synced_bars, replay_bars, _is_tail, _p_ts = per_tf_stage[tf]
                 if not replay_bars:
                     continue
 
@@ -10638,6 +10644,13 @@ class IndicatorOrchestrator:
                             if is_sync:
                                 adv_next = step_advices.get((a, tf))
                                 if adv_next is not None and not has_empty_peer_by_asset[a]:
+                                    if self._is_blocked_by_higher_tf_pending_insert(
+                                        a, tf, getattr(adv_next, "action", ""), ts_step
+                                    ):
+                                        self._pending_advice_inserts[(a, tf)] = (ts_step, adv_next)
+                                        halted_tfs_by_asset[a].add(tf)
+                                        db_halted_tfs_by_asset[a].add(tf)
+                                        continue
                                     logger.info(
                                         f"[Tracker] Replay advice track evaluated for [{a} {tf}]: {adv_next.action} ({adv_next.confidence})"
                                     )
@@ -11742,6 +11755,62 @@ class IndicatorOrchestrator:
                         return True
         return False
 
+    def _is_blocked_by_higher_tf_pending_insert(
+        self,
+        asset: str,
+        tf: str,
+        direction: str,
+        candle_ts: int,
+    ) -> bool:
+        """True if a higher-priority timeframe (e.g. 4h before 1h) of same asset+direction is parked in _pending_advice_inserts."""
+        if not direction or direction not in ("BUY", "SELL"):
+            return False
+        cur_rank = _tracker_tf_rank(tf)
+        ts_val = int(candle_ts)
+        for (p_asset, p_tf), (p_ts, p_adv) in self._pending_advice_inserts.items():
+            if p_asset != asset:
+                continue
+            if _tracker_tf_rank(p_tf) >= cur_rank:
+                continue
+            if getattr(p_adv, "action", None) == direction and int(p_ts) <= ts_val:
+                return True
+        return False
+
+    def _flush_pending_advice_inserts_for_asset(
+        self,
+        asset: str,
+        enabled_tfs: set[str],
+        halt_set: set[str],
+        db_halt_set: set[str],
+        dispatch_live: bool = True,
+    ) -> None:
+        """Retry parked _pending_advice_inserts in _tracker_tf_rank order (4h before 1h), holding lower-TF peers while 4h is halted."""
+        if not self.outcome_tracker:
+            return
+        pending_tfs = sorted(
+            [p_tf for (p_a, p_tf) in list(self._pending_advice_inserts.keys()) if p_a == asset and p_tf in enabled_tfs],
+            key=_tracker_tf_rank,
+        )
+        for p_tf in pending_tfs:
+            pending_adv = self._pending_advice_inserts.get((asset, p_tf))
+            if pending_adv is None:
+                continue
+            p_ts, p_adv = pending_adv
+            if self._is_blocked_by_higher_tf_pending_insert(asset, p_tf, getattr(p_adv, "action", ""), p_ts):
+                halt_set.add(p_tf)
+                db_halt_set.add(p_tf)
+                continue
+            if dispatch_live:
+                ok = self._create_track_and_dispatch_advice(asset, p_tf, p_adv, candle_ts=p_ts)
+            else:
+                self.outcome_tracker.maybe_create_track(asset, p_tf, p_adv, candle_ts=p_ts)
+                ok = (self.outcome_tracker._stream_create_status.get((asset, p_tf)) != "error")
+            if not ok:
+                halt_set.add(p_tf)
+                db_halt_set.add(p_tf)
+                continue
+            self._pending_advice_inserts.pop((asset, p_tf), None)
+
     def _execute_pass3b_entry(
         self,
         a: str,
@@ -11779,6 +11848,13 @@ class IndicatorOrchestrator:
             should_dispatch_lc = (ts_step > self._startup_history_cutoff_ts.get((a, tf), 0))
             self._dispatch_tracker_lifecycle_events(lc_events, dispatch_alerts=should_dispatch_lc)
         if adv_next:
+            if self._is_blocked_by_higher_tf_pending_insert(a, tf, getattr(adv_next, "action", ""), ts_step):
+                self._pending_advice_inserts[(a, tf)] = (ts_step, adv_next)
+                if halt_set is not None:
+                    halt_set.add(tf)
+                if db_halt_set is not None:
+                    db_halt_set.add(tf)
+                return False
             if not self._create_track_and_dispatch_advice(a, tf, adv_next, candle_ts=ts_step):
                 self._pending_advice_inserts[(a, tf)] = (ts_step, adv_next)
                 if halt_set is not None:
@@ -12095,6 +12171,15 @@ class IndicatorOrchestrator:
                         self._pending_simultaneous_batches.pop(asset, None)
                 target_deferred_by_asset[asset] = target_deferred
 
+                if self.outcome_tracker:
+                    self._flush_pending_advice_inserts_for_asset(
+                        asset,
+                        enabled_tfs,
+                        halted_tfs_by_asset[asset],
+                        db_halted_tfs_by_asset[asset],
+                        dispatch_live=True,
+                    )
+
                 for tf in sorted(due_tfs, key=_tracker_tf_rank):
                     buf, last_proc, to_push, new_closed = staged[tf]
                     if last_proc == 0 and len(buf) == 0 and new_closed:
@@ -12124,15 +12209,8 @@ class IndicatorOrchestrator:
                                 for c in older_bars:
                                     self._push_if_not_older(buf, c)
 
-                    if self.outcome_tracker and tf in enabled_tfs:
-                        pending_adv = self._pending_advice_inserts.get((asset, tf))
-                        if pending_adv is not None:
-                            p_ts, p_adv = pending_adv
-                            if not self._create_track_and_dispatch_advice(asset, tf, p_adv, candle_ts=p_ts):
-                                halted_tfs_by_asset[asset].add(tf)
-                                db_halted_tfs_by_asset[asset].add(tf)
-                                continue
-                            self._pending_advice_inserts.pop((asset, tf), None)
+                    if tf in db_halted_tfs_by_asset[asset]:
+                        continue
 
                     if not new_closed:
                         if self.outcome_tracker and to_push and f"{asset}_{tf}" in self.outcome_tracker._active_tracks:
