@@ -11866,21 +11866,48 @@ class IndicatorOrchestrator:
 
     def _flush_deferred_capital_entries(self, max_ts: Optional[int] = None) -> None:
         """Flush parked Pass 3b capital-allocation entries in chronological + portfolio order once inflight Yahoo exits clear."""
-        if not self._deferred_capital_entries_by_ts:
+        if not self._deferred_capital_entries_by_ts or not self.outcome_tracker:
             return
         cfg_assets = CONFIG.get("assets", {})
         cfg_order = {a: idx for idx, a in enumerate(cfg_assets.keys())}
+        enabled_tfs = set(CONFIG.get("TRACKER_ENABLED_TIMEFRAMES", ["1h", "4h"]))
         for d_ts in sorted(list(self._deferred_capital_entries_by_ts.keys())):
             if max_ts is not None and d_ts > int(max_ts):
                 break
             if self._has_inflight_yahoo_open_position_at(d_ts):
                 break
+
+            pending_due = sorted(
+                [
+                    (p_a, p_tf, p_ts, p_adv)
+                    for (p_a, p_tf), (p_ts, p_adv) in list(self._pending_advice_inserts.items())
+                    if p_tf in enabled_tfs and int(p_ts) <= int(d_ts)
+                ],
+                key=lambda item: (int(item[2]), cfg_order.get(item[0], len(cfg_order)), item[0], _tracker_tf_rank(item[1])),
+            )
+            for p_a, p_tf, p_ts, p_adv in pending_due:
+                cur_pending = self._pending_advice_inserts.get((p_a, p_tf))
+                if cur_pending is None or int(cur_pending[0]) != int(p_ts):
+                    continue
+                if self._is_blocked_by_higher_tf_pending_insert(p_a, p_tf, getattr(p_adv, "action", ""), p_ts):
+                    return
+                if not self._create_track_and_dispatch_advice(p_a, p_tf, p_adv, candle_ts=p_ts):
+                    return
+                self._pending_advice_inserts.pop((p_a, p_tf), None)
+
             entries = self._deferred_capital_entries_by_ts.pop(d_ts, [])
-            for a, tf, next_c, adv_next in sorted(
+            ordered_entries = sorted(
                 entries,
                 key=lambda item: (cfg_order.get(item[0], len(cfg_order)), item[0], _tracker_tf_rank(item[1])),
-            ):
-                self._execute_pass3b_entry(a, tf, next_c, adv_next, ts_step=d_ts)
+            )
+            for idx, (a, tf, next_c, adv_next) in enumerate(ordered_entries):
+                if not self._execute_pass3b_entry(a, tf, next_c, adv_next, ts_step=d_ts):
+                    pending_entry = self._pending_advice_inserts.get((a, tf))
+                    parked_in_pending = pending_entry is not None and int(pending_entry[0]) == int(d_ts)
+                    remaining = ordered_entries[idx + 1:] if parked_in_pending else ordered_entries[idx:]
+                    if remaining:
+                        self._deferred_capital_entries_by_ts[d_ts] = remaining
+                    return
 
     async def _finalize_late_yahoo_fetch(
         self,
@@ -12344,7 +12371,11 @@ class IndicatorOrchestrator:
                         continue
                     adv_next = step_advices.get((a, tf))
                     if self.outcome_tracker and tf in enabled_tfs:
-                        if self._has_inflight_yahoo_open_position_at(ts_step, exclude_asset=a):
+                        has_stalled_deferred = bool(
+                            self._deferred_capital_entries_by_ts
+                            and min(self._deferred_capital_entries_by_ts.keys()) <= int(ts_step)
+                        )
+                        if has_stalled_deferred or self._has_inflight_yahoo_open_position_at(ts_step, exclude_asset=a):
                             q_list = self._deferred_capital_entries_by_ts.setdefault(ts_step, [])
                             if not any(qa == a and qtf == tf for qa, qtf, _, _ in q_list):
                                 q_list.append((a, tf, next_c, adv_next))

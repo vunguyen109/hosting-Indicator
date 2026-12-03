@@ -13919,15 +13919,189 @@ class TestPortfolioConflictAndSlotPrecheck(unittest.TestCase):
                     self.assertEqual(conn_d1.execute("SELECT timeframe FROM signal_tracks").fetchall(), [])
                 finally:
                     conn_d1.close()
-                orch_def._flush_pending_advice_inserts_for_asset("ETH", {"1h", "4h"}, set(), set(), dispatch_live=True)
+                orch_def._flush_deferred_capital_entries()
                 conn_d2 = sqlite3.connect(db_def)
                 try:
                     self.assertEqual(conn_d2.execute("SELECT timeframe, signal_candle_ts, direction FROM signal_tracks").fetchall(), [("4h", t_1600, "SELL")])
                 finally:
                     conn_d2.close()
                 self.assertEqual(orch_def._pending_advice_inserts, {})
+                self.assertEqual(orch_def._deferred_capital_entries_by_ts, {})
         finally:
             CONFIG["assets"] = orig_assets
+
+    def test_r3_round3_multi_timestamp_deferred_flush_preserves_4h_1600_and_blocks_slot_steal(self):
+        """[R3] Transient 4h INSERT failure at earliest deferred timestamp pauses later timestamps (20:00 and 17:00 opposite 1h), matching clean control."""
+        import copy as _copy
+        import sqlite3
+        from engine import make_advice
+
+        t_1600 = 1795449600  # 2026-11-23 16:00 UTC (shared 4h + 1h close)
+        t_1700 = t_1600 + 3600
+        t_1800 = t_1600 + 2 * 3600
+        t_1900 = t_1600 + 3 * 3600
+        t_2000 = t_1600 + 4 * 3600  # 2026-11-23 20:00 UTC (shared 4h + 1h close)
+
+        def _run_scenario(with_1700_buy: bool, inject_1600_4h_fail: bool):
+            async def _inner():
+                orig_assets = _copy.deepcopy(CONFIG["assets"])
+                try:
+                    with tempfile.TemporaryDirectory() as tmp_dir:
+                        db_path = os.path.join(tmp_dir, f"r3_multi_{with_1700_buy}_{inject_1600_4h_fail}.db")
+                        orch = IndicatorOrchestrator(tracker_db_path=db_path)
+                        orch._startup_yahoo_grace_seconds = 0.02
+                        tr = orch.outcome_tracker
+                        tr._sim_cfg.MAX_ACTIVE_POSITIONS = 5
+
+                        # Keep 4 slots occupied when testing 17:00 slot-steal (BTC, SOL, XAU, WTI); WTI is always open+inflight Yahoo
+                        open_seed = ("BTC", "SOL", "XAU", "WTI") if with_1700_buy else ("WTI",)
+                        for a in open_seed:
+                            px = 80.0 if a == "WTI" else 100.0
+                            adv_o = TradeAdvice(
+                                action="BUY", confidence="Cao", confidence_score=4,
+                                entry_type="now", entry_price=px, take_profit_1=px * 1.1,
+                                tp_levels=[{"label": "TP1", "price": px * 1.1}, {"label": "TP2", "price": px * 1.2}, {"label": "TP3", "price": px * 1.3}],
+                            )
+                            tr.maybe_create_track(a, "1h", adv_o, candle_ts=t_1600 - 2 * 3600)
+                            tr.process_closed_candle(a, "1h", Candle(ts=t_1600 - 3600, open=px, high=px * 1.001, low=px * 0.999, close=px))
+                            tr.consume_lifecycle_events()
+
+                        CONFIG["assets"] = {
+                            "ETH": {**orig_assets["ETH"], "enabled": True, "timeframes": ["1h", "4h"]},
+                            "WTI": {**orig_assets["WTI"], "enabled": True, "timeframes": ["1h"]},
+                        }
+                        # Pre-fill buffers up to t_1600 - 1 bar so 16:00..20:00 replay chronologically while WTI stalls
+                        eth_h1 = [Candle(ts=t_1600 - (60 - i) * 3600, open=1700.0, high=1702.0, low=1698.0, close=1700.0) for i in range(60)]
+                        eth_h4 = [Candle(ts=t_1600 - (60 - i) * 14400, open=1700.0, high=1702.0, low=1698.0, close=1700.0) for i in range(60)]
+                        wti_h1 = [Candle(ts=t_1600 - (60 - i) * 3600, open=80.0, high=80.2, low=79.8, close=80.0) for i in range(60)]
+                        orch._bufs["ETH"] = {"1h": CircularBuffer(300, "ETH", "1h"), "4h": CircularBuffer(300, "ETH", "4h")}
+                        orch._bufs["WTI"] = {"1h": CircularBuffer(300, "WTI", "1h")}
+                        for c in eth_h1:
+                            orch._bufs["ETH"]["1h"].push(c)
+                        for c in eth_h4:
+                            orch._bufs["ETH"]["4h"].push(c)
+                        for c in wti_h1:
+                            orch._bufs["WTI"]["1h"].push(c)
+                        orch._last_processed_close_ts[("ETH", "1h")] = t_1600 - 3600
+                        orch._last_processed_close_ts[("ETH", "4h")] = t_1600 - 14400
+                        orch._last_processed_close_ts[("WTI", "1h")] = t_1600 - 3600
+                        orch._startup_history_cutoff_ts[("ETH", "1h")] = t_1600 - 3600
+                        orch._startup_history_cutoff_ts[("ETH", "4h")] = t_1600 - 14400
+                        orch._startup_history_cutoff_ts[("WTI", "1h")] = t_1600 - 3600
+
+                        eth_bars_1h = [
+                            Candle(ts=t_1600, open=1700.0, high=1702.0, low=1698.0, close=1699.0),
+                            Candle(ts=t_1700, open=1699.0, high=1701.0, low=1695.0, close=1696.0),
+                            Candle(ts=t_1800, open=1696.0, high=1698.0, low=1694.0, close=1695.0),
+                            Candle(ts=t_1900, open=1695.0, high=1697.0, low=1693.0, close=1694.0),
+                            Candle(ts=t_2000, open=1699.0, high=1701.0, low=1695.0, close=1697.0),
+                        ]
+                        eth_bars_4h = [
+                            Candle(ts=t_1600, open=1700.0, high=1702.0, low=1698.0, close=1699.0),
+                            Candle(ts=t_2000, open=1699.0, high=1701.0, low=1695.0, close=1697.0),
+                        ]
+                        wti_bars_1h = [
+                            Candle(ts=ts_w, open=80.0, high=80.2, low=79.8, close=80.0)
+                            for ts_w in (t_1600, t_1700, t_1800, t_1900, t_2000)
+                        ]
+
+                        wti_gate = asyncio.Event()
+                        async def _mock_fetch(asset, cfg, tf, limit=5, observed_at_utc=None, start_ts_utc=None):
+                            if asset == "ETH":
+                                return eth_bars_1h if tf == "1h" else eth_bars_4h
+                            await wti_gate.wait()
+                            return wti_bars_1h
+
+                        def _mock_advice(asset, tf, ind, decision_ts_utc=None):
+                            if asset != "ETH":
+                                return None
+                            ts_d = int(decision_ts_utc or 0)
+                            if ts_d in (t_1600, t_2000):
+                                return make_advice("SELL", "Cao", entry_price=1699.0)
+                            if with_1700_buy and tf == "1h" and ts_d == t_1700:
+                                return make_advice("BUY", "Cao", entry_price=1696.0)
+                            return TradeAdvice(action="WAIT", confidence="Thấp", confidence_score=1)
+
+                        orch._fetch = _mock_fetch
+                        orch._effective_observed_ts = lambda cfg, now_ts=None: t_2000 + 30
+                        orch._rules.evaluate = lambda *a, **kw: []
+                        orch._compute_advice_for_asset = _mock_advice
+
+                        if inject_1600_4h_fail:
+                            conn_trg = sqlite3.connect(db_path)
+                            try:
+                                conn_trg.execute(
+                                    f"""
+                                    CREATE TRIGGER fail_eth_4h_1600 BEFORE INSERT ON signal_tracks
+                                    WHEN NEW.asset = 'ETH' AND NEW.timeframe = '4h' AND NEW.signal_candle_ts = {t_1600}
+                                    BEGIN
+                                        SELECT RAISE(ABORT, 'transient_eth_4h_1600_fail');
+                                    END;
+                                    """
+                                )
+                                conn_trg.commit()
+                            finally:
+                                conn_trg.close()
+
+                        await orch._process_portfolio_close({"ETH": ["1h", "4h"], "WTI": ["1h"]}, target_close_ts=t_2000)
+                        self.assertIn("WTI", orch._inflight_yahoo_assets)
+                        wti_gate.set()
+                        if orch._background_yahoo_tasks:
+                            await asyncio.gather(*list(orch._background_yahoo_tasks))
+
+                        if inject_1600_4h_fail:
+                            # Before recovery: neither 17:00 nor 20:00 jumped ahead of stalled 16:00!
+                            conn_mid = sqlite3.connect(db_path)
+                            try:
+                                mid_eth = conn_mid.execute("SELECT timeframe, signal_candle_ts FROM signal_tracks WHERE asset='ETH'").fetchall()
+                            finally:
+                                conn_mid.close()
+                            self.assertEqual(mid_eth, [])
+                            self.assertIn(("ETH", "4h"), orch._pending_advice_inserts)
+                            self.assertTrue(len(orch._deferred_capital_entries_by_ts) >= 1)
+
+                            # Drop trigger (DB healthy) and run follow-up poll
+                            conn_drop = sqlite3.connect(db_path)
+                            try:
+                                conn_drop.execute("DROP TRIGGER IF EXISTS fail_eth_4h_1600")
+                                conn_drop.commit()
+                            finally:
+                                conn_drop.close()
+
+                            await orch._process_portfolio_close({"ETH": ["1h"], "WTI": ["1h"]}, target_close_ts=t_2000)
+
+                        conn_fin = sqlite3.connect(db_path)
+                        try:
+                            eth_rows = conn_fin.execute(
+                                "SELECT timeframe, signal_candle_ts, entry_filled_at_ts, direction, status "
+                                "FROM signal_tracks WHERE asset='ETH' ORDER BY signal_candle_ts ASC, timeframe ASC"
+                            ).fetchall()
+                        finally:
+                            conn_fin.close()
+                        return (
+                            eth_rows,
+                            round(float(tr.free_cash), 6),
+                            dict(orch._pending_advice_inserts),
+                            dict(orch._deferred_capital_entries_by_ts),
+                        )
+                finally:
+                    CONFIG["assets"] = orig_assets
+
+            return asyncio.run(_inner())
+
+        ctrl_a, cash_ctrl_a, pend_ca, def_ca = _run_scenario(with_1700_buy=False, inject_1600_4h_fail=False)
+        rec_a, cash_rec_a, pend_ra, def_ra = _run_scenario(with_1700_buy=False, inject_1600_4h_fail=True)
+        self.assertEqual(ctrl_a, [("4h", t_1600, t_2000, "SELL", TrackStatus.OPEN.value)])
+        self.assertEqual(rec_a, ctrl_a)
+        self.assertEqual(cash_rec_a, cash_ctrl_a)
+        self.assertEqual((pend_ca, def_ca, pend_ra, def_ra), ({}, {}, {}, {}))
+
+        ctrl_b, cash_ctrl_b, pend_cb, def_cb = _run_scenario(with_1700_buy=True, inject_1600_4h_fail=False)
+        rec_b, cash_rec_b, pend_rb, def_rb = _run_scenario(with_1700_buy=True, inject_1600_4h_fail=True)
+        self.assertEqual(ctrl_b, [("4h", t_1600, t_2000, "SELL", TrackStatus.OPEN.value)])
+        self.assertEqual(rec_b, ctrl_b)
+        self.assertEqual(cash_rec_b, cash_ctrl_b)
+        self.assertEqual((pend_cb, def_cb, pend_rb, def_rb), ({}, {}, {}, {}))
 
 
 if __name__ == "__main__":
