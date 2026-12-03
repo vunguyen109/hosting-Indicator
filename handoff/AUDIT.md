@@ -4,9 +4,11 @@ MODE: DISCOVERY
 
 ## Tóm tắt
 
-- Round 1, phạm vi `5c43106..0e8b69c`. Có 2 lỗi chọn khung ở [R3] và 1 thiếu sót trong test tích hợp [R5]. Cả hai bộ pytest đều đạt. Kết quả parity giữa poll và restart trong `REPORT.md` chỉ đúng với các fixture đã chạy.
-- [R1], [R2] Cổng dùng chung kiểm tra đủ bốn trạng thái active, chặn trùng cùng chiều, cho phép ngược chiều trên khung khác khi còn slot và vốn. Công thức giữ vốn tính cả phí mở cho từng lệnh pending. SQLite kiểm tra lại `(asset, direction, status)` khi cache thiếu track. Nhánh từ chối trả `None`, giữ trạng thái `skipped` và dừng trước bước gửi advice.
-- [R3], [R4] Các điểm sắp xếp được yêu cầu đều dùng `_tracker_tf_rank`, kể cả vòng duyệt retry và hàng đợi vốn. `TIMEFRAME_ORDER` và hai nhãn khung tương đối được bảo toàn. Nhánh `sim.open_position() -> None` ghi `EXPIRED` và lý do, xóa sự kiện rồi commit qua `_commit_or_rollback`. Timeout và invalidation vẫn tạo `ORDER_EXPIRED`. Diff giữ nguyên schema, dashboard, logic confluence và `x5dca_simulation.py`.
+- Round 2 tại `9f8fb67`. Major 1, Major 3 và Minor của Round 1 đã đóng. Major 2 còn mở ở nhánh giải phóng hàng đợi vốn nhiều mốc. Cả hai bộ pytest đều đạt, nhưng kết quả SQLite của nhánh này vẫn vi phạm [R3].
+- **Major 1 đã đóng.** [engine.py:10424] [test_engine.py:13685] Replay giữ nến checkpoint cho stream có lịch sử và dùng nến đầu tiên sau checkpoint để chọn điểm bắt đầu cho stream kia. Với một track `4h` đóng lúc 12:00 UTC và chưa có track `1h`, poll và restart đều giữ dòng cũ, chỉ thêm `4h SELL` lúc 16:00. Tín hiệu `1h SELL` lúc 13:00 không tạo dòng.
+- **Major 2 đã sửa cho một mốc đóng.** [test_engine.py:13782] Khi SQLite từ chối INSERT `4h` lúc 16:00, cả live, replay và deferred flush đều giữ hai advice chờ và ghi 0 dòng. Sau khi DB cho ghi lại, lần replay tiếp theo hoặc lần poll chỉ có `1h` đều ghi đúng một dòng `4h SELL` lúc 16:00. Phần còn lỗi được mô tả ở mục Major.
+- **Major 3 và Minor đã đóng.** [test_engine.py:13635] [test_engine.py:13677] Test giữ assertion `consume_lifecycle_events() == []` ở cấp tracker. Trên DB riêng, ca live đi qua `_execute_pass3b_entry`, chờ dispatch hoàn tất, đọc lại `expired` với `REJECTED_CONCURRENT_SAME_ASSET` và đếm 0 POST. Cùng notifier và HTTP `TestServer` nhận đúng hai POST hết hạn, một cho XAU sau 5 nến và một cho SOL khi `INVALIDATED`. Chú thích ở [test_engine.py:13417] đã ghi đúng «Cross-timeframe».
+- [R1], [R2], [R4] Cổng tạo track kiểm tra trùng cùng chiều ở bốn trạng thái active, slot và vốn sau giữ chỗ có tính phí. SQLite kiểm tra lại xung đột khi cache thiếu track. Giá trị `TIMEFRAME_ORDER`, nhãn tương đối của Confluence, schema SQLite và `x5dca_simulation.py` được giữ nguyên.
 
 ## Blocker (bắt buộc sửa)
 
@@ -14,13 +16,14 @@ MODE: DISCOVERY
 
 ## Major
 
-1. [engine.py:10443] [REGRESSION] **Restart cho khung chưa có track giao dịch trên các nến mà poll chỉ dùng để khởi tạo buffer.** Khi SQLite chỉ có một track `4h` đã đóng, replay lấy cả nến đóng track đó (`inclusive` ở dòng 10404) rồi dùng chính nến này làm `peer_cutoff` cho `1h`. Poll lấy nến mới đầu tiên của `4h` *sau* checkpoint ở dòng 12102. Đã tái hiện với ETH, track `4h` đóng lúc 12:00 UTC, chưa có track `1h`, có SELL `1h` lúc 13:00 và SELL cả hai khung lúc 16:00. Cùng DB ban đầu và cùng OHLC, poll chỉ tạo `4h` lúc 16:00. Restart tạo `1h` lúc 13:00, khớp lệnh và chặn `4h` lúc 16:00. Ở commit gốc, cả hai đường chỉ tạo các lệnh SELL lúc 16:00. **Cách sửa:** giữ việc replay nến checkpoint cho chính stream có lịch sử, nhưng tính cutoff cho stream kia từ nến mới đầu tiên sau checkpoint, theo cùng quy tắc bootstrap của poll. Thêm test so sánh dòng SQLite giữa poll và restart với một track đã đóng.
-2. [engine.py:12273] [R3] **Một lần ghi `4h` lỗi có thể nhường vĩnh viễn mốc đóng chung cho `1h`.** Với cùng SELL ở cả hai khung, nếu INSERT `4h` lỗi, Pass 3b chỉ dừng stream `4h` và vẫn ghi `1h`. Lần poll kế tiếp, cổng [R1] từ chối retry `4h` vì `1h` đã pending, sau đó dòng 12135 xóa advice đang chờ. Đã tái hiện bằng một lần SQLite từ chối INSERT `4h`. Sau khi cho ghi lại, DB chỉ có `1h` và hàng đợi retry trống. Replay ở dòng 10650 và flush ở dòng 11807 cũng tiếp tục sang entry kế tiếp sau lỗi. **Cách sửa:** hoãn entry cùng asset, cùng chiều, cùng timestamp có ưu tiên thấp hơn trong lúc kết quả ghi `4h` còn chờ retry. Áp dụng cùng quy tắc cho live, replay và flush. Test một lần ghi lỗi rồi thành công, xác nhận cuối cùng chỉ có dòng `4h`.
-3. [test_engine.py:13602] [R5] **Assertion 0 HTTP POST của ca `REJECTED_*` bỏ qua bước dispatch.** Test gọi thẳng tracker, tự lấy hết lifecycle events, rồi đợi các task dù chưa gọi orchestrator để gửi sự kiện của nến này. Assertion danh sách rỗng kiểm tra đúng [R4], nhưng số POST ở dòng 13604 không kiểm tra được đường gửi live. **Cách sửa:** giữ assertion cấp tracker và chạy ca từ chối qua `_execute_pass3b_entry` trên fixture riêng với `TestServer`. Chờ dispatch hoàn tất, đọc lại trạng thái từ SQLite và đếm POST. Ca timeout trên cùng notifier làm đối chứng dương.
+1. [engine.py:11883] [R3] **Deferred flush bỏ qua kết quả thất bại ở mốc trước và có thể làm mất hẳn lệnh `4h` của mốc đó.** `_flush_deferred_capital_entries()` lấy các entry ra khỏi hàng đợi ở [engine.py:11878], gọi `_execute_pass3b_entry()` rồi tiếp tục qua timestamp kế tiếp ngay cả khi hàm trả `False`. Guard ở [engine.py:11851] giữ được `1h` cùng chiều, nhưng vẫn cho entry `4h` mới đi qua trong lúc INSERT `4h` cũ đang chờ.
+   - **Tái hiện với một lần ghi lỗi.** Dùng `_process_portfolio_close` chạy bù nến ETH từ 16:00 đến 20:00 UTC. Một vị thế WTI mở đang chờ dữ liệu Yahoo khiến các entry ETH đi vào hàng đợi vốn. ETH có SELL cả hai khung ở 16:00 và 20:00. Khi giải phóng hàng đợi, trigger SQLite chỉ từ chối INSERT `ETH 4h` tại 16:00. Lượt đối chứng tạo `4h SELL` lúc 16:00 và khớp lúc 20:00. Lượt có lỗi ghi được `4h SELL` lúc 20:00 trước khi retry lệnh 16:00. Sau khi bỏ trigger và chạy poll tiếp, DB chỉ có dòng 20:00 ở `pending_entry`, hàng đợi retry đã rỗng.
+   - Với bốn slot đã dùng, cùng lỗi này còn cho phép `1h BUY` lúc 17:00 chiếm slot cuối. Sau retry, dòng ETH duy nhất là `1h BUY`. Lệnh `ETH 4h SELL` lúc 16:00 mất. Test ở [test_engine.py:13912] chỉ xếp một timestamp rồi gọi trực tiếp helper retry, nên vẫn đạt.
+   - **Cách sửa gợi ý.** Khi Pass 3b thất bại, giữ các entry sau phụ thuộc vào slot/vốn trong hàng đợi cùng timestamp gốc. Retry advice ở mốc lỗi theo thứ tự `4h`, `1h` trước khi tiếp tục các nến sau. Thêm test giải phóng hàng đợi nhiều mốc qua poll, so sánh thời điểm tạo, thời điểm khớp và trạng thái SQLite với lượt đối chứng.
 
 ## Minor
 
-- [test_engine.py:13417] [R5] Chú thích ghi “Same-timeframe” trong khi fixture tạo `ETH 4h` rồi thử `ETH 1h`. Đổi thành “cross-timeframe” để mô tả đúng ca pending.
+- Không còn mục Minor mở.
 
 ## Deferred Backlog (Không chặn APPROVED)
 
@@ -28,8 +31,7 @@ MODE: DISCOVERY
 
 ## Đã xác minh (lệnh đã chạy, kết quả)
 
-- `git diff 5c43106..HEAD -- engine.py test_engine.py` — đã đọc toàn bộ và đối chiếu với TASK, REPORT, các điểm gọi và test. Các test cũ được cập nhật seed trực tiếp track legacy để vẫn kiểm tra được thứ tự Pass 3a/3b và giải phóng vốn Yahoo muộn.
-- `python -m pytest -q` — **255 passed in 91.42s**. `python -m pytest test_x5dca_simulation.py -q` — **13 passed in 0.03s**. Đã tắt ghi bytecode và cache pytest.
-- `git diff --check -- engine.py test_engine.py` và `git diff --check 5c43106..HEAD -- engine.py test_engine.py` — cả hai thoát mã 0.
-- Kiểm tra độc lập bằng `python -B -` và SQLite tạm. Đã so sánh `_process_portfolio_close` với `_init_buffers` trên HEAD và commit gốc cho Major 1, rồi chạy hai lượt poll với lỗi ghi chỉ ở lượt đầu cho Major 2.
-- Kiểm tra [R4] qua `_execute_pass3b_entry` và HTTP `TestServer`. SQLite lưu `expired` với `REJECTED_CONCURRENT_SAME_ASSET`, server nhận **0 POST**. Lệnh pullback hết hạn sau 5 nến trên cùng notifier tạo **1 POST**. Test trong suite cũng xác nhận `INVALIDATED` phát thông báo hết hạn.
+- Đã đọc `AGENTS.md`, TASK, AUDIT Round 1, REPORT và template. Đã đối chiếu cả `git diff 0b50219..HEAD -- engine.py test_engine.py` và `git diff 5c43106..HEAD -- engine.py test_engine.py` với các điểm gọi live, replay và deferred flush.
+- `python -m pytest -q` — **257 passed in 87.87s**. `python -m pytest test_x5dca_simulation.py -q` — **13 passed in 0.02s**. `python -m pytest test_engine.py::TestPortfolioConflictAndSlotPrecheck -q` — **6 passed in 3.18s**. Đã tắt ghi bytecode và cache pytest.
+- `git diff --check -- engine.py test_engine.py` và `git diff --check 5c43106..HEAD -- engine.py test_engine.py` đều thoát mã 0.
+- Đã chạy đối chứng riêng bằng `python -B -` với DB tạm và trigger SQLite, gồm retry một mốc trên ba đường xử lý và flush nhiều mốc do poll đưa vào hàng đợi. Các lần kiểm tra đọc trực tiếp dòng SQLite và trạng thái hàng đợi sau retry.
