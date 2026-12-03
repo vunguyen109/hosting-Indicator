@@ -18,6 +18,69 @@ atexit.register(_TEST_SANDBOX_DIR.cleanup)
 CONFIG["TRACKER_DB_PATH"] = os.path.join(_TEST_SANDBOX_DIR.name, "test_signal_tracker.db")
 CONFIG["state_file"] = os.path.join(_TEST_SANDBOX_DIR.name, "test_state.json")
 
+
+def _seed_legacy_pending_track(
+    tracker: SignalOutcomeTracker,
+    asset: str,
+    timeframe: str,
+    advice: TradeAdvice,
+    candle_ts: int,
+) -> SignalTrack:
+    """Seed a pre-existing PENDING_ENTRY row directly in SQLite + _active_tracks for defense-in-depth / Pass 3a-3b tests."""
+    import datetime as _dt
+    import uuid as _uuid
+    from engine import TF_SECONDS, calc_x5dca_reference_levels
+
+    planned = float(advice.entry_price or advice.entry_zone)
+    dca_trig, liq_proxy = calc_x5dca_reference_levels(planned, advice.action, tracker._sim_cfg)
+    if advice.tp_levels:
+        tp_levels = [
+            {
+                "label": item.get("label", "TP"),
+                "price": float(item.get("price", 0.0)),
+                "close_pct": float(item.get("close_pct", 0.4)),
+                "margin_profit_pct": float(item.get("margin_profit_pct", 5.0)),
+            }
+            for item in advice.tp_levels[:3]
+        ]
+    else:
+        tp_levels = tracker._build_track_tp_levels(planned, advice.action)
+    tf_sec = TF_SECONDS.get(timeframe, 3600)
+    pending_candles = tracker.config.get("TRACK_PENDING_EXPIRY_CANDLES", {}).get(timeframe, 5)
+    tr = SignalTrack(
+        track_id=_uuid.uuid4().hex,
+        created_at_ts=int(candle_ts),
+        created_at_str=_dt.datetime.fromtimestamp(candle_ts, _dt.timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
+        asset=asset,
+        timeframe=timeframe,
+        direction=advice.action,
+        confidence=advice.confidence,
+        confidence_score=int(advice.confidence_score),
+        status=TrackStatus.PENDING_ENTRY.value,
+        entry_type=advice.entry_type or "now",
+        planned_entry=round(planned, 4),
+        actual_entry=None,
+        entry_filled_at_ts=None,
+        stop_loss=None,
+        tp_levels=tp_levels,
+        initial_advice_validity="fresh",
+        advice_reasoning=list(advice.reasoning) if advice.reasoning else [],
+        expiry_at_ts=int(candle_ts + pending_candles * tf_sec),
+        result_note="Seeded legacy pending track.",
+        signal_candle_ts=int(candle_ts),
+        last_evaluated_candle_ts=int(candle_ts),
+        pending_bars_elapsed=0,
+        open_bars_elapsed=0,
+        data_quality="clean",
+        dca_trigger_price=dca_trig,
+        liquidation_proxy_price=liq_proxy,
+    )
+    tracker._ensure_initialized()
+    tracker._save_track(tr)
+    tracker._active_tracks[f"{asset}_{timeframe}"] = tr
+    return tr
+
+
 class TestEngine(unittest.TestCase):
     def test_circular_buffer(self):
         buf = CircularBuffer(10, "BTC", "15m")
@@ -9625,11 +9688,11 @@ class TestRound29AuditFixes(unittest.TestCase):
                         conn = _sqlite3.connect(db_path)
                         try:
                             rows = conn.execute(
-                                "SELECT signal_candle_ts, status, actual_entry, closed_at_ts FROM signal_tracks WHERE asset='XAU' AND timeframe='1h' ORDER BY signal_candle_ts ASC"
+                                "SELECT timeframe, signal_candle_ts, status, actual_entry, closed_at_ts FROM signal_tracks WHERE asset='XAU' ORDER BY signal_candle_ts ASC, timeframe ASC"
                             ).fetchall()
                         finally:
                             conn.close()
-                        metrics = orch.outcome_tracker.get_metrics("XAU", "1h", "ALL")
+                        metrics = orch.outcome_tracker.get_metrics("XAU", "ALL", "ALL")
                         cp_1h = orch._last_processed_close_ts.get(("XAU", "1h"))
                         return rows, metrics["closed_count"], metrics["ambiguous_count"], cp_1h
                 finally:
@@ -9642,10 +9705,10 @@ class TestRound29AuditFixes(unittest.TestCase):
         rows_reload, closed_reload, ambig_reload, cp_reload = _run_mode("reload")
         rows_restart, closed_restart, ambig_restart, cp_restart = _run_mode("restart")
 
-        # Confirm intermediate track T2 was actually created at t_0400 in this fixture
+        # Confirm intermediate track T2 was actually created at t_0400 (4h prioritized before 1h [R3])
         self.assertGreaterEqual(len(rows_poll), 2)
-        self.assertEqual(rows_poll[0], (t_signal - 3600, "closed_tp3", 144.2, t_0400))
-        self.assertIn(t_0400, [r[0] for r in rows_poll], "Expected intermediate track at t_0400 in poll")
+        self.assertEqual(rows_poll[0], ("1h", t_signal - 3600, "closed_tp3", 144.2, t_0400))
+        self.assertIn(t_0400, [r[1] for r in rows_poll], "Expected intermediate track at t_0400 in poll")
 
         # Poll, reload, and restart MUST match identically!
         self.assertEqual(rows_reload, rows_poll)
@@ -9847,7 +9910,7 @@ class TestRound30AuditFixes(unittest.TestCase):
                         conn = _sqlite3.connect(db_path)
                         try:
                             rows = conn.execute(
-                                "SELECT signal_candle_ts, status, actual_entry, closed_at_ts FROM signal_tracks WHERE asset='XAU' AND timeframe='1h' ORDER BY signal_candle_ts ASC"
+                                "SELECT timeframe, signal_candle_ts, status, actual_entry, closed_at_ts FROM signal_tracks WHERE asset='XAU' ORDER BY signal_candle_ts ASC, timeframe ASC"
                             ).fetchall()
                         finally:
                             conn.close()
@@ -9861,7 +9924,7 @@ class TestRound30AuditFixes(unittest.TestCase):
         _, rows_full_b, cp_full_b = _run_sub_b(start_with_empty_4h=False)
         cp_empty_b, rows_rec_b, cp_rec_b = _run_sub_b(start_with_empty_4h=True)
         self.assertLessEqual(cp_empty_b, t_0300)
-        self.assertIn(t_0400, [r[0] for r in rows_full_b])
+        self.assertIn(t_0400, [r[1] for r in rows_full_b])
         self.assertEqual(rows_rec_b, rows_full_b)
         self.assertEqual(cp_rec_b, t_0800)
         self.assertEqual(cp_full_b, t_0800)
@@ -10054,7 +10117,7 @@ class TestRound31AuditFixes(unittest.TestCase):
                         conn = _sqlite3.connect(db_path)
                         try:
                             rows = conn.execute(
-                                "SELECT signal_candle_ts, status, actual_entry, closed_at_ts FROM signal_tracks WHERE asset='XAU' AND timeframe='1h' ORDER BY signal_candle_ts ASC"
+                                "SELECT timeframe, signal_candle_ts, status, actual_entry, closed_at_ts FROM signal_tracks WHERE asset='XAU' ORDER BY signal_candle_ts ASC, timeframe ASC"
                             ).fetchall()
                         finally:
                             conn.close()
@@ -10067,7 +10130,7 @@ class TestRound31AuditFixes(unittest.TestCase):
 
         rows_full, cp_1h_full, cp_4h_full = _run_case(late_4h_only_0800_at_init=False)
         rows_rec, cp_1h_rec, cp_4h_rec = _run_case(late_4h_only_0800_at_init=True)
-        self.assertIn(t_0400, [r[0] for r in rows_full])
+        self.assertIn(t_0400, [r[1] for r in rows_full])
         self.assertEqual(rows_rec, rows_full)
         self.assertEqual(cp_1h_rec, t_0800)
         self.assertEqual(cp_4h_rec, t_0800)
@@ -10228,32 +10291,39 @@ class TestX5DCAEngineIntegration(unittest.TestCase):
 
             self.assertAlmostEqual(tracker.free_cash, 100.0 - 5 * 15.0375, places=6)
 
-            # 6th asset rejected due to MAX_ACTIVE_POSITIONS=5 -> EXPIRED without touching cash or closed_count
+            # 6th asset blocked at eligibility gate [R2] (0 DB rows added); defense-in-depth rejects seeded track without emitting ORDER_EXPIRED [R4]
             adv6 = TradeAdvice(action="BUY", confidence="Cao", confidence_score=4, entry_type="now", entry_price=100.0, take_profit_1=101.0)
-            tracker.maybe_create_track("XAG", "1h", adv6, candle_ts=1000)
+            self.assertIsNone(tracker.maybe_create_track("XAG", "1h", adv6, candle_ts=1000))
+            self.assertNotIn("XAG_1h", tracker._active_tracks)
+            _seed_legacy_pending_track(tracker, "XAG", "1h", adv6, candle_ts=1000)
             r6 = tracker.process_closed_candle("XAG", "1h", Candle(ts=4600, open=100.0, high=100.5, low=99.5, close=100.0))
             self.assertEqual(r6.status, TrackStatus.EXPIRED.value)
             self.assertIsNone(r6.actual_entry)
             self.assertIn("REJECTED_SLOT_LIMIT", r6.result_note)
+            self.assertEqual(tracker.consume_lifecycle_events(), [])
 
-            # Same (BTC, BUY) on 4h timeframe -> REJECTED_CONCURRENT_SAME_ASSET (use fresh tracker with 1 open pos)
+            # Same (BTC, BUY) on 4h timeframe blocked at gate [R1]; seeded legacy fallback rejected by open_position() without ORDER_EXPIRED [R4]
             tracker2 = SignalOutcomeTracker(db_path=os.path.join(tmp_dir, "dup.db"))
             adv_btc = TradeAdvice(action="BUY", confidence="Cao", confidence_score=4, entry_type="now", entry_price=100.0, take_profit_1=101.0)
             tracker2.maybe_create_track("BTC", "1h", adv_btc, candle_ts=1000)
             tracker2.process_closed_candle("BTC", "1h", Candle(ts=4600, open=100.0, high=100.5, low=99.5, close=100.0))
-            tracker2.maybe_create_track("BTC", "4h", adv_btc, candle_ts=1000)
+            self.assertIsNone(tracker2.maybe_create_track("BTC", "4h", adv_btc, candle_ts=1000))
+            _seed_legacy_pending_track(tracker2, "BTC", "4h", adv_btc, candle_ts=1000)
             r_dup = tracker2.process_closed_candle("BTC", "4h", Candle(ts=4600, open=100.0, high=100.5, low=99.5, close=100.0))
             self.assertEqual(r_dup.status, TrackStatus.EXPIRED.value)
             self.assertIsNone(r_dup.actual_entry)
             self.assertIn("REJECTED_CONCURRENT_SAME_ASSET", r_dup.result_note)
+            self.assertEqual(tracker2.consume_lifecycle_events(), [])
 
-            # Insufficient free_cash -> REJECTED_INSUFFICIENT_FUNDS
+            # Insufficient free_cash blocked at gate [R2]; seeded track rejected at fill without ORDER_EXPIRED [R4]
             tracker2.free_cash = 5.0
-            tracker2.maybe_create_track("ETH", "1h", adv_btc, candle_ts=1000)
+            self.assertIsNone(tracker2.maybe_create_track("ETH", "1h", adv_btc, candle_ts=1000))
+            _seed_legacy_pending_track(tracker2, "ETH", "1h", adv_btc, candle_ts=1000)
             r_cash = tracker2.process_closed_candle("ETH", "1h", Candle(ts=4600, open=100.0, high=100.5, low=99.5, close=100.0))
             self.assertEqual(r_cash.status, TrackStatus.EXPIRED.value)
             self.assertIsNone(r_cash.actual_entry)
             self.assertIn("REJECTED_INSUFFICIENT_FUNDS", r_cash.result_note)
+            self.assertEqual(tracker2.consume_lifecycle_events(), [])
             m = tracker2.get_metrics()
             self.assertEqual(m["closed_count"], 0)
             self.assertEqual(m["pending_expired_count"], 2)
@@ -10563,7 +10633,8 @@ class TestX5DCAEngineIntegration(unittest.TestCase):
                     tracker.process_closed_candle(a, "1h", Candle(ts=1000 + 3600, open=100.0, high=100.2, low=99.8, close=100.0))
 
                 tracker.maybe_create_track("BTC", "1h", make_advice("BUY", "Cao", entry_price=100.0), candle_ts=1000)
-                tracker.maybe_create_track("XAU", "1h", make_advice("BUY", "Cao", entry_price=100.0), candle_ts=1000)
+                self.assertIsNone(tracker.maybe_create_track("XAU", "1h", make_advice("BUY", "Cao", entry_price=100.0), candle_ts=1000))
+                _seed_legacy_pending_track(tracker, "XAU", "1h", make_advice("BUY", "Cao", entry_price=100.0), candle_ts=1000)
 
                 if mode == "live":
                     # t=4600: BTC fills slot 4; t=8200: XAU fails 4-slot cap -> EXPIRED; t=11800: BTC hits TP3
@@ -10597,7 +10668,8 @@ class TestX5DCAEngineIntegration(unittest.TestCase):
             orch.outcome_tracker.maybe_create_track("BTC", "1h", make_advice("BUY", "Cao", entry_price=100.0), candle_ts=1000)
             orch.outcome_tracker.maybe_create_track("ETH", "1h", make_advice("BUY", "Cao", entry_price=100.0), candle_ts=1000)
             orch.outcome_tracker.process_closed_candle("ETH", "1h", Candle(ts=2000, open=100.0, high=100.2, low=99.8, close=100.0))
-            orch.outcome_tracker.maybe_create_track("XAU", "1h", make_advice("BUY", "Cao", entry_price=100.0), candle_ts=1000)
+            self.assertIsNone(orch.outcome_tracker.maybe_create_track("XAU", "1h", make_advice("BUY", "Cao", entry_price=100.0), candle_ts=1000))
+            _seed_legacy_pending_track(orch.outcome_tracker, "XAU", "1h", make_advice("BUY", "Cao", entry_price=100.0), candle_ts=1000)
 
             base_bars = [Candle(ts=1000 - (59 - i) * 3600, open=100.0, high=100.5, low=99.5, close=100.0) for i in range(60)]
             btc_sync = base_bars + [
@@ -10812,7 +10884,7 @@ class TestX5DCAEngineIntegration(unittest.TestCase):
                 orch_m1 = IndicatorOrchestrator(outcome_tracker=tr_m1)
                 tr_m1.maybe_create_track("BTC", "4h", make_advice("BUY", "Cao", entry_price=100.0), candle_ts=10800)
                 tr_m1.process_closed_candle("BTC", "4h", Candle(ts=14400, open=100.0, high=100.2, low=99.8, close=100.0))
-                tr_m1.maybe_create_track("BTC", "1h", make_advice("BUY", "Cao", entry_price=100.0), candle_ts=25200)
+                _seed_legacy_pending_track(tr_m1, "BTC", "1h", make_advice("BUY", "Cao", entry_price=100.0), candle_ts=25200)
 
                 t288 = 28800
                 bar_4h = Candle(ts=t288, open=100.0, high=103.0, low=99.8, close=102.5)
@@ -10859,7 +10931,7 @@ class TestX5DCAEngineIntegration(unittest.TestCase):
                 tr_us.maybe_create_track("BTC", "1h", make_advice("BUY", "Cao", entry_price=100.0), candle_ts=1000)
                 tr_us.process_closed_candle("BTC", "1h", Candle(ts=4600, open=100.0, high=100.2, low=99.8, close=100.0))
                 # XAU pending limit at 100 triggers at T=4600 while XAU 4h is empty (unsynced tail!), BTC closes TP3 at T=8200
-                tr_us.maybe_create_track("XAU", "1h", make_advice("BUY", "Cao", entry_price=100.0), candle_ts=1000)
+                _seed_legacy_pending_track(tr_us, "XAU", "1h", make_advice("BUY", "Cao", entry_price=100.0), candle_ts=1000)
                 orch_us._last_processed_close_ts[("BTC", "1h")] = 4600
                 orch_us._bufs["BTC"] = {"1h": CircularBuffer(300, "BTC", "1h")}
                 orch_us._bufs["XAU"] = {"1h": CircularBuffer(300, "XAU", "1h"), "4h": CircularBuffer(300, "XAU", "4h")}
@@ -10959,7 +11031,8 @@ class TestX5DCAEngineIntegration(unittest.TestCase):
                     tr.maybe_create_track(a, "1h", make_advice("BUY", "Cao", entry_price=100.0), candle_ts=0)
                     tr.process_closed_candle(a, "1h", Candle(ts=3600, open=100.0, high=100.2, low=99.8, close=100.0))
                 tr.process_closed_candle("ETH", "1h", Candle(ts=7200, open=100.0, high=100.2, low=99.8, close=100.0))
-                tr.maybe_create_track("BTC", "1h", make_advice("BUY", "Cao", entry_price=100.0), candle_ts=7200)
+                self.assertIsNone(tr.maybe_create_track("BTC", "1h", make_advice("BUY", "Cao", entry_price=100.0), candle_ts=7200))
+                _seed_legacy_pending_track(tr, "BTC", "1h", make_advice("BUY", "Cao", entry_price=100.0), candle_ts=7200)
 
                 base_bars = [Candle(ts=10800 - i * 3600, open=100.0, high=100.2, low=99.8, close=100.0) for i in range(60, 0, -1)]
                 btc_bar = Candle(ts=10800, open=100.0, high=100.2, low=99.8, close=100.0)
@@ -12958,7 +13031,7 @@ class TestYahooFinanceCommodities(unittest.TestCase):
                     take_profit_1=90900.0,
                     tp_levels=[{"label": "TP1", "price": 90900.0}, {"label": "TP2", "price": 91350.0}, {"label": "TP3", "price": 91800.0}],
                 )
-                tr.maybe_create_track("BTC", "1h", btc_adv, candle_ts=t0)
+                _seed_legacy_pending_track(tr, "BTC", "1h", btc_adv, candle_ts=t0)
                 self.assertEqual(len(tr._active_tracks), 6)
 
                 buf_btc = CircularBuffer(300, "BTC", "1h")
@@ -13044,7 +13117,7 @@ class TestYahooFinanceCommodities(unittest.TestCase):
                     take_profit_1=90900.0,
                     tp_levels=[{"label": "TP1", "price": 90900.0}, {"label": "TP2", "price": 91350.0}, {"label": "TP3", "price": 91800.0}],
                 )
-                tr.maybe_create_track("BTC", "1h", btc_adv, candle_ts=t0)
+                _seed_legacy_pending_track(tr, "BTC", "1h", btc_adv, candle_ts=t0)
 
                 btc_hist = [Candle(ts=t0 - (59 - i) * 3600, open=90100.0, high=90200.0, low=90050.0, close=90100.0) for i in range(60)]
                 wti_hist = [Candle(ts=t0 - (59 - i) * 3600, open=80.0, high=80.2, low=79.8, close=80.0) for i in range(60)]
@@ -13273,6 +13346,296 @@ class TestYahooFinanceCommodities(unittest.TestCase):
         self.assertEqual(q_inside["period1"], str(expected_aligned_p1))
         self.assertEqual(q_outside.get("range"), "60d")
         self.assertNotIn("period1", q_outside)
+
+
+class TestPortfolioConflictAndSlotPrecheck(unittest.TestCase):
+    """[R1]..[R5] Cross-timeframe same-asset gate, slot/cash pre-check, 4h priority, and no false ORDER_EXPIRED."""
+
+    def test_r1_cross_timeframe_same_asset_direction_blocked_open_and_pending(self):
+        """[R1] Active (OPEN or PENDING_ENTRY) same-(asset, direction) blocks sibling timeframe; opposite direction is allowed."""
+        import sqlite3
+        from aiohttp import web
+        from aiohttp.test_utils import TestServer
+        from engine import DiscordNotifier, make_advice
+
+        async def _run():
+            received: list[dict] = []
+
+            async def _hook(request):
+                received.append(await request.json())
+                return web.Response(status=204)
+
+            app = web.Application()
+            app.router.add_post("/api/webhooks/555/r1_gate_tok", _hook)
+            server = TestServer(app)
+            await server.start_server()
+            webhook_url = f"http://{server.host}:{server.port}/api/webhooks/555/r1_gate_tok"
+            notifier = DiscordNotifier(webhook_url, allow_loopback_for_test=True)
+            try:
+                with tempfile.TemporaryDirectory() as tmp_dir:
+                    db_path = os.path.join(tmp_dir, "r1_open.db")
+                    orch = IndicatorOrchestrator(tracker_db_path=db_path)
+                    orch._notifier = notifier
+                    tr = orch.outcome_tracker
+                    orch._startup_history_cutoff_ts[("ETH", "1h")] = 0
+                    orch._startup_history_cutoff_ts[("ETH", "4h")] = 0
+
+                    adv_sell = make_advice("SELL", "Cao", entry_price=1660.0)
+                    adv_buy = make_advice("BUY", "Cao", entry_price=1660.0)
+
+                    # 1) Create ETH 4h SELL -> fill to OPEN
+                    self.assertTrue(orch._create_track_and_dispatch_advice("ETH", "4h", adv_sell, candle_ts=1000))
+                    tr.process_closed_candle("ETH", "4h", Candle(ts=15400, open=1660.0, high=1662.0, low=1658.0, close=1660.0))
+                    self.assertEqual(tr._active_tracks["ETH_4h"].status, TrackStatus.OPEN.value)
+                    await asyncio.gather(*list(orch._active_dispatch_tasks))
+                    self.assertEqual(len(received), 1)
+
+                    # 2) Sibling ETH 1h SELL MUST be skipped at gate (0 DB rows, 0 Discord alerts)
+                    self.assertIsNone(tr.maybe_create_track("ETH", "1h", adv_sell, candle_ts=15400))
+                    self.assertTrue(orch._create_track_and_dispatch_advice("ETH", "1h", adv_sell, candle_ts=15400))
+                    self.assertEqual(tr._stream_create_status[("ETH", "1h")], "skipped")
+                    self.assertNotIn("ETH_1h", tr._active_tracks)
+                    await asyncio.gather(*list(orch._active_dispatch_tasks))
+                    self.assertEqual(len(received), 1)
+
+                    # 3) Opposite direction ETH 1h BUY IS permitted while ETH 4h SELL is OPEN
+                    tr_opp = tr.maybe_create_track("ETH", "1h", adv_buy, candle_ts=15400)
+                    self.assertIsNotNone(tr_opp)
+                    self.assertEqual(tr_opp.direction, "BUY")
+
+                    conn = sqlite3.connect(db_path)
+                    try:
+                        cnt = conn.execute("SELECT COUNT(*) FROM signal_tracks WHERE asset='ETH'").fetchone()[0]
+                    finally:
+                        conn.close()
+                    self.assertEqual(cnt, 2)
+
+                    # 4) SQLite defense-in-depth blocks even if in-memory _active_tracks cache is missing ETH_4h
+                    db_fallback = os.path.join(tmp_dir, "r1_sql.db")
+                    tr_sql = SignalOutcomeTracker(db_path=db_fallback)
+                    self.assertIsNotNone(tr_sql.maybe_create_track("ETH", "4h", adv_sell, candle_ts=1000))
+                    # Same-timeframe pending blocks too (5th check in PENDING_ENTRY state)
+                    self.assertIsNone(tr_sql.maybe_create_track("ETH", "1h", adv_sell, candle_ts=1000))
+                    tr_sql._active_tracks.pop("ETH_4h", None)
+                    self.assertIsNone(tr_sql.maybe_create_track("ETH", "1h", adv_sell, candle_ts=4600))
+            finally:
+                await notifier.close()
+                await server.close()
+
+        asyncio.run(_run())
+
+    def test_r2_slot_and_reserved_cash_precheck(self):
+        """[R2] Reserved PENDING_ENTRY + OPEN tracks enforce MAX_ACTIVE_POSITIONS=5 and unreserved free_cash before creation."""
+        from engine import make_advice
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tr = SignalOutcomeTracker(db_path=os.path.join(tmp_dir, "r2_slots.db"))
+            adv = make_advice("BUY", "Cao", entry_price=100.0)
+
+            # 3 OPEN + 2 PENDING_ENTRY = 5 reserved slots
+            for a in ("BTC", "ETH", "XAU"):
+                self.assertIsNotNone(tr.maybe_create_track(a, "1h", adv, candle_ts=1000))
+                tr.process_closed_candle(a, "1h", Candle(ts=4600, open=100.0, high=100.2, low=99.8, close=100.0))
+            for a in ("SOL", "WTI"):
+                self.assertIsNotNone(tr.maybe_create_track(a, "1h", adv, candle_ts=4600))
+
+            self.assertEqual(len(tr._active_tracks), 5)
+            # 6th asset rejected cleanly at gate
+            self.assertIsNone(tr.maybe_create_track("BRENT", "1h", adv, candle_ts=4600))
+            self.assertEqual(tr._stream_create_status[("BRENT", "1h")], "skipped")
+
+            # Reserved free_cash check: free_cash=29.0 with 1 PENDING_ENTRY (needs 15.0375) leaves 13.9625 < 15.0375
+            tr2 = SignalOutcomeTracker(db_path=os.path.join(tmp_dir, "r2_cash.db"))
+            tr2.free_cash = 29.0
+            self.assertIsNotNone(tr2.maybe_create_track("BTC", "1h", adv, candle_ts=1000))
+            self.assertIsNone(tr2.maybe_create_track("ETH", "1h", adv, candle_ts=1000))
+
+            # Once free_cash covers 2 reserved entries (35.0 - 15.0375 = 19.9625 >= 15.0375), creation succeeds
+            tr2.free_cash = 35.0
+            self.assertIsNotNone(tr2.maybe_create_track("ETH", "1h", adv, candle_ts=1000))
+
+    def test_r3_prioritizes_4h_over_1h_at_shared_close_live_and_replay(self):
+        """[R3] Shared 4h+1h close runs 4h before 1h in live & replay while preserving TIMEFRAME_ORDER semantics."""
+        import sqlite3
+        from aiohttp import web
+        from aiohttp.test_utils import TestServer
+        from engine import DiscordNotifier, TIMEFRAME_ORDER, make_advice
+
+        self.assertEqual(TIMEFRAME_ORDER, {"1h": 1, "4h": 2})
+        self.assertIn("4 giờ (dài hạn hơn)", ConfluenceDecisionEngine(CONFIG)._get_relative_tf_label("1h", "4h"))
+        self.assertIn("1 giờ (ngắn hạn hơn)", ConfluenceDecisionEngine(CONFIG)._get_relative_tf_label("4h", "1h"))
+
+        async def _run_live():
+            received: list[dict] = []
+
+            async def _hook(request):
+                received.append(await request.json())
+                return web.Response(status=204)
+
+            app = web.Application()
+            app.router.add_post("/api/webhooks/666/r3_prio_tok", _hook)
+            server = TestServer(app)
+            await server.start_server()
+            notifier = DiscordNotifier(f"http://{server.host}:{server.port}/api/webhooks/666/r3_prio_tok", allow_loopback_for_test=True)
+            orig_assets = dict(CONFIG["assets"])
+            try:
+                with tempfile.TemporaryDirectory() as tmp_dir:
+                    db_path = os.path.join(tmp_dir, "r3_live.db")
+                    orch = IndicatorOrchestrator(tracker_db_path=db_path)
+                    orch._notifier = notifier
+                    CONFIG["assets"] = {
+                        "ETH": {**orig_assets["ETH"], "enabled": True, "timeframes": ["1h", "4h"]},
+                    }
+                    t_shared = 1795449600  # 2026-11-23 16:00:00 UTC (shared 1h & 4h close)
+                    hist_1h = [Candle(ts=t_shared - (60 - i) * 3600, open=1700.0, high=1702.0, low=1698.0, close=1700.0) for i in range(60)]
+                    hist_4h = [Candle(ts=t_shared - (60 - i) * 14400, open=1700.0, high=1702.0, low=1698.0, close=1700.0) for i in range(60)]
+                    orch._bufs["ETH"] = {
+                        "1h": CircularBuffer(300, "ETH", "1h"),
+                        "4h": CircularBuffer(300, "ETH", "4h"),
+                    }
+                    for c in hist_1h:
+                        orch._bufs["ETH"]["1h"].push(c)
+                    for c in hist_4h:
+                        orch._bufs["ETH"]["4h"].push(c)
+                    orch._last_processed_close_ts[("ETH", "1h")] = t_shared - 3600
+                    orch._last_processed_close_ts[("ETH", "4h")] = t_shared - 14400
+                    orch._startup_history_cutoff_ts[("ETH", "1h")] = t_shared - 3600
+                    orch._startup_history_cutoff_ts[("ETH", "4h")] = t_shared - 14400
+
+                    bar_1h = Candle(ts=t_shared, open=1700.0, high=1702.0, low=1698.0, close=1699.0)
+                    bar_4h = Candle(ts=t_shared, open=1700.0, high=1702.0, low=1698.0, close=1699.0)
+
+                    async def _mock_fetch(asset, cfg, tf, limit=5, observed_at_utc=None, start_ts_utc=None):
+                        return [bar_1h] if tf == "1h" else [bar_4h]
+
+                    orch._fetch = _mock_fetch
+                    orch._effective_observed_ts = lambda cfg, now_ts=None: t_shared + 30
+                    orch._rules.evaluate = lambda *a, **kw: []
+                    orch._compute_advice_for_asset = lambda asset, tf, ind, decision_ts_utc=None: make_advice("SELL", "Cao", entry_price=1699.0)
+
+                    # Intentionally pass 1h before 4h in due_tfs to ensure 4h priority still wins
+                    await orch._process_portfolio_close({"ETH": ["1h", "4h"]}, target_close_ts=t_shared)
+                    await asyncio.gather(*list(orch._active_dispatch_tasks))
+
+                    conn = sqlite3.connect(db_path)
+                    try:
+                        rows = conn.execute("SELECT timeframe, direction, status FROM signal_tracks WHERE asset='ETH'").fetchall()
+                    finally:
+                        conn.close()
+                    self.assertEqual(rows, [("4h", "SELL", TrackStatus.PENDING_ENTRY.value)])
+                    self.assertEqual(len(received), 1)
+                    self.assertIn("ETH 4h | SELL", received[0]["content"])
+            finally:
+                CONFIG["assets"] = orig_assets
+                await notifier.close()
+                await server.close()
+
+        asyncio.run(_run_live())
+
+        # Verify replay path (_replay_synced_and_backfill_portfolio) also prioritizes 4h before 1h
+        with tempfile.TemporaryDirectory() as tmp_dir2:
+            db_rep = os.path.join(tmp_dir2, "r3_rep.db")
+            orch_rep = IndicatorOrchestrator(tracker_db_path=db_rep)
+            t_shared = 1795449600
+            hist_1h = [Candle(ts=t_shared - (60 - i) * 3600, open=1700.0, high=1702.0, low=1698.0, close=1700.0) for i in range(60)]
+            hist_4h = [Candle(ts=t_shared - (60 - i) * 14400, open=1700.0, high=1702.0, low=1698.0, close=1700.0) for i in range(60)]
+            orch_rep._bufs["ETH"] = {
+                "1h": CircularBuffer(300, "ETH", "1h"),
+                "4h": CircularBuffer(300, "ETH", "4h"),
+            }
+            for c in hist_1h:
+                orch_rep._bufs["ETH"]["1h"].push(c)
+            for c in hist_4h:
+                orch_rep._bufs["ETH"]["4h"].push(c)
+            bar_1h = Candle(ts=t_shared, open=1700.0, high=1702.0, low=1698.0, close=1699.0)
+            bar_4h = Candle(ts=t_shared, open=1700.0, high=1702.0, low=1698.0, close=1699.0)
+            orch_rep._rules.evaluate = lambda *a, **kw: []
+            orch_rep._compute_advice_for_asset = lambda asset, tf, ind, decision_ts_utc=None: make_advice("SELL", "Cao", entry_price=1699.0)
+            orch_rep._replay_synced_and_backfill_asset(
+                "ETH",
+                ["1h", "4h"],
+                {"1h": hist_1h + [bar_1h], "4h": hist_4h + [bar_4h]},
+                {"1h": hist_1h + [bar_1h], "4h": hist_4h + [bar_4h]},
+                {"1h": t_shared - 3600, "4h": t_shared - 14400},
+            )
+            conn_rep = sqlite3.connect(db_rep)
+            try:
+                rep_rows = conn_rep.execute("SELECT timeframe, direction FROM signal_tracks WHERE asset='ETH'").fetchall()
+            finally:
+                conn_rep.close()
+            self.assertEqual(rep_rows, [("4h", "SELL")])
+
+    def test_r4_defensive_open_position_rejection_never_emits_order_expired_while_natural_expiry_does(self):
+        """[R4] Defensive sim.open_position() rejection closes EXPIRED without ORDER_EXPIRED Discord alert; natural expiry/INVALIDATED still emit."""
+        from aiohttp import web
+        from aiohttp.test_utils import TestServer
+        from engine import DiscordNotifier, make_advice
+
+        async def _run():
+            received: list[dict] = []
+
+            async def _hook(request):
+                received.append(await request.json())
+                return web.Response(status=204)
+
+            app = web.Application()
+            app.router.add_post("/api/webhooks/777/r4_exp_tok", _hook)
+            server = TestServer(app)
+            await server.start_server()
+            notifier = DiscordNotifier(f"http://{server.host}:{server.port}/api/webhooks/777/r4_exp_tok", allow_loopback_for_test=True)
+            try:
+                with tempfile.TemporaryDirectory() as tmp_dir:
+                    orch = IndicatorOrchestrator(tracker_db_path=os.path.join(tmp_dir, "r4_exp.db"))
+                    orch._notifier = notifier
+                    tr = orch.outcome_tracker
+
+                    # Case A: Defensive rejection on pre-seeded ETH 1h SELL when ETH 4h SELL is OPEN -> 0 Discord alerts
+                    adv_eth = make_advice("SELL", "Cao", entry_price=1660.0)
+                    tr.maybe_create_track("ETH", "4h", adv_eth, candle_ts=1000)
+                    tr.process_closed_candle("ETH", "4h", Candle(ts=15400, open=1660.0, high=1662.0, low=1658.0, close=1660.0))
+                    tr.consume_lifecycle_events()
+
+                    _seed_legacy_pending_track(tr, "ETH", "1h", adv_eth, candle_ts=15400)
+                    res_rej = tr.process_closed_candle("ETH", "1h", Candle(ts=19000, open=1660.0, high=1661.0, low=1659.0, close=1660.0))
+                    self.assertEqual(res_rej.status, TrackStatus.EXPIRED.value)
+                    self.assertIn("REJECTED_CONCURRENT_SAME_ASSET", res_rej.result_note)
+                    self.assertEqual(tr.consume_lifecycle_events(), [])
+                    await asyncio.gather(*list(orch._active_dispatch_tasks))
+                    self.assertEqual(len(received), 0)
+
+                    # Case B: Natural 5-bar timeout on XAU & INVALIDATED on SOL -> BOTH emit ORDER_EXPIRED
+                    adv_xau_lim = TradeAdvice(
+                        action="BUY", confidence="Cao", confidence_score=4,
+                        entry_type="wait_pullback", entry_zone=2500.0, take_profit_1=2550.0,
+                    )
+                    tr.maybe_create_track("XAU", "1h", adv_xau_lim, candle_ts=1000)
+                    for i in range(1, 6):
+                        tr.process_closed_candle("XAU", "1h", Candle(ts=1000 + i * 3600, open=2600.0, high=2610.0, low=2590.0, close=2600.0))
+                    orch._dispatch_live_tracker_events()
+                    await asyncio.gather(*list(orch._active_dispatch_tasks))
+
+                    adv_sol_lim = TradeAdvice(
+                        action="BUY", confidence="Cao", confidence_score=4,
+                        entry_type="wait_pullback", entry_zone=150.0, take_profit_1=155.0,
+                    )
+                    tr.maybe_create_track("SOL", "1h", adv_sol_lim, candle_ts=1000)
+                    adv_sol_inv = TradeAdvice(
+                        action="BUY", confidence="Cao", confidence_score=4,
+                        entry_type="wait_pullback", entry_zone=150.0, take_profit_1=155.0,
+                        validity={"status": AdviceValidityStatus.INVALIDATED.value},
+                    )
+                    tr.process_closed_candle("SOL", "1h", Candle(ts=4600, open=160.0, high=162.0, low=158.0, close=160.0), latest_advice=adv_sol_inv)
+                    orch._dispatch_live_tracker_events()
+                    await asyncio.gather(*list(orch._active_dispatch_tasks))
+
+                    self.assertEqual(len(received), 2)
+                    self.assertIn("HẾT HẠN | XAU 1h | BUY", received[0]["content"])
+                    self.assertIn("HẾT HẠN | SOL 1h | BUY", received[1]["content"])
+            finally:
+                await notifier.close()
+                await server.close()
+
+        asyncio.run(_run())
 
 
 if __name__ == "__main__":

@@ -1245,6 +1245,12 @@ def calc_x5dca_tp_levels(
 
 
 TIMEFRAME_ORDER = {"1h": 1, "4h": 2}
+TRACKER_TF_PRIORITY: dict[str, int] = {"4h": 1, "1h": 2}
+
+
+def _tracker_tf_rank(tf: str) -> int:
+    """Return portfolio/tracker allocation priority rank (4h before 1h at shared closes)."""
+    return TRACKER_TF_PRIORITY.get(str(tf), 99)
 
 
 @dataclass
@@ -3246,6 +3252,38 @@ class SignalOutcomeTracker:
         except Exception as exc:
             logger.warning(f"[Tracker] Database trim error: {exc}")
 
+    _ACTIVE_TRACK_STATUSES = (
+        TrackStatus.PENDING_ENTRY.value,
+        TrackStatus.OPEN.value,
+        TrackStatus.PARTIAL_TP1.value,
+        TrackStatus.PARTIAL_TP2.value,
+    )
+
+    def _check_portfolio_eligibility(self, asset: str, timeframe: str, direction: str) -> Optional[str]:
+        """Single Source of Truth portfolio pre-check mirroring X5DCASimulator.open_position()."""
+        for other in self._active_tracks.values():
+            if other.status not in self._ACTIVE_TRACK_STATUSES:
+                continue
+            if other.asset == asset and other.direction == direction:
+                return "REJECTED_CONCURRENT_SAME_ASSET"
+
+        reserved_slots = sum(
+            1 for tr in self._active_tracks.values() if tr.status in self._ACTIVE_TRACK_STATUSES
+        )
+        if reserved_slots >= int(self._sim_cfg.MAX_ACTIVE_POSITIONS):
+            return "REJECTED_SLOT_LIMIT"
+
+        fixed_margin = float(self._sim_cfg.INITIAL_EQUITY) * float(self._sim_cfg.INITIAL_MARGIN_PCT)
+        req_cash = fixed_margin + fixed_margin * float(self._sim_cfg.LEVERAGE) * float(self._sim_cfg.TAKER_FEE)
+        pending_cnt = sum(
+            1 for tr in self._active_tracks.values() if tr.status == TrackStatus.PENDING_ENTRY.value
+        )
+        available_cash = float(self.free_cash) - pending_cnt * req_cash
+        if available_cash < req_cash:
+            return "REJECTED_INSUFFICIENT_FUNDS"
+
+        return None
+
     def should_create_track(self, advice: TradeAdvice, asset: str, timeframe: str) -> bool:
         """Deduplication & eligibility rules for creating a new SignalTrack."""
         enabled_tfs = self.config.get("TRACKER_ENABLED_TIMEFRAMES", ["1h", "4h"])
@@ -3275,13 +3313,7 @@ class SignalOutcomeTracker:
         stream_key = f"{asset}_{timeframe}"
         active = self._active_tracks.get(stream_key)
         if active:
-            active_statuses = (
-                TrackStatus.PENDING_ENTRY.value,
-                TrackStatus.OPEN.value,
-                TrackStatus.PARTIAL_TP1.value,
-                TrackStatus.PARTIAL_TP2.value,
-            )
-            if active.status in active_statuses:
+            if active.status in self._ACTIVE_TRACK_STATUSES:
                 if active.direction != advice.action:
                     logger.warning(
                         f"[Tracker] [{asset} {timeframe}] Opposite advice {advice.action} received while "
@@ -3289,6 +3321,13 @@ class SignalOutcomeTracker:
                         f"Preserving existing track until resolution."
                     )
                 return False
+
+        reject_reason = self._check_portfolio_eligibility(asset, timeframe, advice.action)
+        if reject_reason is not None:
+            logger.info(
+                f"[Tracker] Skipping [{asset} {timeframe} {advice.action}] at eligibility gate: {reject_reason}"
+            )
+            return False
 
         return True
 
@@ -3334,6 +3373,7 @@ class SignalOutcomeTracker:
         # 1) Never create a track older than or equal to any already-recorded track on the same stream
         #    (e.g. startup trimmed advice to T+3h when DB already holds a track at T+4h..T+5h).
         # 2) Never create a track inside an active/overlapping lifetime of an earlier track.
+        # 3) Defense-in-depth SQLite check for active same-(asset, direction) across any timeframe.
         try:
             with self._get_connection() as conn:
                 overlap_row = conn.execute(
@@ -3349,10 +3389,28 @@ class SignalOutcomeTracker:
                     """,
                     (asset, timeframe, int(candle_ts), int(candle_ts)),
                 ).fetchone()
+                concurrent_row = None
+                if overlap_row is None:
+                    placeholders = ",".join("?" for _ in self._ACTIVE_TRACK_STATUSES)
+                    concurrent_row = conn.execute(
+                        f"""
+                        SELECT track_id, timeframe, status FROM signal_tracks
+                        WHERE asset = ? AND direction = ?
+                          AND status IN ({placeholders})
+                        LIMIT 1
+                        """,
+                        (asset, advice.action, *self._ACTIVE_TRACK_STATUSES),
+                    ).fetchone()
             if overlap_row is not None:
                 logger.info(
                     f"[Tracker] Skipping retroactive/overlapping track at {candle_ts} for [{asset} {timeframe}]: "
                     f"conflicts with recorded track {overlap_row['track_id'][:8]}."
+                )
+                return None
+            if concurrent_row is not None:
+                logger.info(
+                    f"[Tracker] Skipping concurrent same-asset track at {candle_ts} for [{asset} {timeframe} {advice.action}]: "
+                    f"DB holds active {concurrent_row['timeframe']} track {concurrent_row['track_id'][:8]} ({concurrent_row['status']})."
                 )
                 return None
         except Exception as exc:
@@ -3866,7 +3924,8 @@ class SignalOutcomeTracker:
                     track.status = TrackStatus.EXPIRED.value
                     track.closed_at_ts = int(candle.ts)
                     track.result_note = f"Từ chối mở vị thế khi khớp Entry ({reason_code})."
-                    return _commit_pending_expired()
+                    self._last_lifecycle_events = []
+                    return _commit_or_rollback(finish=True, persist_free_cash=False)
 
                 self.free_cash = float(sim.free_cash)
                 track.status = TrackStatus.OPEN.value
@@ -10298,7 +10357,9 @@ class IndicatorOrchestrator:
             db_halted_tfs_by_asset[asset] = set()
             pending_cps_by_asset[asset] = {}
 
-            for tf in asset_tfs:
+            per_tf_stage: dict[str, tuple[Optional[CircularBuffer], list[Candle], list[Candle], bool]] = {}
+            ordered_asset_tfs = sorted(asset_tfs, key=_tracker_tf_rank)
+            for tf in ordered_asset_tfs:
                 orig_buf = orig_bufs.get(tf)
                 synced_bars = synced_staged.get(tf, [])
                 if not synced_bars:
@@ -10371,6 +10432,26 @@ class IndicatorOrchestrator:
                     for uc in unsynced_candidates:
                         unsynced_by_ts.setdefault(int(uc.ts), []).append((asset, tf, uc))
 
+                per_tf_stage[tf] = (orig_buf, synced_bars, replay_bars, tail_only)
+
+            non_tail_starts = [
+                int(rb[0].ts)
+                for _tf_k, (_ob, _sb, rb, is_tail) in per_tf_stage.items()
+                if not is_tail and rb
+            ]
+            if non_tail_starts and not has_empty_peer:
+                peer_cutoff = min(non_tail_starts)
+                for tf_k in list(per_tf_stage.keys()):
+                    ob_k, sb_k, rb_k, is_tail = per_tf_stage[tf_k]
+                    if is_tail:
+                        aligned_rb = [c for c in sb_k if int(c.ts) >= peer_cutoff]
+                        if aligned_rb:
+                            per_tf_stage[tf_k] = (ob_k, sb_k, aligned_rb, is_tail)
+
+            for tf in ordered_asset_tfs:
+                if tf not in per_tf_stage:
+                    continue
+                orig_buf, synced_bars, replay_bars, _is_tail = per_tf_stage[tf]
                 if not replay_bars:
                     continue
 
@@ -10420,7 +10501,7 @@ class IndicatorOrchestrator:
                     ]
                     sync_items = sorted(
                         raw_sync_items,
-                        key=lambda x: (asset_rank_map.get(x[0], 0), TIMEFRAME_ORDER.get(x[1], 99)),
+                        key=lambda x: (asset_rank_map.get(x[0], 0), _tracker_tf_rank(x[1])),
                     )
                     step_inds: dict[tuple[str, str], Optional[dict]] = {}
                     for a, tf, next_c in sync_items:
@@ -10454,7 +10535,7 @@ class IndicatorOrchestrator:
 
                     ordered_tracker_items = sorted(
                         tracker_entries.values(),
-                        key=lambda x: (asset_rank_map.get(x[0], 0), TIMEFRAME_ORDER.get(x[1], 99)),
+                        key=lambda x: (asset_rank_map.get(x[0], 0), _tracker_tf_rank(x[1])),
                     )
 
                     # 3a. Evaluate OPEN / PARTIAL_TP exits & lifecycles FIRST across all assets & TFs at ts_step
@@ -11721,7 +11802,7 @@ class IndicatorOrchestrator:
             entries = self._deferred_capital_entries_by_ts.pop(d_ts, [])
             for a, tf, next_c, adv_next in sorted(
                 entries,
-                key=lambda item: (cfg_order.get(item[0], len(cfg_order)), item[0], TIMEFRAME_ORDER.get(item[1], 99)),
+                key=lambda item: (cfg_order.get(item[0], len(cfg_order)), item[0], _tracker_tf_rank(item[1])),
             ):
                 self._execute_pass3b_entry(a, tf, next_c, adv_next, ts_step=d_ts)
 
@@ -12014,7 +12095,7 @@ class IndicatorOrchestrator:
                         self._pending_simultaneous_batches.pop(asset, None)
                 target_deferred_by_asset[asset] = target_deferred
 
-                for tf in due_tfs:
+                for tf in sorted(due_tfs, key=_tracker_tf_rank):
                     buf, last_proc, to_push, new_closed = staged[tf]
                     if last_proc == 0 and len(buf) == 0 and new_closed:
                         boot_cutoff = int(target_close_ts) if target_close_ts is not None else int(new_closed[-1].ts)
@@ -12124,7 +12205,7 @@ class IndicatorOrchestrator:
 
                 step_items_sorted = sorted(
                     ready_items,
-                    key=lambda item: (asset_rank_map.get(item[0], 0), TIMEFRAME_ORDER.get(item[1], 99)),
+                    key=lambda item: (asset_rank_map.get(item[0], 0), _tracker_tf_rank(item[1])),
                 )
 
                 step_inds: dict[tuple[str, str], Optional[dict]] = {}
@@ -12216,7 +12297,7 @@ class IndicatorOrchestrator:
                             for uc in raw_to_push_by_asset_tf[(a, tf)]:
                                 if (a, tf, int(uc.ts)) in deferred_pairs:
                                     continue
-                                unsynced_live.append((int(uc.ts), asset_rank_map.get(a, 0), TIMEFRAME_ORDER.get(tf, 99), a, tf, uc))
+                                unsynced_live.append((int(uc.ts), asset_rank_map.get(a, 0), _tracker_tf_rank(tf), a, tf, uc))
                 deferred_live_streams: set[tuple[str, str]] = set()
                 for _, _, _, ua, utf, uc in sorted(unsynced_live, key=lambda x: (x[0], x[1], x[2])):
                     if (ua, utf) in deferred_live_streams or utf in db_halted_tfs_by_asset[ua]:
