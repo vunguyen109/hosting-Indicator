@@ -1,0 +1,213 @@
+"""Deterministic Decimal contract sizing and full X5-DCA ladder validation for OKX SWAP."""
+
+from __future__ import annotations
+
+from decimal import Decimal, InvalidOperation, ROUND_DOWN, ROUND_HALF_UP
+from typing import Any, Optional, Sequence
+
+from execution.models import InstrumentSpec, OrderPlan
+
+_ONE = Decimal("1")
+_ZERO = Decimal("0")
+
+
+def floor_to_step(value: Decimal, step: Decimal) -> Decimal:
+    """Round `value` down to an exact non-negative multiple of `step`."""
+    if step <= _ZERO or value <= _ZERO:
+        return _ZERO
+    steps = (value / step).to_integral_value(rounding=ROUND_DOWN)
+    res = (steps * step).normalize()
+    return res if res != _ZERO else _ZERO
+
+
+def round_to_tick(price: Decimal, tick: Decimal) -> Decimal:
+    """Round `price` to nearest multiple of `tick` using ROUND_HALF_UP."""
+    if tick <= _ZERO or price <= _ZERO:
+        return _ZERO
+    ticks = (price / tick).to_integral_value(rounding=ROUND_HALF_UP)
+    if ticks <= _ZERO:
+        ticks = _ONE
+    return (ticks * tick).normalize()
+
+
+def _is_exact_step_multiple(value: Decimal, step: Decimal) -> bool:
+    if value <= _ZERO or step <= _ZERO:
+        return False
+    return (value % step) == _ZERO
+
+
+def build_order_plan(
+    spec: Optional[InstrumentSpec],
+    direction: str,
+    entry_type: str,
+    planned_entry: Any,
+    equity_usdt: Decimal,
+    initial_margin_pct: Decimal = Decimal("0.15"),
+    leverage: Decimal = Decimal("5"),
+    tp_tiers: Sequence[Decimal] = (Decimal("0.010"), Decimal("0.015"), Decimal("0.020")),
+    tp_pcts: Sequence[Decimal] = (Decimal("0.40"), Decimal("0.35"), Decimal("0.25")),
+    dca_margin_loss_trigger: Decimal = Decimal("0.80"),
+    dca_notional_pct: Decimal = Decimal("0.25"),
+) -> tuple[Optional[OrderPlan], Optional[str], dict[str, Any]]:
+    """
+    Validate instrument specs and compute an exact Decimal order ladder:
+    - Entry contracts (floored to lot_sz, >= min_sz)
+    - 3 TP legs (exact split summing to entry_contracts with zero dust, each >= min_sz)
+    - DCA leg sized at the exact DCA trigger price (>= min_sz)
+    Returns `(OrderPlan, None, details)` on success or `(None, reason_code, details)` on rejection.
+    """
+    dir_norm = str(direction or "").strip().upper()
+    entry_norm = str(entry_type or "now").strip().lower()
+
+    try:
+        entry_dec = planned_entry if isinstance(planned_entry, Decimal) else Decimal(str(planned_entry))
+    except (InvalidOperation, ValueError, TypeError):
+        return None, "REJECTED_INVALID_SPEC", {"reason": "invalid_planned_entry", "planned_entry": str(planned_entry)}
+
+    if spec is None:
+        return None, "REJECTED_INVALID_SPEC", {"reason": "missing_instrument_spec"}
+
+    if (
+        spec.state != "live"
+        or spec.ct_val <= _ZERO
+        or spec.min_sz <= _ZERO
+        or spec.lot_sz <= _ZERO
+        or spec.tick_sz <= _ZERO
+        or spec.max_lev <= _ZERO
+        or dir_norm not in ("BUY", "SELL")
+        or entry_dec <= _ZERO
+        or not entry_dec.is_finite()
+        or equity_usdt <= _ZERO
+        or initial_margin_pct <= _ZERO
+        or leverage <= _ZERO
+        or leverage > spec.max_lev
+        or len(tp_tiers) != 3
+        or len(tp_pcts) != 3
+        or dca_margin_loss_trigger <= _ZERO
+        or dca_notional_pct <= _ZERO
+    ):
+        return None, "REJECTED_INVALID_SPEC", {
+            "inst_id": spec.inst_id,
+            "state": spec.state,
+            "ct_val": str(spec.ct_val),
+            "min_sz": str(spec.min_sz),
+            "lot_sz": str(spec.lot_sz),
+            "tick_sz": str(spec.tick_sz),
+            "max_lev": str(spec.max_lev),
+            "leverage": str(leverage),
+            "equity_usdt": str(equity_usdt),
+            "planned_entry": str(entry_dec),
+            "direction": dir_norm,
+        }
+
+    entry_price = round_to_tick(entry_dec, spec.tick_sz)
+    if entry_price <= _ZERO:
+        return None, "REJECTED_INVALID_SPEC", {"reason": "entry_price_rounded_to_zero"}
+
+    target_notional = equity_usdt * initial_margin_pct * leverage
+    per_contract_notional = entry_price * spec.ct_val
+    if per_contract_notional <= _ZERO:
+        return None, "REJECTED_INVALID_SPEC", {"reason": "invalid_contract_notional"}
+
+    raw_entry_contracts = target_notional / per_contract_notional
+    entry_contracts = floor_to_step(raw_entry_contracts, spec.lot_sz)
+
+    if entry_contracts < spec.min_sz:
+        return None, "REJECTED_MIN_SIZE", {
+            "inst_id": spec.inst_id,
+            "target_notional": str(target_notional),
+            "entry_price": str(entry_price),
+            "raw_entry_contracts": str(raw_entry_contracts),
+            "entry_contracts": str(entry_contracts),
+            "min_sz": str(spec.min_sz),
+            "lot_sz": str(spec.lot_sz),
+        }
+
+    actual_entry_notional = entry_contracts * per_contract_notional
+
+    # Split TP ladder across 3 tiers with zero unallocated dust
+    tp1_sz = floor_to_step(entry_contracts * tp_pcts[0], spec.lot_sz)
+    tp2_sz = floor_to_step(entry_contracts * tp_pcts[1], spec.lot_sz)
+    tp3_sz = (entry_contracts - tp1_sz - tp2_sz).normalize()
+
+    if (
+        tp1_sz < spec.min_sz
+        or tp2_sz < spec.min_sz
+        or tp3_sz < spec.min_sz
+        or not _is_exact_step_multiple(tp1_sz, spec.lot_sz)
+        or not _is_exact_step_multiple(tp2_sz, spec.lot_sz)
+        or not _is_exact_step_multiple(tp3_sz, spec.lot_sz)
+        or (tp1_sz + tp2_sz + tp3_sz) != entry_contracts
+    ):
+        return None, "REJECTED_LADDER_UNSPLITTABLE", {
+            "inst_id": spec.inst_id,
+            "leg": "tp_ladder",
+            "entry_contracts": str(entry_contracts),
+            "tp_contracts": [str(tp1_sz), str(tp2_sz), str(tp3_sz)],
+            "min_sz": str(spec.min_sz),
+            "lot_sz": str(spec.lot_sz),
+        }
+
+    tp_mults = tuple(
+        (_ONE + tier) if dir_norm == "BUY" else (_ONE - tier)
+        for tier in tp_tiers
+    )
+    if any(m <= _ZERO for m in tp_mults):
+        return None, "REJECTED_INVALID_SPEC", {"reason": "non_positive_tp_multiplier"}
+
+    tp_prices = tuple(round_to_tick(entry_price * m, spec.tick_sz) for m in tp_mults)
+    if any(p <= _ZERO for p in tp_prices):
+        return None, "REJECTED_INVALID_SPEC", {"reason": "non_positive_tp_price"}
+
+    # Validate DCA contract size at the actual DCA trigger price
+    dca_move_pct = dca_margin_loss_trigger / leverage
+    raw_dca_price = (
+        entry_price * (_ONE - dca_move_pct)
+        if dir_norm == "BUY"
+        else entry_price * (_ONE + dca_move_pct)
+    )
+    if raw_dca_price <= _ZERO:
+        return None, "REJECTED_INVALID_SPEC", {"reason": "non_positive_dca_price", "raw_dca_price": str(raw_dca_price)}
+    dca_trigger_price = round_to_tick(raw_dca_price, spec.tick_sz)
+
+    dca_target_notional = actual_entry_notional * dca_notional_pct
+    dca_per_contract_notional = dca_trigger_price * spec.ct_val
+    dca_contracts = floor_to_step(dca_target_notional / dca_per_contract_notional, spec.lot_sz)
+
+    if dca_contracts < spec.min_sz or not _is_exact_step_multiple(dca_contracts, spec.lot_sz):
+        return None, "REJECTED_LADDER_UNSPLITTABLE", {
+            "inst_id": spec.inst_id,
+            "leg": "dca",
+            "entry_contracts": str(entry_contracts),
+            "actual_entry_notional": str(actual_entry_notional),
+            "dca_trigger_price": str(dca_trigger_price),
+            "dca_target_notional": str(dca_target_notional),
+            "dca_contracts": str(dca_contracts),
+            "min_sz": str(spec.min_sz),
+            "lot_sz": str(spec.lot_sz),
+        }
+
+    dca_actual_notional = dca_contracts * dca_per_contract_notional
+
+    plan = OrderPlan(
+        inst_id=spec.inst_id,
+        direction=dir_norm,
+        entry_type=entry_norm,
+        entry_price=entry_price,
+        entry_contracts=entry_contracts,
+        entry_notional_usdt=actual_entry_notional.normalize(),
+        tp_prices=(tp_prices[0], tp_prices[1], tp_prices[2]),
+        tp_contracts=(tp1_sz, tp2_sz, tp3_sz),
+        dca_trigger_price=dca_trigger_price,
+        dca_contracts=dca_contracts,
+        dca_notional_usdt=dca_actual_notional.normalize(),
+        leverage=leverage,
+    )
+    return plan, None, {
+        "inst_id": spec.inst_id,
+        "entry_contracts": str(entry_contracts),
+        "tp_contracts": [str(tp1_sz), str(tp2_sz), str(tp3_sz)],
+        "dca_contracts": str(dca_contracts),
+        "entry_notional_usdt": str(plan.entry_notional_usdt),
+        "dca_notional_usdt": str(plan.dca_notional_usdt),
+    }

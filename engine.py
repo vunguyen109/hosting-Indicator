@@ -34,6 +34,7 @@ import urllib.parse
 import uuid
 from collections import deque
 from dataclasses import dataclass, field
+from decimal import Decimal
 from logging.handlers import RotatingFileHandler
 from typing import Any, Optional
 
@@ -60,6 +61,13 @@ from x5dca_simulation import (
     PositionStatus as X5PositionStatus,
     SimConfig as X5SimConfig,
     X5DCASimulator,
+)
+from execution import (
+    DEFAULT_EXECUTION_ASSETS,
+    ExecutionConfig,
+    ExecutionManager,
+    SignalIntentRequest,
+    make_signal_key,
 )
 
 
@@ -442,6 +450,15 @@ CONFIG = {
     "DISCORD_RULE_SIGNALS_ENABLED": False,
     "DISCORD_STARTUP_ALERT_ENABLED": False,
     "DISCORD_DISK_ALERT_ENABLED": False,
+
+    # ---- Execution Gateway (Phase 1: OFF -> SHADOW) -----------------------
+    "EXECUTION_MODE":           os.environ.get("EXECUTION_MODE", "OFF"),
+    "EXECUTION_DB_PATH":        os.path.abspath(os.environ.get("EXECUTION_DB_PATH", os.environ.get("TRACKER_DB_PATH", os.path.join(BASE_DIR, "data", "signal_tracker.db")))),
+    "EXECUTION_EQUITY_USDT":    os.environ.get("EXECUTION_EQUITY_USDT", "100.0"),
+    "EXECUTION_MAX_BASIS_PCT":  os.environ.get("EXECUTION_MAX_BASIS_PCT", "0.015"),
+    "EXECUTION_STALE_SEC":      int(os.environ.get("EXECUTION_STALE_SEC", "900")),
+    "EXECUTION_KILL_SWITCH":    os.environ.get("EXECUTION_KILL_SWITCH", "false"),
+    "EXECUTION_ASSETS":         DEFAULT_EXECUTION_ASSETS,
 }
 
 
@@ -9817,6 +9834,7 @@ class IndicatorOrchestrator:
         self,
         tracker_db_path: Optional[str] = None,
         outcome_tracker: Optional[SignalOutcomeTracker] = None,
+        execution_manager: Optional[ExecutionManager] = None,
     ) -> None:
         self._bufs:                    dict[str, dict[str, CircularBuffer]] = {}
         self._rules                    = RuleEngine()
@@ -9870,6 +9888,19 @@ class IndicatorOrchestrator:
             except Exception as exc:
                 logger.error(f"[Orchestrator] Post-init 15m migration failed: {exc}")
                 self.outcome_tracker._init_ok = False
+        self._active_execution_tasks: set[asyncio.Task] = set()
+        self._execution_batch_queue: Optional[list[SignalIntentRequest]] = None
+        if execution_manager is not None:
+            self.execution_manager: Optional[ExecutionManager] = execution_manager
+        else:
+            exec_cfg = ExecutionConfig.from_config_and_env(
+                CONFIG,
+                db_path_override=tracker_db_path,
+            )
+            self.execution_manager = ExecutionManager(
+                exec_cfg,
+                asset_order=tuple(CONFIG.get("assets", {}).keys()),
+            )
 
     @property
     def _notifier(self) -> Optional[DiscordNotifier]:
@@ -9997,6 +10028,8 @@ class IndicatorOrchestrator:
         self._binance = BinanceFetcher(self._session)
         self._twelve  = TwelveDataFetcher(self._session, CONFIG["twelvedata_api_key"])
         self._yahoo   = YahooFinanceFetcher(self._session)
+        if self.execution_manager is not None:
+            self.execution_manager.attach_session(self._session)
 
     def _effective_observed_ts(self, cfg: dict, now_ts: Optional[float] = None) -> int:
         """
@@ -11558,6 +11591,75 @@ class IndicatorOrchestrator:
                 dispatched.extend(self._dispatch_tracker_lifecycle_events([ev], dispatch_alerts=True))
         return dispatched
 
+    def _schedule_execution_intent(
+        self,
+        asset: str,
+        tf: str,
+        advice: TradeAdvice,
+        created_tr: SignalTrack,
+        candle_ts: int,
+    ) -> None:
+        """Queue or schedule an ExecutionManager intent strictly for live post-cutoff signals."""
+        if self.execution_manager is None or not self.execution_manager.is_enabled:
+            return
+        if int(candle_ts) <= self._startup_history_cutoff_ts.get((asset, tf), 0):
+            return
+        direction = str(getattr(created_tr, "direction", getattr(advice, "action", "")) or "").strip().upper()
+        if direction not in ("BUY", "SELL"):
+            return
+        planned_val = getattr(created_tr, "planned_entry", None)
+        if planned_val is None:
+            planned_val = getattr(advice, "entry_price", None) or getattr(advice, "entry_zone", None)
+        if planned_val is None:
+            return
+        req = SignalIntentRequest(
+            asset=asset,
+            timeframe=tf,
+            direction=direction,
+            entry_type=str(getattr(created_tr, "entry_type", "now") or "now").strip().lower(),
+            signal_candle_ts=int(getattr(created_tr, "signal_candle_ts", candle_ts) or candle_ts),
+            planned_entry=Decimal(str(planned_val)),
+            pending_bar_limit=max(1, int(CONFIG.get("TRACK_PENDING_EXPIRY_CANDLES", {}).get(tf, 5))),
+        )
+        if self._execution_batch_queue is not None:
+            self._execution_batch_queue.append(req)
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        task = loop.create_task(self.execution_manager.on_signal_intent(req))
+        self._active_execution_tasks.add(task)
+        task.add_done_callback(self._active_execution_tasks.discard)
+
+    def _sync_execution_after_closed_candle(
+        self,
+        asset: str,
+        tf: str,
+        candle_ts: int,
+        advice: Optional[TradeAdvice],
+        pre_track: Optional[SignalTrack],
+    ) -> None:
+        """Evaluate SHADOW pending expiry/invalidation and release shadow slot if paper track closed."""
+        if self.execution_manager is None or not self.execution_manager.is_enabled:
+            return
+        if int(candle_ts) <= self._startup_history_cutoff_ts.get((asset, tf), 0):
+            return
+        validity_status = None
+        if advice is not None:
+            val = getattr(advice, "validity", {})
+            validity_status = val.get("status") if isinstance(val, dict) else str(val)
+        self.execution_manager.on_closed_candle(asset, tf, int(candle_ts), validity_status)
+        if pre_track is not None and self.outcome_tracker is not None:
+            post_track = self.outcome_tracker._active_tracks.get(f"{asset}_{tf}")
+            if post_track is None:
+                sig_ts = int(getattr(pre_track, "signal_candle_ts", 0) or getattr(pre_track, "created_at_ts", 0))
+                sig_dir = str(getattr(pre_track, "direction", "") or "").strip().upper()
+                if sig_ts > 0 and sig_dir in ("BUY", "SELL"):
+                    sig_key = make_signal_key(asset, tf, sig_ts, sig_dir)
+                    close_reason = str(getattr(pre_track, "status", "CLOSED") or "CLOSED")
+                    self.execution_manager.on_shadow_track_closed(sig_key, reason=close_reason)
+
     def _create_track_and_dispatch_advice(
         self,
         asset: str,
@@ -11576,6 +11678,7 @@ class IndicatorOrchestrator:
             return False
         if created_tr is not None and int(candle_ts) > self._startup_history_cutoff_ts.get((asset, tf), 0):
             self.dispatch_advice_alert(asset, tf, advice, candle_ts, dispatch_alerts=True)
+            self._schedule_execution_intent(asset, tf, advice, created_tr, int(candle_ts))
         return True
 
     def dispatch_advice_alert(
@@ -11663,6 +11766,16 @@ class IndicatorOrchestrator:
         if self._portfolio_apply_lock is None:
             self._portfolio_apply_lock = asyncio.Lock()
         return self._portfolio_apply_lock
+
+    @contextlib.asynccontextmanager
+    async def _capture_execution_batch(self):
+        """Collect SignalIntentRequest items created under _get_portfolio_apply_lock cleanly."""
+        batch: list[SignalIntentRequest] = []
+        self._execution_batch_queue = batch
+        try:
+            yield batch
+        finally:
+            self._execution_batch_queue = None
 
     def _get_scheduler_wakeup_event(self) -> asyncio.Event:
         """Lazy asyncio.Event waking _portfolio_scheduler_loop on urgent non-Yahoo retries."""
@@ -11844,6 +11957,7 @@ class IndicatorOrchestrator:
                 if db_halt_set is not None:
                     db_halt_set.add(tf)
                 return False
+            self._sync_execution_after_closed_candle(a, tf, ts_step, adv_next, cur_tr)
             lc_events = self._consume_tracker_lifecycle_events()
             should_dispatch_lc = (ts_step > self._startup_history_cutoff_ts.get((a, tf), 0))
             self._dispatch_tracker_lifecycle_events(lc_events, dispatch_alerts=should_dispatch_lc)
@@ -12064,7 +12178,7 @@ class IndicatorOrchestrator:
         if not ordered_assets:
             return {}
 
-        async with self._get_portfolio_apply_lock():
+        async with self._get_portfolio_apply_lock(), self._capture_execution_batch() as pending_exec_batch:
             asset_rank_map = {a: idx for idx, a in enumerate(ordered_assets)}
             results_by_asset: dict[str, dict[str, Optional[TradeAdvice]]] = {a: {} for a in ordered_assets}
             target_results_by_asset: dict[str, dict[str, Optional[TradeAdvice]]] = {a: {} for a in ordered_assets}
@@ -12359,6 +12473,9 @@ class IndicatorOrchestrator:
                                 halted_tfs_by_asset[a].add(tf)
                                 db_halted_tfs_by_asset[a].add(tf)
                             else:
+                                self._sync_execution_after_closed_candle(
+                                    a, tf, ts_step, step_advices.get((a, tf)), cur_tr
+                                )
                                 lc_events = self._consume_tracker_lifecycle_events()
                                 should_dispatch_lc = (ts_step > self._startup_history_cutoff_ts.get((a, tf), 0))
                                 self._dispatch_tracker_lifecycle_events(lc_events, dispatch_alerts=should_dispatch_lc)
@@ -12434,7 +12551,9 @@ class IndicatorOrchestrator:
                     out[a] = target_results_by_asset[a]
                 else:
                     out[a] = results_by_asset[a]
-            return out
+        if pending_exec_batch and self.execution_manager and self.execution_manager.is_enabled:
+            await self.execution_manager.process_signal_batch(pending_exec_batch)
+        return out
 
     async def _process_asset_close(
         self,
@@ -12733,6 +12852,14 @@ class IndicatorOrchestrator:
                 await asyncio.gather(*bg_yahoo, return_exceptions=True)
             self._background_yahoo_tasks.clear()
             self._inflight_yahoo_assets.clear()
+            bg_exec = list(self._active_execution_tasks)
+            for et in bg_exec:
+                et.cancel()
+            if bg_exec:
+                await asyncio.gather(*bg_exec, return_exceptions=True)
+            self._active_execution_tasks.clear()
+            if self.execution_manager:
+                await self.execution_manager.close()
             if self._dashboard:
                 await self._dashboard.stop()
             if self._session:
