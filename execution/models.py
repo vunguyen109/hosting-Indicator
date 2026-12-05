@@ -163,7 +163,7 @@ class ExecutionConfig:
             logger.error(f"[Execution] Invalid EXECUTION_MODE={raw_mode_str!r}; enforcing fail-closed mode.")
             mode = ExecutionMode.INVALID
 
-        raw_db = db_path_override or e.get("EXECUTION_DB_PATH") or c.get("EXECUTION_DB_PATH") or c.get("TRACKER_DB_PATH") or ""
+        raw_db = e.get("EXECUTION_DB_PATH") or c.get("EXECUTION_DB_PATH") or db_path_override or c.get("TRACKER_DB_PATH") or ""
         db_path = os.path.abspath(str(raw_db)) if raw_db else ""
 
         equity = _parse_decimal(

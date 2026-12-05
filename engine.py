@@ -453,10 +453,10 @@ CONFIG = {
 
     # ---- Execution Gateway (Phase 1: OFF -> SHADOW) -----------------------
     "EXECUTION_MODE":           os.environ.get("EXECUTION_MODE", "OFF"),
-    "EXECUTION_DB_PATH":        os.path.abspath(os.environ.get("EXECUTION_DB_PATH", os.environ.get("TRACKER_DB_PATH", os.path.join(BASE_DIR, "data", "signal_tracker.db")))),
+    "EXECUTION_DB_PATH":        os.environ.get("EXECUTION_DB_PATH", ""),
     "EXECUTION_EQUITY_USDT":    os.environ.get("EXECUTION_EQUITY_USDT", "100.0"),
     "EXECUTION_MAX_BASIS_PCT":  os.environ.get("EXECUTION_MAX_BASIS_PCT", "0.015"),
-    "EXECUTION_STALE_SEC":      int(os.environ.get("EXECUTION_STALE_SEC", "900")),
+    "EXECUTION_STALE_SEC":      os.environ.get("EXECUTION_STALE_SEC", "900"),
     "EXECUTION_KILL_SWITCH":    os.environ.get("EXECUTION_KILL_SWITCH", "false"),
     "EXECUTION_ASSETS":         DEFAULT_EXECUTION_ASSETS,
 }
@@ -2437,6 +2437,7 @@ class SignalOutcomeTracker:
         self._pending_persist_free_cash: Optional[bool] = None
         self._stream_write_failed: dict[tuple[str, str], bool] = {}
         self._stream_create_status: dict[tuple[str, str], str] = {}
+        self._stream_create_reject_reason: dict[tuple[str, str], str] = {}
         self._init_ok: bool = False
         self._latest_mark_prices: dict[str, float] = {}
         self._latest_mark_ts: dict[str, int] = {}
@@ -3301,30 +3302,33 @@ class SignalOutcomeTracker:
 
         return None
 
-    def should_create_track(self, advice: TradeAdvice, asset: str, timeframe: str) -> bool:
-        """Deduplication & eligibility rules for creating a new SignalTrack."""
+    def is_stream_signal_eligible(self, advice: TradeAdvice, asset: str, timeframe: str) -> tuple[bool, str]:
+        """
+        Check signal qualification & stream-level dedup separately from paper portfolio slot gating.
+        Returns `(True, "")` if eligible, else `(False, reason_tag)`.
+        """
         enabled_tfs = self.config.get("TRACKER_ENABLED_TIMEFRAMES", ["1h", "4h"])
         if timeframe not in enabled_tfs:
-            return False
+            return False, "signal_ineligible"
 
         if advice.action not in ("BUY", "SELL"):
-            return False
+            return False, "signal_ineligible"
 
         if advice.confidence not in ("Cao", "Trung bình"):
-            return False
+            return False, "signal_ineligible"
 
         validity = getattr(advice, "validity", {})
         val_status = validity.get("status") if isinstance(validity, dict) else str(validity)
         if val_status == AdviceValidityStatus.INVALIDATED.value:
-            return False
+            return False, "signal_ineligible"
 
         entry = advice.entry_price or advice.entry_zone
         if not entry:
-            return False
+            return False, "signal_ineligible"
 
         tp1 = advice.take_profit_1 or (advice.tp_levels[0]["price"] if advice.tp_levels else None)
         if not tp1:
-            return False
+            return False, "signal_ineligible"
 
         # Stream deduplication check
         stream_key = f"{asset}_{timeframe}"
@@ -3337,7 +3341,15 @@ class SignalOutcomeTracker:
                         f"track {active.track_id} ({active.direction}) is active ({active.status}). "
                         f"Preserving existing track until resolution."
                     )
-                return False
+                return False, "stream_active"
+
+        return True, ""
+
+    def should_create_track(self, advice: TradeAdvice, asset: str, timeframe: str) -> bool:
+        """Deduplication & eligibility rules for creating a new SignalTrack."""
+        stream_ok, _ = self.is_stream_signal_eligible(advice, asset, timeframe)
+        if not stream_ok:
+            return False
 
         reject_reason = self._check_portfolio_eligibility(asset, timeframe, advice.action)
         if reject_reason is not None:
@@ -3357,14 +3369,22 @@ class SignalOutcomeTracker:
     ) -> Optional[SignalTrack]:
         """Conditionally create a new SignalTrack if advice passes criteria."""
         self._stream_create_status[(asset, timeframe)] = "skipped"
+        self._stream_create_reject_reason[(asset, timeframe)] = ""
         self._stream_write_failed[(asset, timeframe)] = False
         if not self._ensure_initialized():
             self._stream_create_status[(asset, timeframe)] = "error"
+            self._stream_create_reject_reason[(asset, timeframe)] = "error"
             self._stream_write_failed[(asset, timeframe)] = True
             self._last_write_failed = True
             logger.error(f"[Tracker] Refusing maybe_create_track for [{asset} {timeframe}] while DB initialization is unhealthy.")
             return None
-        is_candidate = self.should_create_track(advice, asset, timeframe)
+        stream_ok, stream_reason = self.is_stream_signal_eligible(advice, asset, timeframe)
+        portfolio_reject = self._check_portfolio_eligibility(asset, timeframe, advice.action) if stream_ok else None
+        is_candidate = stream_ok and (portfolio_reject is None)
+        if portfolio_reject is not None:
+            logger.info(
+                f"[Tracker] Skipping [{asset} {timeframe} {advice.action}] at eligibility gate: {portfolio_reject}"
+            )
 
         # [OUTCOME_TRACKER_DEBUG] Prompt 1 / Check 1.6 — diagnostic only.
         # Read-only snapshot of the same fields should_create_track() inspects.
@@ -3384,6 +3404,10 @@ class SignalOutcomeTracker:
         )
 
         if not is_candidate:
+            if not stream_ok:
+                self._stream_create_reject_reason[(asset, timeframe)] = stream_reason
+            else:
+                self._stream_create_reject_reason[(asset, timeframe)] = "portfolio_gate"
             return None
 
         # D1/D2: Reject retroactive or overlapping track creation:
@@ -3419,12 +3443,14 @@ class SignalOutcomeTracker:
                         (asset, advice.action, *self._ACTIVE_TRACK_STATUSES),
                     ).fetchone()
             if overlap_row is not None:
+                self._stream_create_reject_reason[(asset, timeframe)] = "overlap"
                 logger.info(
                     f"[Tracker] Skipping retroactive/overlapping track at {candle_ts} for [{asset} {timeframe}]: "
                     f"conflicts with recorded track {overlap_row['track_id'][:8]}."
                 )
                 return None
             if concurrent_row is not None:
+                self._stream_create_reject_reason[(asset, timeframe)] = "concurrent_same_asset"
                 logger.info(
                     f"[Tracker] Skipping concurrent same-asset track at {candle_ts} for [{asset} {timeframe} {advice.action}]: "
                     f"DB holds active {concurrent_row['timeframe']} track {concurrent_row['track_id'][:8]} ({concurrent_row['status']})."
@@ -3433,6 +3459,7 @@ class SignalOutcomeTracker:
         except Exception as exc:
             logger.error(f"[Tracker] Overlap check failed for [{asset} {timeframe}]: {exc}")
             self._stream_create_status[(asset, timeframe)] = "error"
+            self._stream_create_reject_reason[(asset, timeframe)] = "error"
             return None
 
         planned_entry = float(advice.entry_price or advice.entry_zone)
@@ -9893,9 +9920,10 @@ class IndicatorOrchestrator:
         if execution_manager is not None:
             self.execution_manager: Optional[ExecutionManager] = execution_manager
         else:
+            tracker_db_fallback = getattr(self.outcome_tracker, "db_path", None) or tracker_db_path
             exec_cfg = ExecutionConfig.from_config_and_env(
                 CONFIG,
-                db_path_override=tracker_db_path,
+                db_path_override=tracker_db_fallback,
             )
             self.execution_manager = ExecutionManager(
                 exec_cfg,
@@ -10598,13 +10626,17 @@ class IndicatorOrchestrator:
                                 if self.outcome_tracker._stream_write_failed.get((a, tf), False):
                                     halted_tfs_by_asset[a].add(tf)
                                     db_halted_tfs_by_asset[a].add(tf)
+                                else:
+                                    self._sync_execution_after_closed_candle(
+                                        a, tf, ts_step, step_advices.get((a, tf)), cur_tr, candle_close=float(bar_c.close)
+                                    )
                             else:
-                                self.outcome_tracker.backfill_active_tracks(
+                                bf_ok = self._run_backfill_and_sync_execution(
                                     a, tf, [bar_c], stop_on_unsynced_unfilled_limit=True
                                 )
                                 self._consume_tracker_lifecycle_events()
                                 processed_open.add((a, tf))
-                                if not self.outcome_tracker.last_backfill_ok:
+                                if not bf_ok:
                                     db_halted_tfs_by_asset[a].add(tf)
 
                     # 3b. Evaluate PENDING_ENTRY fills, create new tracks, and advance checkpoints
@@ -10639,6 +10671,7 @@ class IndicatorOrchestrator:
                                 continue
                             if (a, tf) not in processed_open:
                                 if is_sync:
+                                    pre_pb = self.outcome_tracker._active_tracks.get(f"{a}_{tf}")
                                     self.outcome_tracker.process_closed_candle(
                                         asset=a,
                                         timeframe=tf,
@@ -10650,14 +10683,17 @@ class IndicatorOrchestrator:
                                         halted_tfs_by_asset[a].add(tf)
                                         db_halted_tfs_by_asset[a].add(tf)
                                         continue
+                                    self._sync_execution_after_closed_candle(
+                                        a, tf, ts_step, step_advices.get((a, tf)), pre_pb, candle_close=float(bar_c.close)
+                                    )
                                 else:
                                     cur_tr = self.outcome_tracker._active_tracks.get(f"{a}_{tf}")
                                     if cur_tr is not None:
-                                        self.outcome_tracker.backfill_active_tracks(
+                                        bf_ok = self._run_backfill_and_sync_execution(
                                             a, tf, [bar_c], stop_on_unsynced_unfilled_limit=True
                                         )
                                         self._consume_tracker_lifecycle_events()
-                                        if not self.outcome_tracker.last_backfill_ok:
+                                        if not bf_ok:
                                             db_halted_tfs_by_asset[a].add(tf)
                                             continue
                                         after_tr = self.outcome_tracker._active_tracks.get(f"{a}_{tf}")
@@ -11596,7 +11632,7 @@ class IndicatorOrchestrator:
         asset: str,
         tf: str,
         advice: TradeAdvice,
-        created_tr: SignalTrack,
+        created_tr: Optional[SignalTrack],
         candle_ts: int,
     ) -> None:
         """Queue or schedule an ExecutionManager intent strictly for live post-cutoff signals."""
@@ -11604,20 +11640,37 @@ class IndicatorOrchestrator:
             return
         if int(candle_ts) <= self._startup_history_cutoff_ts.get((asset, tf), 0):
             return
-        direction = str(getattr(created_tr, "direction", getattr(advice, "action", "")) or "").strip().upper()
+        direction = str(
+            (getattr(created_tr, "direction", None) if created_tr is not None else None)
+            or getattr(advice, "action", "")
+            or ""
+        ).strip().upper()
         if direction not in ("BUY", "SELL"):
             return
-        planned_val = getattr(created_tr, "planned_entry", None)
+        entry_type_val = str(
+            (getattr(created_tr, "entry_type", None) if created_tr is not None else None)
+            or getattr(advice, "entry_type", "")
+            or ""
+        ).strip().lower()
+        if entry_type_val not in ("now", "wait_pullback"):
+            logger.warning(f"[Execution] Skipping unsupported entry_type={entry_type_val!r} for [{asset} {tf}]")
+            return
+        planned_val = getattr(created_tr, "planned_entry", None) if created_tr is not None else None
         if planned_val is None:
             planned_val = getattr(advice, "entry_price", None) or getattr(advice, "entry_zone", None)
         if planned_val is None:
             return
+        sig_ts = (
+            int(getattr(created_tr, "signal_candle_ts", candle_ts) or candle_ts)
+            if created_tr is not None
+            else int(candle_ts)
+        )
         req = SignalIntentRequest(
             asset=asset,
             timeframe=tf,
             direction=direction,
-            entry_type=str(getattr(created_tr, "entry_type", "now") or "now").strip().lower(),
-            signal_candle_ts=int(getattr(created_tr, "signal_candle_ts", candle_ts) or candle_ts),
+            entry_type=entry_type_val,
+            signal_candle_ts=sig_ts,
             planned_entry=Decimal(str(planned_val)),
             pending_bar_limit=max(1, int(CONFIG.get("TRACK_PENDING_EXPIRY_CANDLES", {}).get(tf, 5))),
         )
@@ -11639,16 +11692,60 @@ class IndicatorOrchestrator:
         candle_ts: int,
         advice: Optional[TradeAdvice],
         pre_track: Optional[SignalTrack],
+        candle_close: Optional[float] = None,
     ) -> None:
-        """Evaluate SHADOW pending expiry/invalidation and release shadow slot if paper track closed."""
+        """
+        Evaluate existing SHADOW pending expiry/invalidation (using check_advice_validity on closed price)
+        and release shadow slot when a restored/live paper track finishes.
+        NOTE: Keeps startup cutoff solely for NEW intent creation in _schedule_execution_intent.
+        """
         if self.execution_manager is None or not self.execution_manager.is_enabled:
             return
-        if int(candle_ts) <= self._startup_history_cutoff_ts.get((asset, tf), 0):
-            return
-        validity_status = None
+
+        validity_status: Optional[str] = None
         if advice is not None:
             val = getattr(advice, "validity", {})
-            validity_status = val.get("status") if isinstance(val, dict) else str(val)
+            raw_val = val.get("status") if isinstance(val, dict) else str(val)
+            if str(raw_val or "").strip().lower() == AdviceValidityStatus.INVALIDATED.value:
+                validity_status = AdviceValidityStatus.INVALIDATED.value
+
+        if validity_status is None and candle_close is not None:
+            pending_intent = self.execution_manager.get_pending_intent(asset, tf)
+            if pending_intent is not None:
+                try:
+                    planned_f = float(pending_intent.planned_entry)
+                except (ValueError, TypeError):
+                    planned_f = 0.0
+                if planned_f > 0.0:
+                    liq_proxy = getattr(pre_track, "liquidation_proxy_price", None) if pre_track is not None else None
+                    stop_loss_val = getattr(pre_track, "stop_loss", None) if pre_track is not None else None
+                    if liq_proxy is None and stop_loss_val is None:
+                        sim_cfg = (
+                            self.outcome_tracker._sim_cfg
+                            if (self.outcome_tracker is not None and hasattr(self.outcome_tracker, "_sim_cfg"))
+                            else build_x5dca_sim_config(CONFIG)
+                        )
+                        _, liq_proxy = calc_x5dca_reference_levels(planned_f, pending_intent.direction, sim_cfg)
+                    pending_adv = TradeAdvice(
+                        action=pending_intent.direction,
+                        entry_type=pending_intent.entry_type,
+                        entry_price=planned_f,
+                        entry_zone=planned_f,
+                        stop_loss=stop_loss_val,
+                        liquidation_proxy_price=liq_proxy,
+                    )
+                    ind_snap = self._latest_indicators.get(asset, {}).get(tf) or {}
+                    atr_raw = ind_snap.get("atr")
+                    ema_raw = ind_snap.get("ema_fast")
+                    val_res = check_advice_validity(
+                        pending_adv,
+                        current_price=float(candle_close),
+                        atr=float(atr_raw) if atr_raw is not None else 0.0,
+                        cfg=CONFIG,
+                        current_ema_fast=float(ema_raw) if ema_raw is not None else None,
+                    )
+                    validity_status = str(val_res.get("status", "") or "")
+
         self.execution_manager.on_closed_candle(asset, tf, int(candle_ts), validity_status)
         if pre_track is not None and self.outcome_tracker is not None:
             post_track = self.outcome_tracker._active_tracks.get(f"{asset}_{tf}")
@@ -11659,6 +11756,45 @@ class IndicatorOrchestrator:
                     sig_key = make_signal_key(asset, tf, sig_ts, sig_dir)
                     close_reason = str(getattr(pre_track, "status", "CLOSED") or "CLOSED")
                     self.execution_manager.on_shadow_track_closed(sig_key, reason=close_reason)
+
+    def _run_backfill_and_sync_execution(
+        self,
+        asset: str,
+        tf: str,
+        candles: list[Candle],
+        stop_on_unsynced_unfilled_limit: bool = False,
+    ) -> bool:
+        """Run backfill_active_tracks and synchronize any processed closures/cancellations to ExecutionManager."""
+        if not self.outcome_tracker:
+            return True
+        pre_tr = self.outcome_tracker._active_tracks.get(f"{asset}_{tf}")
+        self.outcome_tracker.backfill_active_tracks(
+            asset, tf, candles, stop_on_unsynced_unfilled_limit=stop_on_unsynced_unfilled_limit
+        )
+        if not self.outcome_tracker.last_backfill_ok:
+            return False
+        post_tr = self.outcome_tracker._active_tracks.get(f"{asset}_{tf}")
+        max_eval_ts: Optional[int] = None
+        if post_tr is not None:
+            raw_ev = post_tr.last_evaluated_candle_ts if post_tr.last_evaluated_candle_ts is not None else post_tr.created_at_ts
+            max_eval_ts = int(raw_ev)
+        ordered_candles = sorted(candles, key=lambda c: int(c.ts))
+        for idx, bar_c in enumerate(ordered_candles):
+            bar_ts = int(bar_c.ts)
+            if max_eval_ts is not None and bar_ts > max_eval_ts:
+                break
+            is_last_synced = (post_tr is None) and (idx == len(ordered_candles) - 1 or (pre_tr is not None and int(getattr(pre_tr, "closed_at_ts", 0) or 0) == bar_ts))
+            self._sync_execution_after_closed_candle(
+                asset,
+                tf,
+                bar_ts,
+                None,
+                pre_tr if is_last_synced else None,
+                candle_close=float(bar_c.close),
+            )
+            if is_last_synced:
+                pre_tr = None
+        return True
 
     def _create_track_and_dispatch_advice(
         self,
@@ -11676,9 +11812,15 @@ class IndicatorOrchestrator:
         )
         if self.outcome_tracker._stream_create_status.get((asset, tf)) == "error":
             return False
-        if created_tr is not None and int(candle_ts) > self._startup_history_cutoff_ts.get((asset, tf), 0):
-            self.dispatch_advice_alert(asset, tf, advice, candle_ts, dispatch_alerts=True)
-            self._schedule_execution_intent(asset, tf, advice, created_tr, int(candle_ts))
+        if int(candle_ts) > self._startup_history_cutoff_ts.get((asset, tf), 0):
+            if created_tr is not None:
+                self.dispatch_advice_alert(asset, tf, advice, candle_ts, dispatch_alerts=True)
+                self._schedule_execution_intent(asset, tf, advice, created_tr, int(candle_ts))
+            elif getattr(self.outcome_tracker, "_stream_create_reject_reason", {}).get((asset, tf)) in (
+                "portfolio_gate",
+                "concurrent_same_asset",
+            ):
+                self._schedule_execution_intent(asset, tf, advice, None, int(candle_ts))
         return True
 
     def dispatch_advice_alert(
@@ -11767,9 +11909,9 @@ class IndicatorOrchestrator:
             self._portfolio_apply_lock = asyncio.Lock()
         return self._portfolio_apply_lock
 
-    @contextlib.asynccontextmanager
-    async def _capture_execution_batch(self):
-        """Collect SignalIntentRequest items created under _get_portfolio_apply_lock cleanly."""
+    @contextlib.contextmanager
+    def _capture_execution_batch(self):
+        """Collect SignalIntentRequest items created during a synchronous closed-candle step."""
         batch: list[SignalIntentRequest] = []
         self._execution_batch_queue = batch
         try:
@@ -11957,7 +12099,7 @@ class IndicatorOrchestrator:
                 if db_halt_set is not None:
                     db_halt_set.add(tf)
                 return False
-            self._sync_execution_after_closed_candle(a, tf, ts_step, adv_next, cur_tr)
+            self._sync_execution_after_closed_candle(a, tf, ts_step, adv_next, cur_tr, candle_close=float(next_c.close))
             lc_events = self._consume_tracker_lifecycle_events()
             should_dispatch_lc = (ts_step > self._startup_history_cutoff_ts.get((a, tf), 0))
             self._dispatch_tracker_lifecycle_events(lc_events, dispatch_alerts=should_dispatch_lc)
@@ -12178,7 +12320,8 @@ class IndicatorOrchestrator:
         if not ordered_assets:
             return {}
 
-        async with self._get_portfolio_apply_lock(), self._capture_execution_batch() as pending_exec_batch:
+        pre_exec_batch: list[SignalIntentRequest] = []
+        async with self._get_portfolio_apply_lock():
             asset_rank_map = {a: idx for idx, a in enumerate(ordered_assets)}
             results_by_asset: dict[str, dict[str, Optional[TradeAdvice]]] = {a: {} for a in ordered_assets}
             target_results_by_asset: dict[str, dict[str, Optional[TradeAdvice]]] = {a: {} for a in ordered_assets}
@@ -12313,13 +12456,15 @@ class IndicatorOrchestrator:
                 target_deferred_by_asset[asset] = target_deferred
 
                 if self.outcome_tracker:
-                    self._flush_pending_advice_inserts_for_asset(
-                        asset,
-                        enabled_tfs,
-                        halted_tfs_by_asset[asset],
-                        db_halted_tfs_by_asset[asset],
-                        dispatch_live=True,
-                    )
+                    with self._capture_execution_batch() as asset_pre_batch:
+                        self._flush_pending_advice_inserts_for_asset(
+                            asset,
+                            enabled_tfs,
+                            halted_tfs_by_asset[asset],
+                            db_halted_tfs_by_asset[asset],
+                            dispatch_live=True,
+                        )
+                    pre_exec_batch.extend(asset_pre_batch)
 
                 for tf in sorted(due_tfs, key=_tracker_tf_rank):
                     buf, last_proc, to_push, new_closed = staged[tf]
@@ -12355,17 +12500,17 @@ class IndicatorOrchestrator:
 
                     if not new_closed:
                         if self.outcome_tracker and to_push and f"{asset}_{tf}" in self.outcome_tracker._active_tracks:
-                            self.outcome_tracker.backfill_active_tracks(asset, tf, to_push)
+                            bf_ok = self._run_backfill_and_sync_execution(asset, tf, to_push)
                             self._dispatch_live_tracker_events()
-                            if not self.outcome_tracker.last_backfill_ok:
+                            if not bf_ok:
                                 halted_tfs_by_asset[asset].add(tf)
                                 db_halted_tfs_by_asset[asset].add(tf)
                         continue
 
                     if self.outcome_tracker and tf in enabled_tfs and older_bars and f"{asset}_{tf}" in self.outcome_tracker._active_tracks:
-                        self.outcome_tracker.backfill_active_tracks(asset, tf, older_bars)
+                        bf_ok = self._run_backfill_and_sync_execution(asset, tf, older_bars)
                         self._dispatch_live_tracker_events()
-                        if not self.outcome_tracker.last_backfill_ok:
+                        if not bf_ok:
                             halted_tfs_by_asset[asset].add(tf)
                             db_halted_tfs_by_asset[asset].add(tf)
                             continue
@@ -12375,6 +12520,9 @@ class IndicatorOrchestrator:
                             continue
                         portfolio_bars_by_ts.setdefault(int(c.ts), []).append((asset, tf, c))
                 staged_by_asset[asset] = staged
+
+            if pre_exec_batch and self.execution_manager and self.execution_manager.is_enabled:
+                await self.execution_manager.process_signal_batch(pre_exec_batch)
 
             # Phase 2: Unified chronological portfolio replay across ALL due assets & timeframes
             live_open_statuses = (
@@ -12474,38 +12622,44 @@ class IndicatorOrchestrator:
                                 db_halted_tfs_by_asset[a].add(tf)
                             else:
                                 self._sync_execution_after_closed_candle(
-                                    a, tf, ts_step, step_advices.get((a, tf)), cur_tr
+                                    a, tf, ts_step, step_advices.get((a, tf)), cur_tr, candle_close=float(next_c.close)
                                 )
                                 lc_events = self._consume_tracker_lifecycle_events()
                                 should_dispatch_lc = (ts_step > self._startup_history_cutoff_ts.get((a, tf), 0))
                                 self._dispatch_tracker_lifecycle_events(lc_events, dispatch_alerts=should_dispatch_lc)
 
                 # Pass 3b: Pending entry fills, new track creation, and stream checkpoints
-                if not self._has_inflight_yahoo_open_position_at(ts_step):
-                    self._flush_deferred_capital_entries(max_ts=ts_step)
-                for a, tf, next_c in step_items_sorted:
-                    if tf in halted_tfs_by_asset[a]:
-                        continue
-                    adv_next = step_advices.get((a, tf))
-                    if self.outcome_tracker and tf in enabled_tfs:
-                        has_stalled_deferred = bool(
-                            self._deferred_capital_entries_by_ts
-                            and min(self._deferred_capital_entries_by_ts.keys()) <= int(ts_step)
-                        )
-                        if has_stalled_deferred or self._has_inflight_yahoo_open_position_at(ts_step, exclude_asset=a):
-                            q_list = self._deferred_capital_entries_by_ts.setdefault(ts_step, [])
-                            if not any(qa == a and qtf == tf for qa, qtf, _, _ in q_list):
-                                q_list.append((a, tf, next_c, adv_next))
-                        elif not self._execute_pass3b_entry(
-                            a, tf, next_c, adv_next, ts_step,
-                            halt_set=halted_tfs_by_asset[a], db_halt_set=db_halted_tfs_by_asset[a],
-                        ):
+                with self._capture_execution_batch() as step_exec_batch:
+                    if not self._has_inflight_yahoo_open_position_at(ts_step):
+                        self._flush_deferred_capital_entries(max_ts=ts_step)
+                    for a, tf, next_c in step_items_sorted:
+                        if tf in halted_tfs_by_asset[a]:
                             continue
-                    self._last_processed_close_ts[(a, tf)] = ts_step
-                    self._prune_retry_queue_for_stream(a, tf, ts_step)
+                        adv_next = step_advices.get((a, tf))
+                        if self.outcome_tracker and tf in enabled_tfs:
+                            has_stalled_deferred = bool(
+                                self._deferred_capital_entries_by_ts
+                                and min(self._deferred_capital_entries_by_ts.keys()) <= int(ts_step)
+                            )
+                            if has_stalled_deferred or self._has_inflight_yahoo_open_position_at(ts_step, exclude_asset=a):
+                                q_list = self._deferred_capital_entries_by_ts.setdefault(ts_step, [])
+                                if not any(qa == a and qtf == tf for qa, qtf, _, _ in q_list):
+                                    q_list.append((a, tf, next_c, adv_next))
+                            elif not self._execute_pass3b_entry(
+                                a, tf, next_c, adv_next, ts_step,
+                                halt_set=halted_tfs_by_asset[a], db_halt_set=db_halted_tfs_by_asset[a],
+                            ):
+                                continue
+                        self._last_processed_close_ts[(a, tf)] = ts_step
+                        self._prune_retry_queue_for_stream(a, tf, ts_step)
+                if step_exec_batch and self.execution_manager and self.execution_manager.is_enabled:
+                    await self.execution_manager.process_signal_batch(step_exec_batch)
 
             # Flush any earlier parked Pass 3b entries if waiting Yahoo open exits have resolved
-            self._flush_deferred_capital_entries()
+            with self._capture_execution_batch() as tail_exec_batch:
+                self._flush_deferred_capital_entries()
+            if tail_exec_batch and self.execution_manager and self.execution_manager.is_enabled:
+                await self.execution_manager.process_signal_batch(tail_exec_batch)
 
             # Backfill any unsynced tail bars chronologically across assets without crossing unfilled limit bars
             if self.outcome_tracker:
@@ -12528,9 +12682,11 @@ class IndicatorOrchestrator:
                 for _, _, _, ua, utf, uc in sorted(unsynced_live, key=lambda x: (x[0], x[1], x[2])):
                     if (ua, utf) in deferred_live_streams or utf in db_halted_tfs_by_asset[ua]:
                         continue
-                    self.outcome_tracker.backfill_active_tracks(ua, utf, [uc], stop_on_unsynced_unfilled_limit=True)
+                    bf_ok = self._run_backfill_and_sync_execution(
+                        ua, utf, [uc], stop_on_unsynced_unfilled_limit=True
+                    )
                     self._dispatch_live_tracker_events()
-                    if not self.outcome_tracker.last_backfill_ok:
+                    if not bf_ok:
                         db_halted_tfs_by_asset[ua].add(utf)
                         continue
                     tr = self.outcome_tracker._active_tracks.get(f"{ua}_{utf}")
@@ -12551,8 +12707,6 @@ class IndicatorOrchestrator:
                     out[a] = target_results_by_asset[a]
                 else:
                     out[a] = results_by_asset[a]
-        if pending_exec_batch and self.execution_manager and self.execution_manager.is_enabled:
-            await self.execution_manager.process_signal_batch(pending_exec_batch)
         return out
 
     async def _process_asset_close(

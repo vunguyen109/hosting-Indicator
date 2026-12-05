@@ -36,6 +36,10 @@ def _is_exact_step_multiple(value: Decimal, step: Decimal) -> bool:
     return (value % step) == _ZERO
 
 
+def _is_finite_pos(val: Any) -> bool:
+    return isinstance(val, Decimal) and val.is_finite() and val > _ZERO
+
+
 def build_order_plan(
     spec: Optional[InstrumentSpec],
     direction: str,
@@ -57,7 +61,7 @@ def build_order_plan(
     Returns `(OrderPlan, None, details)` on success or `(None, reason_code, details)` on rejection.
     """
     dir_norm = str(direction or "").strip().upper()
-    entry_norm = str(entry_type or "now").strip().lower()
+    entry_norm = str(entry_type or "").strip().lower()
 
     try:
         entry_dec = planned_entry if isinstance(planned_entry, Decimal) else Decimal(str(planned_entry))
@@ -67,24 +71,29 @@ def build_order_plan(
     if spec is None:
         return None, "REJECTED_INVALID_SPEC", {"reason": "missing_instrument_spec"}
 
+    decimals_ok = (
+        _is_finite_pos(spec.ct_val)
+        and _is_finite_pos(spec.min_sz)
+        and _is_finite_pos(spec.lot_sz)
+        and _is_finite_pos(spec.tick_sz)
+        and _is_finite_pos(spec.max_lev)
+        and _is_finite_pos(entry_dec)
+        and _is_finite_pos(equity_usdt)
+        and _is_finite_pos(initial_margin_pct)
+        and _is_finite_pos(leverage)
+        and _is_finite_pos(dca_margin_loss_trigger)
+        and _is_finite_pos(dca_notional_pct)
+        and len(tp_tiers) == 3
+        and len(tp_pcts) == 3
+        and all(_is_finite_pos(x) for x in tp_tiers)
+        and all(_is_finite_pos(x) for x in tp_pcts)
+    )
     if (
-        spec.state != "live"
-        or spec.ct_val <= _ZERO
-        or spec.min_sz <= _ZERO
-        or spec.lot_sz <= _ZERO
-        or spec.tick_sz <= _ZERO
-        or spec.max_lev <= _ZERO
+        not decimals_ok
+        or spec.state != "live"
         or dir_norm not in ("BUY", "SELL")
-        or entry_dec <= _ZERO
-        or not entry_dec.is_finite()
-        or equity_usdt <= _ZERO
-        or initial_margin_pct <= _ZERO
-        or leverage <= _ZERO
+        or entry_norm not in ("now", "wait_pullback")
         or leverage > spec.max_lev
-        or len(tp_tiers) != 3
-        or len(tp_pcts) != 3
-        or dca_margin_loss_trigger <= _ZERO
-        or dca_notional_pct <= _ZERO
     ):
         return None, "REJECTED_INVALID_SPEC", {
             "inst_id": spec.inst_id,
@@ -98,6 +107,7 @@ def build_order_plan(
             "equity_usdt": str(equity_usdt),
             "planned_entry": str(entry_dec),
             "direction": dir_norm,
+            "entry_type": entry_norm,
         }
 
     entry_price = round_to_tick(entry_dec, spec.tick_sz)

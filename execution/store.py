@@ -94,7 +94,7 @@ class ExecutionStore:
                         asset TEXT NOT NULL,
                         timeframe TEXT NOT NULL,
                         direction TEXT NOT NULL,
-                        entry_type TEXT NOT NULL,
+                        entry_type TEXT NOT NULL CHECK (entry_type IN ('now', 'wait_pullback')),
                         signal_candle_ts INTEGER NOT NULL,
                         planned_entry TEXT NOT NULL,
                         status TEXT NOT NULL,
@@ -167,6 +167,26 @@ class ExecutionStore:
                 row = conn.execute(
                     "SELECT * FROM execution_intents WHERE signal_key = ?;",
                     (signal_key,),
+                ).fetchone()
+                return _row_to_intent(row) if row is not None else None
+            finally:
+                conn.close()
+
+    def get_pending_intent(self, asset: str, timeframe: str) -> Optional[ExecutionIntent]:
+        """Return active SHADOW_PENDING intent for (asset, timeframe), if any."""
+        self.ensure_initialized()
+        asset_norm = str(asset).strip().upper()
+        tf_norm = str(timeframe).strip().lower()
+        with self._lock:
+            conn = self._connect()
+            try:
+                row = conn.execute(
+                    """
+                    SELECT * FROM execution_intents
+                    WHERE asset = ? AND timeframe = ? AND status = ?
+                    ORDER BY id ASC LIMIT 1;
+                    """,
+                    (asset_norm, tf_norm, IntentStatus.SHADOW_PENDING.value),
                 ).fetchone()
                 return _row_to_intent(row) if row is not None else None
             finally:
@@ -398,7 +418,7 @@ class ExecutionStore:
                         new_status = IntentStatus.CANCELLED_INVALIDATED.value
                         reason_code = "CANCELLED_INVALIDATED"
                         event_type = "CANCEL_INVALIDATED"
-                        new_bars = bars + 1
+                        new_bars = bars
                         details = {"candle_ts": c_ts, "pending_bars_elapsed": new_bars, "validity_status": validity_status}
                     else:
                         new_bars = bars + 1

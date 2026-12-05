@@ -149,13 +149,17 @@ class OKXPublicClient:
         if not force and self._spec_cache and (now - self._spec_cache_ts) < self._spec_ttl_seconds:
             return dict(self._spec_cache)
 
+        # Invalidate stale/expired cache before refreshing so errors or empty data never leak stale specs
+        self._spec_cache = {}
+        self._spec_cache_ts = 0.0
+
         payload = await self._get_json(OKX_INSTRUMENTS_URL, None)
         if not isinstance(payload, dict) or str(payload.get("code", "")) not in ("0", ""):
-            return dict(self._spec_cache)
+            return {}
 
         rows = payload.get("data")
         if not isinstance(rows, list):
-            return dict(self._spec_cache)
+            return {}
 
         target_ids = set(OKX_SWAP_SYMBOLS.values())
         parsed: dict[str, InstrumentSpec] = {}
@@ -166,18 +170,19 @@ class OKXPublicClient:
             if spec is not None and spec.inst_id in target_ids:
                 parsed[spec.inst_id] = spec
 
-        if parsed:
-            self._spec_cache = parsed
-            self._spec_cache_ts = now
+        self._spec_cache = parsed
+        self._spec_cache_ts = now
         return dict(self._spec_cache)
 
     async def get_spec(self, asset: str) -> Optional[InstrumentSpec]:
         inst_id = OKX_SWAP_SYMBOLS.get(str(asset or "").strip().upper())
         if not inst_id:
             return None
+        now = float(self._clock())
+        was_cached_fresh = bool(self._spec_cache and (now - self._spec_cache_ts) < self._spec_ttl_seconds)
         specs = await self.refresh_specs(force=False)
         spec = specs.get(inst_id)
-        if spec is None:
+        if spec is None and was_cached_fresh:
             specs = await self.refresh_specs(force=True)
             spec = specs.get(inst_id)
         return spec

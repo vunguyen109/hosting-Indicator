@@ -103,6 +103,12 @@ class ExecutionManager:
         if not self.is_enabled or self.store is None:
             return None
 
+        entry_norm = str(request.entry_type or "").strip().lower()
+        if entry_norm not in ("now", "wait_pullback"):
+            raise ValueError(
+                f"Unsupported entry_type={request.entry_type!r}; expected 'now' or 'wait_pullback'."
+            )
+
         async with self._get_lock():
             return await self._evaluate_signal_intent(request)
 
@@ -117,7 +123,11 @@ class ExecutionManager:
         if existing is not None:
             return existing
 
-        def _reject(reason_code: str, details: Optional[dict[str, Any]] = None) -> ExecutionIntent:
+        def _reject(
+            reason_code: str,
+            details: Optional[dict[str, Any]] = None,
+            decision_ts: Optional[int] = None,
+        ) -> ExecutionIntent:
             intent, _ = self.store.record_intent_with_slot_check(
                 request=request,
                 proposed_status=IntentStatus.SHADOW_REJECTED.value,
@@ -125,7 +135,7 @@ class ExecutionManager:
                 order_plan=None,
                 details=details,
                 max_active_positions=self.config.max_active_positions,
-                now_ts=now_ts,
+                now_ts=now_ts if decision_ts is None else int(decision_ts),
             )
             return intent
 
@@ -183,21 +193,39 @@ class ExecutionManager:
                 {"has_spec": spec is not None, "has_ticker": ticker is not None},
             )
 
-        if ticker.ts_sec > 0 and (now_ts_float - float(ticker.ts_sec)) > float(self.config.stale_sec):
+        # Re-read clock after external HTTP awaits so decision-time staleness never slips past max age
+        decision_ts_float = float(self._clock())
+        decision_now_ts = int(decision_ts_float)
+        decision_age_sec = decision_ts_float - float(candle_close_ts)
+        if decision_age_sec > float(self.config.stale_sec):
+            return _reject(
+                "REJECTED_STALE_SIGNAL",
+                {
+                    "signal_candle_ts": int(request.signal_candle_ts),
+                    "candle_close_ts": candle_close_ts,
+                    "now_ts": decision_now_ts,
+                    "age_sec": round(decision_age_sec, 3),
+                    "stale_sec": self.config.stale_sec,
+                },
+                decision_ts=decision_now_ts,
+            )
+
+        if ticker.ts_sec > 0 and (decision_ts_float - float(ticker.ts_sec)) > float(self.config.stale_sec):
             return _reject(
                 "REJECTED_MARKET_DATA_UNAVAILABLE",
                 {
                     "reason": "stale_okx_ticker",
                     "ticker_ts": ticker.ts_sec,
-                    "now_ts": now_ts_float,
+                    "now_ts": decision_ts_float,
                     "stale_sec": self.config.stale_sec,
                 },
+                decision_ts=decision_now_ts,
             )
 
         # [R5] Basis guard against OKX mid price
         okx_mid = (ticker.bid + ticker.ask) / Decimal("2")
         if okx_mid <= Decimal("0"):
-            return _reject("REJECTED_MARKET_DATA_UNAVAILABLE", {"reason": "non_positive_okx_mid"})
+            return _reject("REJECTED_MARKET_DATA_UNAVAILABLE", {"reason": "non_positive_okx_mid"}, decision_ts=decision_now_ts)
 
         basis_pct = abs(planned_dec - okx_mid) / okx_mid
         if basis_pct > self.config.max_basis_pct:
@@ -211,6 +239,7 @@ class ExecutionManager:
                     "basis_pct": str(basis_pct),
                     "max_basis_pct": str(self.config.max_basis_pct),
                 },
+                decision_ts=decision_now_ts,
             )
 
         # [R4] Full Decimal ladder sizing check before acquiring slot
@@ -228,10 +257,10 @@ class ExecutionManager:
             dca_notional_pct=self.config.dca_notional_pct,
         )
         if size_err is not None or plan is None:
-            return _reject(size_err or "REJECTED_INVALID_SPEC", size_details)
+            return _reject(size_err or "REJECTED_INVALID_SPEC", size_details, decision_ts=decision_now_ts)
 
         # [R3] Atomic SQLite slot check & persist
-        entry_norm = str(request.entry_type or "now").strip().lower()
+        entry_norm = str(request.entry_type).strip().lower()
         proposed_status = (
             IntentStatus.SHADOW_PENDING.value
             if entry_norm == "wait_pullback"
@@ -250,7 +279,7 @@ class ExecutionManager:
             order_plan=plan.to_json_dict(),
             details=decision_details,
             max_active_positions=self.config.max_active_positions,
-            now_ts=now_ts,
+            now_ts=decision_now_ts,
         )
         return intent
 
@@ -293,6 +322,11 @@ class ExecutionManager:
             reason=reason,
             now_ts=int(self._clock()),
         )
+
+    def get_pending_intent(self, asset: str, timeframe: str) -> Optional[ExecutionIntent]:
+        if not self.is_enabled or self.store is None:
+            return None
+        return self.store.get_pending_intent(asset, timeframe)
 
     def build_signal_key(self, asset: str, timeframe: str, signal_candle_ts: int, direction: str) -> str:
         return make_signal_key(asset, timeframe, signal_candle_ts, direction)

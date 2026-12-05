@@ -4,11 +4,15 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import os
 import sqlite3
+import subprocess
+import sys
 import tempfile
 import unittest
 from decimal import Decimal
 from pathlib import Path
+from unittest.mock import patch
 
 import engine
 from execution import (
@@ -597,6 +601,439 @@ class TestExecutionPhase1(unittest.IsolatedAsyncioTestCase):
         eth_after = mgr.store.get_intent_by_signal_key(make_signal_key("ETH", "1h", 1_700_000_000, "BUY"))
         self.assertEqual(eth_after.status, IntentStatus.CANCELLED_INVALIDATED.value)
         await mgr.close()
+
+    def test_blocker_import_engine_empty_stale_sec_off_mode(self) -> None:
+        env = dict(os.environ)
+        env["EXECUTION_MODE"] = "OFF"
+        env["EXECUTION_STALE_SEC"] = ""
+        env["TRACKER_DB_PATH"] = str(Path(self._tmp.name) / "subproc_tracker.db")
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "import engine; assert engine.IndicatorOrchestrator.__name__ == 'IndicatorOrchestrator'",
+            ],
+            cwd=os.path.dirname(os.path.abspath(__file__)),
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(proc.returncode, 0, msg=f"stderr={proc.stderr}")
+
+    def test_major7_execution_db_path_precedence_and_injected_tracker(self) -> None:
+        chosen_db = str(Path(self._tmp.name) / "chosen_exec.db")
+        tracker_db = str(Path(self._tmp.name) / "tracker_only.db")
+        injected_tracker = engine.SignalOutcomeTracker(db_path=tracker_db, config=engine.CONFIG)
+
+        with patch.dict(os.environ, {"EXECUTION_MODE": "SHADOW", "EXECUTION_DB_PATH": chosen_db}, clear=False):
+            orch_env = engine.IndicatorOrchestrator(tracker_db_path=tracker_db, outcome_tracker=injected_tracker)
+            self.assertEqual(os.path.abspath(orch_env.execution_manager.config.db_path), os.path.abspath(chosen_db))
+
+        clean_env = dict(os.environ)
+        clean_env["EXECUTION_MODE"] = "SHADOW"
+        clean_env.pop("EXECUTION_DB_PATH", None)
+        with patch.dict(os.environ, clean_env, clear=True):
+            orch_fallback = engine.IndicatorOrchestrator(outcome_tracker=injected_tracker)
+            self.assertEqual(
+                os.path.abspath(orch_fallback.execution_manager.config.db_path),
+                os.path.abspath(tracker_db),
+            )
+
+    def test_major9_sizing_nan_inf_and_invalid_entry_type(self) -> None:
+        btc_spec = OKXPublicClient.parse_instrument(LIVE_OKX_SPECS["BTC"])
+        for bad_px in (Decimal("NaN"), Decimal("Infinity"), Decimal("-Infinity")):
+            plan, err, _ = build_order_plan(
+                spec=btc_spec,
+                direction="BUY",
+                entry_type="now",
+                planned_entry=bad_px,
+                equity_usdt=Decimal("100.0"),
+            )
+            self.assertIsNone(plan)
+            self.assertEqual(err, "REJECTED_INVALID_SPEC")
+
+        nan_spec = InstrumentSpec("BTC-USDT-SWAP", Decimal("NaN"), Decimal("0.01"), Decimal("0.01"), Decimal("0.1"), Decimal("100"))
+        plan2, err2, _ = build_order_plan(
+            spec=nan_spec,
+            direction="BUY",
+            entry_type="now",
+            planned_entry=Decimal("44642.3"),
+            equity_usdt=Decimal("100.0"),
+        )
+        self.assertIsNone(plan2)
+        self.assertEqual(err2, "REJECTED_INVALID_SPEC")
+
+        plan3, err3, _ = build_order_plan(
+            spec=btc_spec,
+            direction="BUY",
+            entry_type="none",
+            planned_entry=Decimal("44642.3"),
+            equity_usdt=Decimal("100.0"),
+        )
+        self.assertIsNone(plan3)
+        self.assertEqual(err3, "REJECTED_INVALID_SPEC")
+
+    async def test_major8_invalid_entry_type_rejected_without_persisting(self) -> None:
+        cfg = _make_shadow_config(self.db_path)
+        okx_client, calls = _make_offline_okx_client(self.clock)
+        mgr = ExecutionManager(cfg, okx_client=okx_client, clock=self.clock)
+
+        bad_req = SignalIntentRequest("BTC", "1h", "BUY", "none", 1_700_000_000, Decimal("44642.3"))
+        with self.assertRaises(ValueError):
+            await mgr.on_signal_intent(bad_req)
+        self.assertEqual([], calls)
+        self.assertEqual([], mgr.store.list_slot_holding_intents())
+        self.assertIsNone(mgr.store.get_intent_by_signal_key(bad_req.signal_key))
+
+    async def test_major5_okx_ttl_expiry_empty_or_error_clears_stale_cache(self) -> None:
+        cfg = _make_shadow_config(self.db_path)
+        mode_flag = {"step": "ok"}
+
+        async def switching_fetcher(url: str, params: dict | None):
+            if mode_flag["step"] == "ok":
+                if url == OKX_INSTRUMENTS_URL:
+                    return {"code": "0", "data": [LIVE_OKX_SPECS["BTC"]]}
+                return {
+                    "code": "0",
+                    "data": [{
+                        "instId": "BTC-USDT-SWAP",
+                        "bidPx": "44642.0",
+                        "askPx": "44642.6",
+                        "last": "44642.3",
+                        "ts": str(int(self.clock() * 1000)),
+                    }],
+                }
+            if mode_flag["step"] == "empty" and url == OKX_INSTRUMENTS_URL:
+                return {"code": "0", "data": []}
+            if mode_flag["step"] == "err" and url == OKX_INSTRUMENTS_URL:
+                return None
+            return {
+                "code": "0",
+                "data": [{
+                    "instId": "BTC-USDT-SWAP",
+                    "bidPx": "44642.0",
+                    "askPx": "44642.6",
+                    "last": "44642.3",
+                    "ts": str(int(self.clock() * 1000)),
+                }],
+            }
+
+        client = OKXPublicClient(fetcher=switching_fetcher, clock=self.clock, spec_ttl_seconds=3600.0)
+        mgr = ExecutionManager(cfg, okx_client=client, clock=self.clock)
+
+        ok_res = await mgr.on_signal_intent(
+            SignalIntentRequest("BTC", "1h", "BUY", "now", 1_700_000_000, Decimal("44642.3"))
+        )
+        self.assertEqual(ok_res.status, IntentStatus.SHADOW_APPROVED.value)
+
+        # Advance past TTL (3601s) and return empty data=[] -> MUST NOT reuse stale cache
+        self.clock.now += 3601.0
+        mode_flag["step"] = "empty"
+        self.assertIsNone(await client.get_spec("BTC"))
+        empty_res = await mgr.on_signal_intent(
+            SignalIntentRequest("BTC", "1h", "SELL", "now", int(self.clock.now), Decimal("44642.3"))
+        )
+        self.assertEqual(empty_res.status, IntentStatus.SHADOW_REJECTED.value)
+        self.assertEqual(empty_res.reason_code, "REJECTED_MARKET_DATA_UNAVAILABLE")
+
+        # Also test refresh error after TTL (populate fresh cache first, then advance > TTL & fail)
+        mode_flag["step"] = "ok"
+        self.assertIsNotNone(await client.get_spec("BTC"))
+        self.clock.now += 3601.0
+        mode_flag["step"] = "err"
+        self.assertIsNone(await client.get_spec("BTC"))
+
+    async def test_major6_post_await_clock_recheck_enforces_stale_limit(self) -> None:
+        # Start 899s past candle close (stale_sec=900); advance clock +3s inside ticker await -> 902s stale!
+        sig_ts = 1_700_000_000
+        self.clock.now = float(sig_ts + 899)
+        cfg = _make_shadow_config(self.db_path, stale_sec=900)
+
+        async def slow_fetcher(url: str, params: dict | None):
+            if url == OKX_INSTRUMENTS_URL:
+                return {"code": "0", "data": [LIVE_OKX_SPECS["BTC"]]}
+            self.clock.now += 3.0  # Now 902s past candle close
+            return {
+                "code": "0",
+                "data": [{
+                    "instId": "BTC-USDT-SWAP",
+                    "bidPx": "44642.0",
+                    "askPx": "44642.6",
+                    "last": "44642.3",
+                    "ts": str(int(self.clock() * 1000)),
+                }],
+            }
+
+        client = OKXPublicClient(fetcher=slow_fetcher, clock=self.clock)
+        mgr = ExecutionManager(cfg, okx_client=client, clock=self.clock)
+        res = await mgr.on_signal_intent(
+            SignalIntentRequest("BTC", "1h", "BUY", "now", sig_ts, Decimal("44642.3"))
+        )
+        self.assertEqual(res.status, IntentStatus.SHADOW_REJECTED.value)
+        self.assertEqual(res.reason_code, "REJECTED_STALE_SIGNAL")
+        self.assertEqual(res.created_at_ts, sig_ts + 902)
+
+    async def test_major10_invalidation_preserves_pending_bars_elapsed(self) -> None:
+        cfg = _make_shadow_config(self.db_path)
+        okx_client, _ = _make_offline_okx_client(self.clock)
+        mgr = ExecutionManager(cfg, okx_client=okx_client, clock=self.clock)
+
+        sig_ts = 1_700_000_000
+        req = SignalIntentRequest("BTC", "1h", "BUY", "wait_pullback", sig_ts, Decimal("44642.3"), pending_bar_limit=5)
+        await mgr.on_signal_intent(req)
+
+        mgr.on_closed_candle("BTC", "1h", sig_ts + 3600, "fresh")
+        after1 = mgr.store.get_intent_by_signal_key(req.signal_key)
+        self.assertEqual(after1.pending_bars_elapsed, 1)
+
+        mgr.on_closed_candle("BTC", "1h", sig_ts + 7200, "invalidated")
+        after2 = mgr.store.get_intent_by_signal_key(req.signal_key)
+        self.assertEqual(after2.status, IntentStatus.CANCELLED_INVALIDATED.value)
+        self.assertEqual(after2.pending_bars_elapsed, 1)
+        dec = mgr.store.list_decisions(req.signal_key)[-1]
+        self.assertEqual(dec.details.get("pending_bars_elapsed"), 1)
+
+    async def test_major4_live_closed_candle_uses_check_advice_validity(self) -> None:
+        tracker_db = str(Path(self._tmp.name) / "major4.db")
+        okx_client, _ = _make_offline_okx_client(self.clock)
+        cfg = _make_shadow_config(tracker_db)
+        mgr = ExecutionManager(cfg, okx_client=okx_client, clock=self.clock)
+        orch = engine.IndicatorOrchestrator(tracker_db_path=tracker_db, execution_manager=mgr)
+
+        sig_ts = 1_700_000_000
+        orch._startup_history_cutoff_ts[("BTC", "1h")] = sig_ts - 3600
+        advice = engine.TradeAdvice(
+            action="BUY",
+            confidence="Cao",
+            confidence_score=4,
+            entry_type="wait_pullback",
+            entry_price=44642.3,
+            entry_zone=44642.3,
+            stop_loss=None,
+            tp_levels=[
+                {"label": "TP1", "price": 45088.7, "close_pct": 0.40, "margin_profit_pct": 5.0},
+                {"label": "TP2", "price": 45311.9, "close_pct": 0.35, "margin_profit_pct": 7.5},
+                {"label": "TP3", "price": 45535.1, "close_pct": 0.25, "margin_profit_pct": 10.0},
+            ],
+            reasoning=["test"],
+        )
+        orch._create_track_and_dispatch_advice("BTC", "1h", advice, candle_ts=sig_ts)
+        if orch._active_execution_tasks:
+            await asyncio.gather(*list(orch._active_execution_tasks))
+
+        # New closed bar advice from decide() defaults to validity="fresh", while close breaches BUY liquidation proxy (~35937)
+        tr = orch.outcome_tracker._active_tracks.get("BTC_1h")
+        self.assertIsNotNone(tr)
+        orch._sync_execution_after_closed_candle(
+            "BTC",
+            "1h",
+            sig_ts + 3600,
+            engine.TradeAdvice(action="WAIT"),  # defaults to validity={"status": "fresh"}
+            pre_track=tr,
+            candle_close=34000.0,
+        )
+        intent = mgr.store.get_intent_by_signal_key(make_signal_key("BTC", "1h", sig_ts, "BUY"))
+        self.assertEqual(intent.status, IntentStatus.CANCELLED_INVALIDATED.value)
+        await mgr.close()
+
+    async def test_major1_orchestrator_portfolio_close_4h_wins_last_slot(self) -> None:
+        tracker_db = str(Path(self._tmp.name) / "major1.db")
+        sig_ts = 1_700_000_000
+        self.clock.now = float(sig_ts + 100)
+        okx_client, _ = _make_offline_okx_client(self.clock)
+        cfg = _make_shadow_config(tracker_db, stale_sec=14400)
+        mgr = ExecutionManager(cfg, okx_client=okx_client, clock=self.clock)
+        orch = engine.IndicatorOrchestrator(tracker_db_path=tracker_db, execution_manager=mgr)
+
+        # Pre-seed 4 open/approved positions in BOTH paper tracker and execution store (XAU, XAG, WTI, BRENT)
+        base_seed_ts = sig_ts - 7200
+        for asset in ("XAU", "XAG", "WTI", "BRENT"):
+            px = float(LIVE_OKX_SPECS[asset]["last"])
+            orch._startup_history_cutoff_ts[(asset, "1h")] = base_seed_ts - 3600
+            seed_adv = engine.TradeAdvice(
+                action="BUY",
+                confidence="Cao",
+                confidence_score=4,
+                entry_type="now",
+                entry_price=px,
+                tp_levels=[
+                    {"label": "TP1", "price": px * 1.01, "close_pct": 0.40, "margin_profit_pct": 5.0},
+                    {"label": "TP2", "price": px * 1.015, "close_pct": 0.35, "margin_profit_pct": 7.5},
+                    {"label": "TP3", "price": px * 1.02, "close_pct": 0.25, "margin_profit_pct": 10.0},
+                ],
+                reasoning=["seed"],
+            )
+            orch._create_track_and_dispatch_advice(asset, "1h", seed_adv, candle_ts=base_seed_ts)
+        if orch._active_execution_tasks:
+            await asyncio.gather(*list(orch._active_execution_tasks))
+        self.assertEqual(len(mgr.store.list_slot_holding_intents()), 4)
+
+        # Seed history buffers for BTC 1h and ETH 4h up to sig_ts - tf_sec
+        for asset, tf, tf_sec in (("BTC", "1h", 3600), ("ETH", "4h", 14400)):
+            buf = engine.CircularBuffer(300, asset, tf)
+            px = float(LIVE_OKX_SPECS[asset]["last"])
+            for k in range(30):
+                ts_k = sig_ts - (30 - k) * tf_sec
+                buf.push(engine.Candle(ts=ts_k, open=px, high=px * 1.001, low=px * 0.999, close=px, volume=100.0))
+            orch._bufs.setdefault(asset, {})[tf] = buf
+            orch._startup_history_cutoff_ts[(asset, tf)] = sig_ts - tf_sec
+            orch._last_processed_close_ts[(asset, tf)] = sig_ts - tf_sec
+
+        btc_px = float(LIVE_OKX_SPECS["BTC"]["last"])
+        eth_px = float(LIVE_OKX_SPECS["ETH"]["last"])
+        prefetched = {
+            "BTC": {"1h": [engine.Candle(ts=sig_ts, open=btc_px, high=btc_px * 1.001, low=btc_px * 0.999, close=btc_px, volume=100.0)]},
+            "ETH": {"4h": [engine.Candle(ts=sig_ts, open=eth_px, high=eth_px * 1.001, low=eth_px * 0.999, close=eth_px, volume=100.0)]},
+        }
+
+        def fake_compute_advice(asset: str, tf: str, ind: dict, decision_ts_utc=None):
+            px = btc_px if asset == "BTC" else eth_px
+            return engine.TradeAdvice(
+                action="BUY",
+                confidence="Cao",
+                confidence_score=4,
+                entry_type="now",
+                entry_price=px,
+                tp_levels=[
+                    {"label": "TP1", "price": px * 1.01, "close_pct": 0.40, "margin_profit_pct": 5.0},
+                    {"label": "TP2", "price": px * 1.015, "close_pct": 0.35, "margin_profit_pct": 7.5},
+                    {"label": "TP3", "price": px * 1.02, "close_pct": 0.25, "margin_profit_pct": 10.0},
+                ],
+                reasoning=["signal"],
+            )
+
+        with patch.object(orch, "_compute_advice_for_asset", side_effect=fake_compute_advice), \
+             patch.object(orch, "_expected_co_closing_tfs", return_value=[]):
+            await orch._process_portfolio_close({"BTC": ["1h"], "ETH": ["4h"]}, _prefetched=prefetched)
+
+        eth_intent = mgr.store.get_intent_by_signal_key(make_signal_key("ETH", "4h", sig_ts, "BUY"))
+        btc_intent = mgr.store.get_intent_by_signal_key(make_signal_key("BTC", "1h", sig_ts, "BUY"))
+        self.assertIsNotNone(eth_intent)
+        self.assertIsNotNone(btc_intent)
+        self.assertEqual(eth_intent.status, IntentStatus.SHADOW_APPROVED.value)
+        self.assertEqual(btc_intent.status, IntentStatus.SHADOW_REJECTED.value)
+        self.assertEqual(btc_intent.reason_code, "REJECTED_MAX_SLOTS")
+        await mgr.close()
+
+    async def test_major2_consecutive_bars_flush_intent_before_tp3_close(self) -> None:
+        tracker_db = str(Path(self._tmp.name) / "major2.db")
+        t1 = 1_700_000_000
+        t2 = t1 + 3600
+        t3 = t1 + 7200
+        self.clock.now = float(t3 + 100)  # stale_sec=14400 keeps t1 fresh across 3-bar catch-up
+        okx_client, _ = _make_offline_okx_client(self.clock)
+        cfg = _make_shadow_config(tracker_db, stale_sec=14400)
+        mgr = ExecutionManager(cfg, okx_client=okx_client, clock=self.clock)
+        orch = engine.IndicatorOrchestrator(tracker_db_path=tracker_db, execution_manager=mgr)
+
+        btc_px = float(LIVE_OKX_SPECS["BTC"]["last"])
+        buf = engine.CircularBuffer(300, "BTC", "1h")
+        for k in range(30):
+            ts_k = t1 - (30 - k) * 3600
+            buf.push(engine.Candle(ts=ts_k, open=btc_px, high=btc_px * 1.001, low=btc_px * 0.999, close=btc_px, volume=100.0))
+        orch._bufs["BTC"] = {"1h": buf}
+        orch._startup_history_cutoff_ts[("BTC", "1h")] = t1 - 3600
+        orch._last_processed_close_ts[("BTC", "1h")] = t1 - 3600
+
+        # t1: emit BUY `now` -> t2: fill at open=btc_px -> t3: hit TP3 (>= +2.5%) closing track
+        candles_3 = [
+            engine.Candle(ts=t1, open=btc_px, high=btc_px * 1.001, low=btc_px * 0.999, close=btc_px, volume=100.0),
+            engine.Candle(ts=t2, open=btc_px, high=btc_px * 1.002, low=btc_px * 0.999, close=btc_px, volume=100.0),
+            engine.Candle(ts=t3, open=btc_px, high=btc_px * 1.030, low=btc_px * 1.000, close=btc_px * 1.025, volume=100.0),
+        ]
+
+        def fake_compute_advice(_asset: str, _tf: str, _ind: dict, decision_ts_utc=None):
+            if int(decision_ts_utc or 0) == t1:
+                return engine.TradeAdvice(
+                    action="BUY",
+                    confidence="Cao",
+                    confidence_score=4,
+                    entry_type="now",
+                    entry_price=btc_px,
+                    tp_levels=[
+                        {"label": "TP1", "price": btc_px * 1.01, "close_pct": 0.40, "margin_profit_pct": 5.0},
+                        {"label": "TP2", "price": btc_px * 1.015, "close_pct": 0.35, "margin_profit_pct": 7.5},
+                        {"label": "TP3", "price": btc_px * 1.02, "close_pct": 0.25, "margin_profit_pct": 10.0},
+                    ],
+                    reasoning=["signal"],
+                )
+            return engine.TradeAdvice(action="WAIT")
+
+        with patch.object(orch, "_compute_advice_for_asset", side_effect=fake_compute_advice), \
+             patch.object(orch, "_expected_co_closing_tfs", return_value=[]):
+            await orch._process_portfolio_close({"BTC": ["1h"]}, _prefetched={"BTC": {"1h": candles_3}})
+
+        intent = mgr.store.get_intent_by_signal_key(make_signal_key("BTC", "1h", t1, "BUY"))
+        self.assertIsNotNone(intent)
+        self.assertEqual(intent.status, IntentStatus.SHADOW_CLOSED.value)
+        self.assertEqual([], mgr.store.list_slot_holding_intents())
+        await mgr.close()
+
+    async def test_major3_startup_replay_closes_restored_open_track_and_releases_slot(self) -> None:
+        tracker_db = str(Path(self._tmp.name) / "major3.db")
+        t1 = 1_700_000_000
+        t2 = t1 + 3600
+        t3 = t1 + 7200
+        self.clock.now = float(t1 + 100)
+        okx_client, _ = _make_offline_okx_client(self.clock)
+        cfg = _make_shadow_config(tracker_db, stale_sec=14400)
+        mgr = ExecutionManager(cfg, okx_client=okx_client, clock=self.clock)
+        orch1 = engine.IndicatorOrchestrator(tracker_db_path=tracker_db, execution_manager=mgr)
+
+        btc_px = float(LIVE_OKX_SPECS["BTC"]["last"])
+        orch1._startup_history_cutoff_ts[("BTC", "1h")] = t1 - 3600
+        adv = engine.TradeAdvice(
+            action="BUY",
+            confidence="Cao",
+            confidence_score=4,
+            entry_type="now",
+            entry_price=btc_px,
+            tp_levels=[
+                {"label": "TP1", "price": btc_px * 1.01, "close_pct": 0.40, "margin_profit_pct": 5.0},
+                {"label": "TP2", "price": btc_px * 1.015, "close_pct": 0.35, "margin_profit_pct": 7.5},
+                {"label": "TP3", "price": btc_px * 1.02, "close_pct": 0.25, "margin_profit_pct": 10.0},
+            ],
+            reasoning=["seed"],
+        )
+        orch1._create_track_and_dispatch_advice("BTC", "1h", adv, candle_ts=t1)
+        if orch1._active_execution_tasks:
+            await asyncio.gather(*list(orch1._active_execution_tasks))
+        # Fill at t2 so persisted paper track is OPEN
+        orch1.outcome_tracker.process_closed_candle(
+            "BTC", "1h",
+            engine.Candle(ts=t2, open=btc_px, high=btc_px * 1.002, low=btc_px * 0.999, close=btc_px, volume=100.0),
+        )
+        self.assertEqual(len(mgr.store.list_slot_holding_intents()), 1)
+
+        # Simulate process restart: new ExecutionManager + Orchestrator loading OPEN track from SQLite
+        self.clock.now = float(t3 + 100)
+        mgr2 = ExecutionManager(cfg, okx_client=okx_client, clock=self.clock)
+        orch2 = engine.IndicatorOrchestrator(tracker_db_path=tracker_db, execution_manager=mgr2)
+        self.assertIn("BTC_1h", orch2.outcome_tracker._active_tracks)
+
+        orig_buf = engine.CircularBuffer(300, "BTC", "1h")
+        synced_bars: list[engine.Candle] = []
+        for k in range(30):
+            ts_k = t2 - (29 - k) * 3600
+            c_k = engine.Candle(ts=ts_k, open=btc_px, high=btc_px * 1.001, low=btc_px * 0.999, close=btc_px, volume=100.0)
+            orig_buf.push(c_k)
+            synced_bars.append(c_k)
+        bar_tp3 = engine.Candle(ts=t3, open=btc_px, high=btc_px * 1.030, low=btc_px * 1.000, close=btc_px * 1.025, volume=100.0)
+        orig_buf.push(bar_tp3)
+        synced_bars.append(bar_tp3)
+
+        orch2._bufs["BTC"] = {"1h": orig_buf}
+        orch2._replay_synced_and_backfill_portfolio([
+            ("BTC", ["1h"], {"1h": synced_bars}, {"1h": []}, {"1h": t2}),
+        ])
+        sig_key = make_signal_key("BTC", "1h", t1, "BUY")
+        intent_after = mgr2.store.get_intent_by_signal_key(sig_key)
+        self.assertNotIn("BTC_1h", orch2.outcome_tracker._active_tracks)
+        self.assertEqual(intent_after.status, IntentStatus.SHADOW_CLOSED.value)
+        self.assertEqual([], mgr2.store.list_slot_holding_intents())
+        await mgr.close()
+        await mgr2.close()
 
 
 if __name__ == "__main__":
