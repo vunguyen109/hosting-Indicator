@@ -1402,6 +1402,105 @@ class TestExecutionPhase1(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(mgr.store.get_intent_by_signal_key(req.signal_key).status, IntentStatus.CANCELLED_EXPIRED.value)
         self.assertEqual([], mgr.store.list_slot_holding_intents())
 
+    async def test_round3_major2_late_yahoo_two_bars_still_prefers_4h(self) -> None:
+        tracker_db = str(Path(self._tmp.name) / "r3_major2.db")
+        sig_ts = 1_700_000_000
+        old_wti_ts = sig_ts - 14400  # 1699985600
+        base_seed_ts = sig_ts - 7200
+        self.clock.now = float(base_seed_ts + 100)
+        okx_client, _ = _make_offline_okx_client(self.clock)
+        cfg = _make_shadow_config(tracker_db, stale_sec=900)
+        mgr = ExecutionManager(cfg, okx_client=okx_client, clock=self.clock)
+        orch = engine.IndicatorOrchestrator(tracker_db_path=tracker_db, execution_manager=mgr)
+        orch._portfolio_yahoo_grace_seconds = 0.01
+
+        for asset in ("XAU", "ETH", "XAG", "BRENT"):
+            px = float(LIVE_OKX_SPECS[asset]["last"])
+            orch._startup_history_cutoff_ts[(asset, "1h")] = base_seed_ts - 3600
+            seed_adv = engine.TradeAdvice(
+                action="BUY",
+                confidence="Cao",
+                confidence_score=4,
+                entry_type="now",
+                entry_price=px,
+                tp_levels=[
+                    {"label": "TP1", "price": px * 1.01, "close_pct": 0.40, "margin_profit_pct": 5.0},
+                    {"label": "TP2", "price": px * 1.015, "close_pct": 0.35, "margin_profit_pct": 7.5},
+                    {"label": "TP3", "price": px * 1.02, "close_pct": 0.25, "margin_profit_pct": 10.0},
+                ],
+                reasoning=["seed"],
+            )
+            orch._create_track_and_dispatch_advice(asset, "1h", seed_adv, candle_ts=base_seed_ts)
+        if orch._active_execution_tasks:
+            await asyncio.gather(*list(orch._active_execution_tasks))
+        self.assertEqual(len(mgr.store.list_slot_holding_intents()), 4)
+        self.clock.now = float(sig_ts + 100)
+
+        btc_px = float(LIVE_OKX_SPECS["BTC"]["last"])
+        wti_px = float(LIVE_OKX_SPECS["WTI"]["last"])
+
+        btc_buf = engine.CircularBuffer(300, "BTC", "1h")
+        for k in range(30):
+            ts_k = sig_ts - (30 - k) * 3600
+            btc_buf.push(engine.Candle(ts=ts_k, open=btc_px, high=btc_px * 1.001, low=btc_px * 0.999, close=btc_px, volume=100.0))
+        orch._bufs["BTC"] = {"1h": btc_buf}
+        orch._startup_history_cutoff_ts[("BTC", "1h")] = sig_ts - 3600
+        orch._last_processed_close_ts[("BTC", "1h")] = sig_ts - 3600
+
+        # Set WTI 4h checkpoint back 1 extra bar so callback fetches TWO consecutive bars: old_wti_ts and sig_ts
+        wti_buf = engine.CircularBuffer(300, "WTI", "4h")
+        for k in range(30):
+            ts_k = old_wti_ts - (30 - k) * 14400
+            wti_buf.push(engine.Candle(ts=ts_k, open=wti_px, high=wti_px * 1.001, low=wti_px * 0.999, close=wti_px, volume=100.0))
+        orch._bufs["WTI"] = {"4h": wti_buf}
+        orch._startup_history_cutoff_ts[("WTI", "4h")] = old_wti_ts - 14400
+        orch._last_processed_close_ts[("WTI", "4h")] = old_wti_ts - 14400
+
+        wti_release = asyncio.Event()
+
+        async def slow_fetch_two_bars(asset: str, _cfg: dict, tf: str, obs_ts: int, min_limit: int = 5):
+            if asset == "WTI":
+                await wti_release.wait()
+                return [
+                    engine.Candle(ts=old_wti_ts, open=wti_px, high=wti_px * 1.001, low=wti_px * 0.999, close=wti_px, volume=100.0),
+                    engine.Candle(ts=sig_ts, open=wti_px, high=wti_px * 1.001, low=wti_px * 0.999, close=wti_px, volume=100.0),
+                ]
+            return [engine.Candle(ts=sig_ts, open=btc_px, high=btc_px * 1.001, low=btc_px * 0.999, close=btc_px, volume=100.0)]
+
+        def fake_adv(asset: str, _tf: str, _ind: dict, decision_ts_utc=None):
+            px = btc_px if asset == "BTC" else wti_px
+            return engine.TradeAdvice(
+                action="BUY",
+                confidence="Cao",
+                confidence_score=4,
+                entry_type="now",
+                entry_price=px,
+                tp_levels=[
+                    {"label": "TP1", "price": px * 1.01, "close_pct": 0.40, "margin_profit_pct": 5.0},
+                    {"label": "TP2", "price": px * 1.015, "close_pct": 0.35, "margin_profit_pct": 7.5},
+                    {"label": "TP3", "price": px * 1.02, "close_pct": 0.25, "margin_profit_pct": 10.0},
+                ],
+                reasoning=["signal"],
+            )
+
+        with patch.object(orch, "_fetch_from_checkpoint", side_effect=slow_fetch_two_bars), \
+             patch.object(orch, "_compute_advice_for_asset", side_effect=fake_adv), \
+             patch.object(orch, "_expected_co_closing_tfs", return_value=[]):
+            await orch._process_portfolio_close({"BTC": ["1h"], "WTI": ["4h"]}, target_close_ts=sig_ts)
+            wti_release.set()
+            if orch._background_yahoo_tasks:
+                await asyncio.gather(*list(orch._background_yahoo_tasks))
+
+        wti_old_intent = mgr.store.get_intent_by_signal_key(make_signal_key("WTI", "4h", old_wti_ts, "BUY"))
+        wti_target_intent = mgr.store.get_intent_by_signal_key(make_signal_key("WTI", "4h", sig_ts, "BUY"))
+        btc_target_intent = mgr.store.get_intent_by_signal_key(make_signal_key("BTC", "1h", sig_ts, "BUY"))
+        self.assertEqual(wti_old_intent.status, IntentStatus.SHADOW_REJECTED.value)
+        self.assertEqual(wti_old_intent.reason_code, "REJECTED_STALE_SIGNAL")
+        self.assertEqual(wti_target_intent.status, IntentStatus.SHADOW_APPROVED.value)
+        self.assertEqual(btc_target_intent.status, IntentStatus.SHADOW_REJECTED.value)
+        self.assertEqual(btc_target_intent.reason_code, "REJECTED_MAX_SLOTS")
+        await mgr.close()
+
 
 if __name__ == "__main__":
     unittest.main()

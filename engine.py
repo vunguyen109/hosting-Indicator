@@ -12266,15 +12266,17 @@ class IndicatorOrchestrator:
             await self._flush_ready_execution_batches()
             return
         self._inflight_yahoo_assets.discard(asset)
-        self._pending_exec_4h_fetches.pop(asset, None)
-        await self._process_portfolio_close(
-            {asset: due_tfs},
-            target_close_ts=target_close_ts,
-            retry_delay_seconds=0.0,
-            max_retries=0,
-            _prefetched={asset: fetched_map},
-        )
-        await self._flush_ready_execution_batches()
+        try:
+            await self._process_portfolio_close(
+                {asset: due_tfs},
+                target_close_ts=target_close_ts,
+                retry_delay_seconds=0.0,
+                max_retries=0,
+                _prefetched={asset: fetched_map},
+            )
+        finally:
+            self._pending_exec_4h_fetches.pop(asset, None)
+            await self._flush_ready_execution_batches()
 
     async def _process_portfolio_close(
         self,
@@ -12619,7 +12621,8 @@ class IndicatorOrchestrator:
                 TrackStatus.PARTIAL_TP1.value,
                 TrackStatus.PARTIAL_TP2.value,
             )
-            for ts_step in sorted(portfolio_bars_by_ts.keys()):
+            sorted_portfolio_ts = sorted(portfolio_bars_by_ts.keys())
+            for ts_step in sorted_portfolio_ts:
                 await self._flush_deferred_capital_entries_async(max_ts=ts_step - 1)
                 step_items_all = [
                     (a, tf, c)
@@ -12744,8 +12747,20 @@ class IndicatorOrchestrator:
                                 continue
                         self._last_processed_close_ts[(a, tf)] = ts_step
                         self._prune_retry_queue_for_stream(a, tf, ts_step)
+                if _prefetched is not None:
+                    is_last_step = (ts_step == sorted_portfolio_ts[-1])
+                    for pa in _prefetched:
+                        bset = self._pending_exec_4h_fetches.get(pa)
+                        if bset:
+                            bset.discard(int(ts_step))
+                            if is_last_step:
+                                bset.discard(None)
+                            if not bset:
+                                self._pending_exec_4h_fetches.pop(pa, None)
                 if step_exec_batch:
                     await self._enqueue_and_flush_execution_batch(step_exec_batch)
+                elif _prefetched is not None:
+                    await self._flush_ready_execution_batches()
 
             # Flush any earlier parked Pass 3b entries if waiting Yahoo open exits have resolved
             await self._flush_deferred_capital_entries_async()
