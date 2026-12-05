@@ -1,10 +1,10 @@
-VERDICT: CHANGES_REQUESTED
+VERDICT: APPROVED
 MODE: CONVERGENCE
 # AUDIT (Auditor)
 
 ## Tóm tắt
 
-Đã xác minh 6 Major của vòng 2 trên HEAD `52efec5`. Năm mục thuộc [R6] đã được sửa. Major số 2 thuộc [R3] còn tái hiện trên đường xử lý Yahoo trả muộn. Toàn bộ 284 test trong repository đều pass.
+Đã đóng Major duy nhất của vòng 3 trên HEAD `33ff692`. Khi Yahoo trả hai nến WTI liên tiếp, nến cũ bị từ chối do quá hạn. Tại mốc đích, WTI `4h` được duyệt vào slot cuối và BTC `1h` nhận `REJECTED_MAX_SLOTS`. Cả 285 test đều đạt.
 
 ## Blocker (bắt buộc sửa)
 
@@ -12,25 +12,20 @@ Không ghi nhận.
 
 ## Major
 
-1. [engine.py:12269] [R3] **BTC `1h` vẫn lấy slot cuối trước WTI `4h` khi callback Yahoo trả hai nến liên tiếp.** Callback gỡ chờ cho WTI trước khi đưa các nến đã fetch vào orchestrator. Khi xử lý nến WTI cũ hơn, [engine.py:12748] gửi batch của nến đó. Hàm tại [engine.py:11717] duyệt mọi mốc đang chờ, nên chốt luôn BTC tại mốc đích trước khi vòng lặp đi đến nến WTI cùng mốc.
-
-   **Bằng chứng.** Dùng lại ca [test_execution_phase1.py:1140], giữ nguyên bốn slot đang dùng, đồng hồ và hai tín hiệu tranh slot. Chỉ lùi checkpoint và phần lịch sử tương ứng của WTI một nến để callback trả hai nến đóng liên tiếp. SQLite ghi WTI lúc `1699985600` là `REJECTED_STALE_SIGNAL`. Tại cùng mốc `1700000000`, BTC là `SHADOW_APPROVED` và WTI là `SHADOW_REJECTED / REJECTED_MAX_SLOTS`. Nến cũ không chiếm slot.
-
-   **Cách sửa.** Giữ trạng thái chờ cho mốc đích đến khi callback đã gom xong ứng viên WTI của mốc đó hoặc xác định không có ứng viên. Lúc đó mới xả batch cùng mốc qua thứ tự ưu tiên hiện có. Bổ sung trường hợp callback trả hai nến vào test vòng 2 và kiểm tra cả hai quyết định sau khi callback hoàn tất.
+Không còn mục mở.
 
 ## Minor
 
-Không ghi nhận.
+- [handoff/REPORT.md:10] [DoD] Báo cáo ghi rằng mọi nhánh đều xả hàng đợi trong `finally`. Khi fetch bị hủy tại [engine.py:12256], callback gỡ trạng thái chờ rồi trả về ngay. Khi fetch phát sinh ngoại lệ khác, callback xả hàng đợi ngay trong `except`. Nên sửa câu mô tả theo từng nhánh. Sai khác này thuộc phần báo cáo và không ảnh hưởng kết quả ca hồi quy [R3] của vòng 3.
 
 ## Deferred Backlog (Không chặn APPROVED)
 
-Không ghi nhận mục riêng.
+Không ghi nhận mục mới.
 
 ## Đã xác minh (lệnh đã chạy, kết quả)
 
-- Đối chiếu `git diff e361ec5..HEAD` với sáu phát hiện trong `handoff/history/AUDIT_phase1_r2.md`. Đối chiếu `git diff 6992d1e..HEAD`, TASK và REPORT với DoD [R1]–[R7]. Kết luận trong REPORT rằng cả sáu Major đã đóng chưa đúng với kết quả SQLite của [R3].
-- [R6] Các test tại [test_execution_phase1.py:1038] và [test_execution_phase1.py:1234] xác nhận intent không có paper track vẫn đóng và nhường slot cho tín hiệu sau, còn intent hoãn được ghi kịp trước nến đóng TP3.
-- [R6] Các test tại [test_execution_phase1.py:1286], [test_execution_phase1.py:1333] và [test_execution_phase1.py:1381] xác nhận ngưỡng vô hiệu lấy theo entry của intent sau paper fill, backfill đủ năm nến giải phóng slot và replay không nhân đôi quyết định, giới hạn cấu hình hai nến được dùng khi request bỏ trống.
-- `python -B -m pytest -q -p no:cacheprovider` đạt **284 passed in 102.84s**, gồm 258 test cũ và 26 test Phase 1. Bộ test bao phủ OFF và fail-closed, SQLite/idempotency, giới hạn slot, sizing sáu mã, stale/basis/TTL, vòng đời SHADOW và kill-switch.
-- Chạy riêng biến thể xác minh Major số 2 trong bộ nhớ bằng `python -B -`, SQLite tạm và fetcher offline. Assertion yêu cầu WTI được duyệt thất bại. Ca gốc với callback trả một nến vẫn pass.
-- `git diff --check e361ec5..HEAD`, `git diff --check 6992d1e..HEAD` và `git diff --check` đều sạch.
+- Đối chiếu `git diff 5919dd9..HEAD` với audit vòng 3 lưu tại `HEAD:handoff/AUDIT.md`. [engine.py:12269] giữ trạng thái chờ khi xử lý dữ liệu Yahoo vừa trả về. Sau khi gom ứng viên của từng mốc, [engine.py:12750] mới gỡ chờ cho mốc đó và [engine.py:12761] đưa ứng viên vào batch cùng mốc.
+- [test_execution_phase1.py:1405] tái lập đúng ca bốn slot đang dùng, BTC chờ và Yahoo trả hai nến. Các assertion từ [test_execution_phase1.py:1497] kiểm tra trạng thái và lý do từ SQLite cho cả ba intent.
+- Đối chiếu `git diff 6992d1e..HEAD` với DoD trong `handoff/TASK.md` và kết quả trong `handoff/REPORT.md`. Các test bao phủ [R1] OFF và từ chối TESTNET/LIVE, [R2] SQLite và replay, [R3] khóa slot nguyên tử và ưu tiên khung giờ, [R4] sizing Decimal cho sáu mã với ba TP và DCA, [R5] cache TTL và bộ lọc dữ liệu, [R6] replay cutoff, hết hạn, vô hiệu hóa và giải phóng slot, [R7] kill-switch vẫn cho hủy intent đang chờ.
+- `python -B -m pytest -q -p no:cacheprovider` trên bản sao tạm của HEAD đạt **285 passed in 107.29s** (258 test cũ và 27 test Phase 1).
+- `git diff --check 5919dd9..HEAD`, `git diff --check 6992d1e..HEAD` và `git diff --check` đều thoát mã 0.
