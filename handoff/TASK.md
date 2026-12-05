@@ -44,7 +44,7 @@
 - **`[R5]` Client đọc Spec/Ticker công khai OKX & Bộ lọc Stale/Basis (`execution/okx_specs.py` + `execution/manager.py`)**:
   - Viết client read-only không cần API key đọc `GET /api/v5/public/instruments?instType=SWAP` (có TTL cache trong RAM) và `GET /api/v5/market/ticker?instId=...` qua `aiohttp`, có dependency injection cho fetcher để unit test chạy 100% offline/deterministic.
   - Trước khi duyệt intent ở `SHADOW`:
-    - **Stale Signal Guard**: Tính `candle_close_ts = signal_candle_ts + tf_seconds`. Nếu `(now_ts - candle_close_ts) > EXECUTION_STALE_SEC` -> từ chối `REJECTED_STALE_SIGNAL`. Nếu thiếu spec hoặc ticker bid/ask không hợp lệ (`bid <= 0` hoặc `ask < bid`) -> từ chối `REJECTED_MARKET_DATA_UNAVAILABLE`.
+    - **Stale Signal Guard**: Theo chuẩn `close_ts_utc` của `engine.py`, `signal_candle_ts` chính là mốc đóng nến (`candle_close_ts = int(signal_candle_ts)`). Nếu `(now_ts - candle_close_ts) > EXECUTION_STALE_SEC` -> từ chối `REJECTED_STALE_SIGNAL`. Nếu thiếu spec hoặc ticker bid/ask không hợp lệ (`bid <= 0` hoặc `ask < bid`) -> từ chối `REJECTED_MARKET_DATA_UNAVAILABLE`.
     - **Basis Guard**: Tính `okx_mid = (bid + ask) / 2`. Nếu `abs(planned_entry - okx_mid) / okx_mid > max_basis_pct` -> từ chối `REJECTED_BASIS_EXCEEDED` và lưu `signal_price`, `okx_mid`, `basis_pct` vào `execution_decisions.details_json`.
 
 - **`[R6]` Vòng đời Hủy hết hạn 5 nến / `INVALIDATED` ở chế độ `SHADOW` & Điểm nối `engine.py`**:
