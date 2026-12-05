@@ -219,6 +219,22 @@ class ExecutionConfig:
             pending_expiry_candles=pending_exp,
         )
 
+    def to_x5_sim_config(self):
+        from x5dca_simulation import SimConfig as X5SimConfig
+
+        return X5SimConfig(
+            ENABLE_X5_DCA=True,
+            ENABLE_TP1_BREAKEVEN_SL=True,
+            INITIAL_EQUITY=float(self.equity_usdt),
+            LEVERAGE=float(self.leverage),
+            INITIAL_MARGIN_PCT=float(self.initial_margin_pct),
+            MAX_ACTIVE_POSITIONS=int(self.max_active_positions),
+            DCA_MARGIN_LOSS_TRIGGER=float(self.dca_margin_loss_trigger),
+            DCA_NOTIONAL_PCT=float(self.dca_notional_pct),
+            TP_TIERS=tuple(float(x) for x in self.tp_tiers),
+            TP_PCTS=tuple(float(x) for x in self.tp_pcts),
+        )
+
 
 @dataclass(frozen=True)
 class InstrumentSpec:
@@ -281,7 +297,7 @@ class SignalIntentRequest:
     entry_type: str
     signal_candle_ts: int
     planned_entry: Decimal
-    pending_bar_limit: int = 5
+    pending_bar_limit: Optional[int] = None
     metadata: dict[str, Any] = field(default_factory=dict)
 
     @property

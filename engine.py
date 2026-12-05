@@ -9917,6 +9917,8 @@ class IndicatorOrchestrator:
                 self.outcome_tracker._init_ok = False
         self._active_execution_tasks: set[asyncio.Task] = set()
         self._execution_batch_queue: Optional[list[SignalIntentRequest]] = None
+        self._deferred_exec_batches_by_ts: dict[int, list[SignalIntentRequest]] = {}
+        self._pending_exec_4h_fetches: dict[str, set[Optional[int]]] = {}
         if execution_manager is not None:
             self.execution_manager: Optional[ExecutionManager] = execution_manager
         else:
@@ -10595,7 +10597,13 @@ class IndicatorOrchestrator:
                     for a, tf, uc in unsynced_by_ts.get(ts_step, []):
                         if (a, tf) in tracker_entries:
                             continue
-                        if tf in db_halted_tfs_by_asset[a] or (a, tf) in deferred_unsynced_streams:
+                        if tf in db_halted_tfs_by_asset[a]:
+                            continue
+                        if (a, tf) in deferred_unsynced_streams:
+                            self._sync_execution_after_closed_candle(
+                                a, tf, ts_step, None, None,
+                                candle_ohlc=(float(uc.open), float(uc.high), float(uc.low), float(uc.close)),
+                            )
                             continue
                         if self.outcome_tracker and f"{a}_{tf}" in self.outcome_tracker._active_tracks:
                             tracker_entries[(a, tf)] = (a, tf, uc, False)
@@ -10628,7 +10636,8 @@ class IndicatorOrchestrator:
                                     db_halted_tfs_by_asset[a].add(tf)
                                 else:
                                     self._sync_execution_after_closed_candle(
-                                        a, tf, ts_step, step_advices.get((a, tf)), cur_tr, candle_close=float(bar_c.close)
+                                        a, tf, ts_step, step_advices.get((a, tf)), cur_tr,
+                                        candle_ohlc=(float(bar_c.open), float(bar_c.high), float(bar_c.low), float(bar_c.close)),
                                     )
                             else:
                                 bf_ok = self._run_backfill_and_sync_execution(
@@ -10684,7 +10693,8 @@ class IndicatorOrchestrator:
                                         db_halted_tfs_by_asset[a].add(tf)
                                         continue
                                     self._sync_execution_after_closed_candle(
-                                        a, tf, ts_step, step_advices.get((a, tf)), pre_pb, candle_close=float(bar_c.close)
+                                        a, tf, ts_step, step_advices.get((a, tf)), pre_pb,
+                                        candle_ohlc=(float(bar_c.open), float(bar_c.high), float(bar_c.low), float(bar_c.close)),
                                     )
                                 else:
                                     cur_tr = self.outcome_tracker._active_tracks.get(f"{a}_{tf}")
@@ -11672,7 +11682,7 @@ class IndicatorOrchestrator:
             entry_type=entry_type_val,
             signal_candle_ts=sig_ts,
             planned_entry=Decimal(str(planned_val)),
-            pending_bar_limit=max(1, int(CONFIG.get("TRACK_PENDING_EXPIRY_CANDLES", {}).get(tf, 5))),
+            pending_bar_limit=None,
         )
         if self._execution_batch_queue is not None:
             self._execution_batch_queue.append(req)
@@ -11685,6 +11695,43 @@ class IndicatorOrchestrator:
         self._active_execution_tasks.add(task)
         task.add_done_callback(self._active_execution_tasks.discard)
 
+    def _has_pending_4h_barrier_for_ts(self, ts_val: int, clock_now: float, stale_sec: float) -> bool:
+        """True while any due 4h Yahoo fetch covering `ts_val` is still in flight within stale_sec."""
+        if not self._pending_exec_4h_fetches:
+            return False
+        if clock_now > float(ts_val) + float(stale_sec):
+            return False
+        for target_set in self._pending_exec_4h_fetches.values():
+            if not target_set:
+                continue
+            if None in target_set or int(ts_val) in target_set:
+                return True
+        return False
+
+    async def _flush_ready_execution_batches(self) -> None:
+        """Flush parked per-timestamp execution batches once matching 4h Yahoo barriers resolve or expire."""
+        if not self._deferred_exec_batches_by_ts or self.execution_manager is None or not self.execution_manager.is_enabled:
+            return
+        clock_now = float(self.execution_manager._clock())
+        stale_sec = float(self.execution_manager.config.stale_sec)
+        for b_ts in sorted(list(self._deferred_exec_batches_by_ts.keys())):
+            if self._has_pending_4h_barrier_for_ts(b_ts, clock_now, stale_sec):
+                continue
+            batch = self._deferred_exec_batches_by_ts.pop(b_ts, [])
+            if batch:
+                await self.execution_manager.process_signal_batch(batch)
+
+    async def _enqueue_and_flush_execution_batch(self, batch: list[SignalIntentRequest]) -> None:
+        """Merge SignalIntentRequest items by signal_candle_ts (deduping signal_key) and flush ready timestamps."""
+        if not batch or self.execution_manager is None or not self.execution_manager.is_enabled:
+            return
+        for req in batch:
+            b_ts = int(req.signal_candle_ts)
+            bucket = self._deferred_exec_batches_by_ts.setdefault(b_ts, [])
+            if not any(existing.signal_key == req.signal_key for existing in bucket):
+                bucket.append(req)
+        await self._flush_ready_execution_batches()
+
     def _sync_execution_after_closed_candle(
         self,
         asset: str,
@@ -11693,14 +11740,20 @@ class IndicatorOrchestrator:
         advice: Optional[TradeAdvice],
         pre_track: Optional[SignalTrack],
         candle_close: Optional[float] = None,
+        candle_ohlc: Optional[tuple[float, float, float, float]] = None,
     ) -> None:
         """
-        Evaluate existing SHADOW pending expiry/invalidation (using check_advice_validity on closed price)
-        and release shadow slot when a restored/live paper track finishes.
+        Evaluate existing SHADOW pending expiry/invalidation (always from intent's own planned_entry,
+        never paper's post-fill mutated track) and step SHADOW_APPROVED positions via X5DCASimulator,
+        releasing the slot when closed or when a restored/live paper track finishes.
         NOTE: Keeps startup cutoff solely for NEW intent creation in _schedule_execution_intent.
         """
         if self.execution_manager is None or not self.execution_manager.is_enabled:
             return
+
+        eff_close = candle_close
+        if eff_close is None and candle_ohlc is not None:
+            eff_close = float(candle_ohlc[3])
 
         validity_status: Optional[str] = None
         if advice is not None:
@@ -11709,7 +11762,7 @@ class IndicatorOrchestrator:
             if str(raw_val or "").strip().lower() == AdviceValidityStatus.INVALIDATED.value:
                 validity_status = AdviceValidityStatus.INVALIDATED.value
 
-        if validity_status is None and candle_close is not None:
+        if validity_status is None and eff_close is not None:
             pending_intent = self.execution_manager.get_pending_intent(asset, tf)
             if pending_intent is not None:
                 try:
@@ -11717,21 +11770,18 @@ class IndicatorOrchestrator:
                 except (ValueError, TypeError):
                     planned_f = 0.0
                 if planned_f > 0.0:
-                    liq_proxy = getattr(pre_track, "liquidation_proxy_price", None) if pre_track is not None else None
-                    stop_loss_val = getattr(pre_track, "stop_loss", None) if pre_track is not None else None
-                    if liq_proxy is None and stop_loss_val is None:
-                        sim_cfg = (
-                            self.outcome_tracker._sim_cfg
-                            if (self.outcome_tracker is not None and hasattr(self.outcome_tracker, "_sim_cfg"))
-                            else build_x5dca_sim_config(CONFIG)
-                        )
-                        _, liq_proxy = calc_x5dca_reference_levels(planned_f, pending_intent.direction, sim_cfg)
+                    sim_cfg = (
+                        self.outcome_tracker._sim_cfg
+                        if (self.outcome_tracker is not None and hasattr(self.outcome_tracker, "_sim_cfg"))
+                        else build_x5dca_sim_config(CONFIG)
+                    )
+                    _, liq_proxy = calc_x5dca_reference_levels(planned_f, pending_intent.direction, sim_cfg)
                     pending_adv = TradeAdvice(
                         action=pending_intent.direction,
                         entry_type=pending_intent.entry_type,
                         entry_price=planned_f,
                         entry_zone=planned_f,
-                        stop_loss=stop_loss_val,
+                        stop_loss=None,
                         liquidation_proxy_price=liq_proxy,
                     )
                     ind_snap = self._latest_indicators.get(asset, {}).get(tf) or {}
@@ -11739,14 +11789,20 @@ class IndicatorOrchestrator:
                     ema_raw = ind_snap.get("ema_fast")
                     val_res = check_advice_validity(
                         pending_adv,
-                        current_price=float(candle_close),
+                        current_price=float(eff_close),
                         atr=float(atr_raw) if atr_raw is not None else 0.0,
                         cfg=CONFIG,
                         current_ema_fast=float(ema_raw) if ema_raw is not None else None,
                     )
                     validity_status = str(val_res.get("status", "") or "")
 
-        self.execution_manager.on_closed_candle(asset, tf, int(candle_ts), validity_status)
+        self.execution_manager.on_closed_candle(
+            asset,
+            tf,
+            int(candle_ts),
+            validity_status,
+            candle_ohlc=candle_ohlc,
+        )
         if pre_track is not None and self.outcome_tracker is not None:
             post_track = self.outcome_tracker._active_tracks.get(f"{asset}_{tf}")
             if post_track is None:
@@ -11764,7 +11820,7 @@ class IndicatorOrchestrator:
         candles: list[Candle],
         stop_on_unsynced_unfilled_limit: bool = False,
     ) -> bool:
-        """Run backfill_active_tracks and synchronize any processed closures/cancellations to ExecutionManager."""
+        """Run backfill_active_tracks and synchronize EVERY processed closed candle to ExecutionManager."""
         if not self.outcome_tracker:
             return True
         pre_tr = self.outcome_tracker._active_tracks.get(f"{asset}_{tf}")
@@ -11774,23 +11830,20 @@ class IndicatorOrchestrator:
         if not self.outcome_tracker.last_backfill_ok:
             return False
         post_tr = self.outcome_tracker._active_tracks.get(f"{asset}_{tf}")
-        max_eval_ts: Optional[int] = None
-        if post_tr is not None:
-            raw_ev = post_tr.last_evaluated_candle_ts if post_tr.last_evaluated_candle_ts is not None else post_tr.created_at_ts
-            max_eval_ts = int(raw_ev)
         ordered_candles = sorted(candles, key=lambda c: int(c.ts))
         for idx, bar_c in enumerate(ordered_candles):
             bar_ts = int(bar_c.ts)
-            if max_eval_ts is not None and bar_ts > max_eval_ts:
-                break
-            is_last_synced = (post_tr is None) and (idx == len(ordered_candles) - 1 or (pre_tr is not None and int(getattr(pre_tr, "closed_at_ts", 0) or 0) == bar_ts))
+            is_last_synced = (post_tr is None) and (
+                idx == len(ordered_candles) - 1
+                or (pre_tr is not None and int(getattr(pre_tr, "closed_at_ts", 0) or 0) == bar_ts)
+            )
             self._sync_execution_after_closed_candle(
                 asset,
                 tf,
                 bar_ts,
                 None,
                 pre_tr if is_last_synced else None,
-                candle_close=float(bar_c.close),
+                candle_ohlc=(float(bar_c.open), float(bar_c.high), float(bar_c.low), float(bar_c.close)),
             )
             if is_last_synced:
                 pre_tr = None
@@ -12099,7 +12152,10 @@ class IndicatorOrchestrator:
                 if db_halt_set is not None:
                     db_halt_set.add(tf)
                 return False
-            self._sync_execution_after_closed_candle(a, tf, ts_step, adv_next, cur_tr, candle_close=float(next_c.close))
+            self._sync_execution_after_closed_candle(
+                a, tf, ts_step, adv_next, cur_tr,
+                candle_ohlc=(float(next_c.open), float(next_c.high), float(next_c.low), float(next_c.close)),
+            )
             lc_events = self._consume_tracker_lifecycle_events()
             should_dispatch_lc = (ts_step > self._startup_history_cutoff_ts.get((a, tf), 0))
             self._dispatch_tracker_lifecycle_events(lc_events, dispatch_alerts=should_dispatch_lc)
@@ -12120,50 +12176,72 @@ class IndicatorOrchestrator:
                 return False
         return True
 
+    def _flush_one_deferred_capital_ts(self, d_ts: int) -> bool:
+        """Flush a single deferred capital-allocation timestamp in canonical asset/tf order."""
+        cfg_assets = CONFIG.get("assets", {})
+        cfg_order = {a: idx for idx, a in enumerate(cfg_assets.keys())}
+        enabled_tfs = set(CONFIG.get("TRACKER_ENABLED_TIMEFRAMES", ["1h", "4h"]))
+
+        pending_due = sorted(
+            [
+                (p_a, p_tf, p_ts, p_adv)
+                for (p_a, p_tf), (p_ts, p_adv) in list(self._pending_advice_inserts.items())
+                if p_tf in enabled_tfs and int(p_ts) <= int(d_ts)
+            ],
+            key=lambda item: (int(item[2]), cfg_order.get(item[0], len(cfg_order)), item[0], _tracker_tf_rank(item[1])),
+        )
+        for p_a, p_tf, p_ts, p_adv in pending_due:
+            cur_pending = self._pending_advice_inserts.get((p_a, p_tf))
+            if cur_pending is None or int(cur_pending[0]) != int(p_ts):
+                continue
+            if self._is_blocked_by_higher_tf_pending_insert(p_a, p_tf, getattr(p_adv, "action", ""), p_ts):
+                return False
+            if not self._create_track_and_dispatch_advice(p_a, p_tf, p_adv, candle_ts=p_ts):
+                return False
+            self._pending_advice_inserts.pop((p_a, p_tf), None)
+
+        entries = self._deferred_capital_entries_by_ts.pop(d_ts, [])
+        ordered_entries = sorted(
+            entries,
+            key=lambda item: (cfg_order.get(item[0], len(cfg_order)), item[0], _tracker_tf_rank(item[1])),
+        )
+        for idx, (a, tf, next_c, adv_next) in enumerate(ordered_entries):
+            if not self._execute_pass3b_entry(a, tf, next_c, adv_next, ts_step=d_ts):
+                pending_entry = self._pending_advice_inserts.get((a, tf))
+                parked_in_pending = pending_entry is not None and int(pending_entry[0]) == int(d_ts)
+                remaining = ordered_entries[idx + 1:] if parked_in_pending else ordered_entries[idx:]
+                if remaining:
+                    self._deferred_capital_entries_by_ts[d_ts] = remaining
+                return False
+        return True
+
     def _flush_deferred_capital_entries(self, max_ts: Optional[int] = None) -> None:
         """Flush parked Pass 3b capital-allocation entries in chronological + portfolio order once inflight Yahoo exits clear."""
         if not self._deferred_capital_entries_by_ts or not self.outcome_tracker:
             return
-        cfg_assets = CONFIG.get("assets", {})
-        cfg_order = {a: idx for idx, a in enumerate(cfg_assets.keys())}
-        enabled_tfs = set(CONFIG.get("TRACKER_ENABLED_TIMEFRAMES", ["1h", "4h"]))
         for d_ts in sorted(list(self._deferred_capital_entries_by_ts.keys())):
             if max_ts is not None and d_ts > int(max_ts):
                 break
             if self._has_inflight_yahoo_open_position_at(d_ts):
                 break
+            if not self._flush_one_deferred_capital_ts(d_ts):
+                return
 
-            pending_due = sorted(
-                [
-                    (p_a, p_tf, p_ts, p_adv)
-                    for (p_a, p_tf), (p_ts, p_adv) in list(self._pending_advice_inserts.items())
-                    if p_tf in enabled_tfs and int(p_ts) <= int(d_ts)
-                ],
-                key=lambda item: (int(item[2]), cfg_order.get(item[0], len(cfg_order)), item[0], _tracker_tf_rank(item[1])),
-            )
-            for p_a, p_tf, p_ts, p_adv in pending_due:
-                cur_pending = self._pending_advice_inserts.get((p_a, p_tf))
-                if cur_pending is None or int(cur_pending[0]) != int(p_ts):
-                    continue
-                if self._is_blocked_by_higher_tf_pending_insert(p_a, p_tf, getattr(p_adv, "action", ""), p_ts):
-                    return
-                if not self._create_track_and_dispatch_advice(p_a, p_tf, p_adv, candle_ts=p_ts):
-                    return
-                self._pending_advice_inserts.pop((p_a, p_tf), None)
-
-            entries = self._deferred_capital_entries_by_ts.pop(d_ts, [])
-            ordered_entries = sorted(
-                entries,
-                key=lambda item: (cfg_order.get(item[0], len(cfg_order)), item[0], _tracker_tf_rank(item[1])),
-            )
-            for idx, (a, tf, next_c, adv_next) in enumerate(ordered_entries):
-                if not self._execute_pass3b_entry(a, tf, next_c, adv_next, ts_step=d_ts):
-                    pending_entry = self._pending_advice_inserts.get((a, tf))
-                    parked_in_pending = pending_entry is not None and int(pending_entry[0]) == int(d_ts)
-                    remaining = ordered_entries[idx + 1:] if parked_in_pending else ordered_entries[idx:]
-                    if remaining:
-                        self._deferred_capital_entries_by_ts[d_ts] = remaining
-                    return
+    async def _flush_deferred_capital_entries_async(self, max_ts: Optional[int] = None) -> None:
+        """Async version flushing one deferred timestamp at a time and awaiting its execution batch before advancing."""
+        if not self._deferred_capital_entries_by_ts or not self.outcome_tracker:
+            return
+        for d_ts in sorted(list(self._deferred_capital_entries_by_ts.keys())):
+            if max_ts is not None and d_ts > int(max_ts):
+                break
+            if self._has_inflight_yahoo_open_position_at(d_ts):
+                break
+            with self._capture_execution_batch() as d_batch:
+                ok = self._flush_one_deferred_capital_ts(d_ts)
+            if d_batch:
+                await self._enqueue_and_flush_execution_batch(d_batch)
+            if not ok:
+                return
 
     async def _finalize_late_yahoo_fetch(
         self,
@@ -12177,14 +12255,18 @@ class IndicatorOrchestrator:
             _, fetched_map = await fetch_task
         except asyncio.CancelledError:
             self._inflight_yahoo_assets.discard(asset)
+            self._pending_exec_4h_fetches.pop(asset, None)
             return
         except Exception as exc:
             logger.warning(f"[{asset}] Late Yahoo fetch failed: {redact(exc)}")
             self._inflight_yahoo_assets.discard(asset)
+            self._pending_exec_4h_fetches.pop(asset, None)
             async with self._get_portfolio_apply_lock():
-                self._flush_deferred_capital_entries()
+                await self._flush_deferred_capital_entries_async()
+            await self._flush_ready_execution_batches()
             return
         self._inflight_yahoo_assets.discard(asset)
+        self._pending_exec_4h_fetches.pop(asset, None)
         await self._process_portfolio_close(
             {asset: due_tfs},
             target_close_ts=target_close_ts,
@@ -12192,6 +12274,7 @@ class IndicatorOrchestrator:
             max_retries=0,
             _prefetched={asset: fetched_map},
         )
+        await self._flush_ready_execution_batches()
 
     async def _process_portfolio_close(
         self,
@@ -12262,6 +12345,9 @@ class IndicatorOrchestrator:
             yahoo_tasks: dict[str, asyncio.Task] = {}
             for a in yahoo_assets:
                 if a in self._inflight_yahoo_assets:
+                    if "4h" in asset_due_map.get(a, []):
+                        ts_bkey = int(target_close_ts) if target_close_ts is not None else None
+                        self._pending_exec_4h_fetches.setdefault(a, set()).add(ts_bkey)
                     continue
                 self._inflight_yahoo_assets.add(a)
                 try:
@@ -12310,6 +12396,9 @@ class IndicatorOrchestrator:
                                 logger.warning(f"[{a}] Yahoo fetch failed: {redact(yt.exception())}")
                                 all_fetched[a] = {}
                         else:
+                            if "4h" in asset_due_map.get(a, []):
+                                ts_bkey = int(target_close_ts) if target_close_ts is not None else None
+                                self._pending_exec_4h_fetches.setdefault(a, set()).add(ts_bkey)
                             late_task = asyncio.create_task(
                                 self._finalize_late_yahoo_fetch(a, list(asset_due_map[a]), yt, target_close_ts)
                             )
@@ -12521,8 +12610,8 @@ class IndicatorOrchestrator:
                         portfolio_bars_by_ts.setdefault(int(c.ts), []).append((asset, tf, c))
                 staged_by_asset[asset] = staged
 
-            if pre_exec_batch and self.execution_manager and self.execution_manager.is_enabled:
-                await self.execution_manager.process_signal_batch(pre_exec_batch)
+            if pre_exec_batch:
+                await self._enqueue_and_flush_execution_batch(pre_exec_batch)
 
             # Phase 2: Unified chronological portfolio replay across ALL due assets & timeframes
             live_open_statuses = (
@@ -12531,7 +12620,7 @@ class IndicatorOrchestrator:
                 TrackStatus.PARTIAL_TP2.value,
             )
             for ts_step in sorted(portfolio_bars_by_ts.keys()):
-                self._flush_deferred_capital_entries(max_ts=ts_step - 1)
+                await self._flush_deferred_capital_entries_async(max_ts=ts_step - 1)
                 step_items_all = [
                     (a, tf, c)
                     for a, tf, c in portfolio_bars_by_ts[ts_step]
@@ -12622,13 +12711,16 @@ class IndicatorOrchestrator:
                                 db_halted_tfs_by_asset[a].add(tf)
                             else:
                                 self._sync_execution_after_closed_candle(
-                                    a, tf, ts_step, step_advices.get((a, tf)), cur_tr, candle_close=float(next_c.close)
+                                    a, tf, ts_step, step_advices.get((a, tf)), cur_tr,
+                                    candle_ohlc=(float(next_c.open), float(next_c.high), float(next_c.low), float(next_c.close)),
                                 )
                                 lc_events = self._consume_tracker_lifecycle_events()
                                 should_dispatch_lc = (ts_step > self._startup_history_cutoff_ts.get((a, tf), 0))
                                 self._dispatch_tracker_lifecycle_events(lc_events, dispatch_alerts=should_dispatch_lc)
 
                 # Pass 3b: Pending entry fills, new track creation, and stream checkpoints
+                if not self._has_inflight_yahoo_open_position_at(ts_step):
+                    await self._flush_deferred_capital_entries_async(max_ts=ts_step - 1)
                 with self._capture_execution_batch() as step_exec_batch:
                     if not self._has_inflight_yahoo_open_position_at(ts_step):
                         self._flush_deferred_capital_entries(max_ts=ts_step)
@@ -12652,14 +12744,12 @@ class IndicatorOrchestrator:
                                 continue
                         self._last_processed_close_ts[(a, tf)] = ts_step
                         self._prune_retry_queue_for_stream(a, tf, ts_step)
-                if step_exec_batch and self.execution_manager and self.execution_manager.is_enabled:
-                    await self.execution_manager.process_signal_batch(step_exec_batch)
+                if step_exec_batch:
+                    await self._enqueue_and_flush_execution_batch(step_exec_batch)
 
             # Flush any earlier parked Pass 3b entries if waiting Yahoo open exits have resolved
-            with self._capture_execution_batch() as tail_exec_batch:
-                self._flush_deferred_capital_entries()
-            if tail_exec_batch and self.execution_manager and self.execution_manager.is_enabled:
-                await self.execution_manager.process_signal_batch(tail_exec_batch)
+            await self._flush_deferred_capital_entries_async()
+            await self._flush_ready_execution_batches()
 
             # Backfill any unsynced tail bars chronologically across assets without crossing unfilled limit bars
             if self.outcome_tracker:
@@ -12680,7 +12770,13 @@ class IndicatorOrchestrator:
                                 unsynced_live.append((int(uc.ts), asset_rank_map.get(a, 0), _tracker_tf_rank(tf), a, tf, uc))
                 deferred_live_streams: set[tuple[str, str]] = set()
                 for _, _, _, ua, utf, uc in sorted(unsynced_live, key=lambda x: (x[0], x[1], x[2])):
-                    if (ua, utf) in deferred_live_streams or utf in db_halted_tfs_by_asset[ua]:
+                    if utf in db_halted_tfs_by_asset[ua]:
+                        continue
+                    if (ua, utf) in deferred_live_streams:
+                        self._sync_execution_after_closed_candle(
+                            ua, utf, int(uc.ts), None, None,
+                            candle_ohlc=(float(uc.open), float(uc.high), float(uc.low), float(uc.close)),
+                        )
                         continue
                     bf_ok = self._run_backfill_and_sync_execution(
                         ua, utf, [uc], stop_on_unsynced_unfilled_limit=True

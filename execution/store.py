@@ -16,6 +16,7 @@ from execution.models import (
     IntentStatus,
     SignalIntentRequest,
 )
+from execution.shadow import step_shadow_position
 
 
 def _row_to_intent(row: sqlite3.Row) -> ExecutionIntent:
@@ -103,11 +104,18 @@ class ExecutionStore:
                         pending_bar_limit INTEGER NOT NULL DEFAULT 5,
                         last_evaluated_candle_ts INTEGER NOT NULL DEFAULT 0,
                         order_plan_json TEXT,
+                        shadow_pos_json TEXT,
                         created_at_ts INTEGER NOT NULL,
                         updated_at_ts INTEGER NOT NULL
                     );
                     """
                 )
+                cols = {
+                    str(r["name"])
+                    for r in conn.execute("PRAGMA table_info(execution_intents);").fetchall()
+                }
+                if "shadow_pos_json" not in cols:
+                    conn.execute("ALTER TABLE execution_intents ADD COLUMN shadow_pos_json TEXT;")
                 conn.execute(
                     """
                     CREATE INDEX IF NOT EXISTS idx_execution_intents_asset_status
@@ -252,6 +260,7 @@ class ExecutionStore:
         details: Optional[dict[str, Any]],
         max_active_positions: int,
         now_ts: int,
+        pending_bar_limit: Optional[int] = None,
     ) -> tuple[ExecutionIntent, bool]:
         """
         Atomically record a new intent after checking idempotency and active slot constraints.
@@ -311,6 +320,10 @@ class ExecutionStore:
                             details_payload["max_active_positions"] = int(max_active_positions)
                             final_plan_json = None
 
+                resolved_bar_limit = max(
+                    1,
+                    int(pending_bar_limit if pending_bar_limit is not None else (request.pending_bar_limit if request.pending_bar_limit is not None else 5)),
+                )
                 ts_int = int(now_ts)
                 cur = conn.execute(
                     """
@@ -318,8 +331,8 @@ class ExecutionStore:
                         signal_key, asset, timeframe, direction, entry_type,
                         signal_candle_ts, planned_entry, status, reason_code,
                         pending_bars_elapsed, pending_bar_limit, last_evaluated_candle_ts,
-                        order_plan_json, created_at_ts, updated_at_ts
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?);
+                        order_plan_json, shadow_pos_json, created_at_ts, updated_at_ts
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?);
                     """,
                     (
                         signal_key,
@@ -331,9 +344,10 @@ class ExecutionStore:
                         str(request.planned_entry),
                         final_status,
                         final_reason,
-                        max(1, int(request.pending_bar_limit)),
+                        resolved_bar_limit,
                         int(request.signal_candle_ts),
                         final_plan_json,
+                        json.dumps({"stage": "AWAITING_FILL"}) if final_status == IntentStatus.SHADOW_APPROVED.value else None,
                         ts_int,
                         ts_int,
                     ),
@@ -378,9 +392,14 @@ class ExecutionStore:
         candle_ts: int,
         validity_status: Optional[str],
         now_ts: int,
+        candle_ohlc: Optional[tuple[float, float, float, float]] = None,
+        sim_cfg: Any = None,
     ) -> list[ExecutionIntent]:
         """
-        Advance pending wait_pullback intents on a closed candle and cancel on INVALIDATED or bar expiry.
+        Advance active SHADOW intents on a closed candle:
+        - SHADOW_PENDING: increment wait bars and cancel on INVALIDATED or bar expiry.
+        - SHADOW_APPROVED (`now`): when `candle_ohlc` is provided, step self-contained X5DCASimulator
+          shadow position so closes release the slot even without a corresponding paper track.
         Idempotent for repeated calls at the same `candle_ts`.
         """
         self.ensure_initialized()
@@ -389,6 +408,8 @@ class ExecutionStore:
         c_ts = int(candle_ts)
         ts_int = int(now_ts)
         is_invalidated = str(validity_status or "").strip().upper() == "INVALIDATED"
+        holders_tuple = tuple(sorted(SLOT_HOLDING_STATUSES))
+        placeholders = ",".join("?" for _ in holders_tuple)
 
         updated_intents: list[ExecutionIntent] = []
         with self._lock:
@@ -396,12 +417,12 @@ class ExecutionStore:
             try:
                 conn.execute("BEGIN IMMEDIATE;")
                 rows = conn.execute(
-                    """
+                    f"""
                     SELECT * FROM execution_intents
-                    WHERE asset = ? AND timeframe = ? AND status = ?
+                    WHERE asset = ? AND timeframe = ? AND status IN ({placeholders})
                     ORDER BY id ASC;
                     """,
-                    (asset_norm, tf_norm, IntentStatus.SHADOW_PENDING.value),
+                    (asset_norm, tf_norm, *holders_tuple),
                 ).fetchall()
 
                 for row in rows:
@@ -409,39 +430,71 @@ class ExecutionStore:
                     if c_ts <= last_eval:
                         continue
 
+                    cur_status = str(row["status"])
                     intent_id = int(row["id"])
                     signal_key = str(row["signal_key"])
                     bars = int(row["pending_bars_elapsed"])
                     limit = max(1, int(row["pending_bar_limit"]))
 
-                    if is_invalidated:
-                        new_status = IntentStatus.CANCELLED_INVALIDATED.value
-                        reason_code = "CANCELLED_INVALIDATED"
-                        event_type = "CANCEL_INVALIDATED"
-                        new_bars = bars
-                        details = {"candle_ts": c_ts, "pending_bars_elapsed": new_bars, "validity_status": validity_status}
-                    else:
-                        new_bars = bars + 1
-                        if new_bars >= limit:
-                            new_status = IntentStatus.CANCELLED_EXPIRED.value
-                            reason_code = "CANCELLED_EXPIRED"
-                            event_type = "CANCEL_EXPIRED"
-                            details = {"candle_ts": c_ts, "pending_bars_elapsed": new_bars, "pending_bar_limit": limit}
+                    if cur_status == IntentStatus.SHADOW_PENDING.value:
+                        if is_invalidated:
+                            new_status = IntentStatus.CANCELLED_INVALIDATED.value
+                            reason_code = "CANCELLED_INVALIDATED"
+                            event_type = "CANCEL_INVALIDATED"
+                            new_bars = bars
+                            details = {"candle_ts": c_ts, "pending_bars_elapsed": new_bars, "validity_status": validity_status}
                         else:
-                            new_status = IntentStatus.SHADOW_PENDING.value
+                            new_bars = bars + 1
+                            if new_bars >= limit:
+                                new_status = IntentStatus.CANCELLED_EXPIRED.value
+                                reason_code = "CANCELLED_EXPIRED"
+                                event_type = "CANCEL_EXPIRED"
+                                details = {"candle_ts": c_ts, "pending_bars_elapsed": new_bars, "pending_bar_limit": limit}
+                            else:
+                                new_status = IntentStatus.SHADOW_PENDING.value
+                                reason_code = row["reason_code"]
+                                event_type = ""
+                                details = {}
+
+                        conn.execute(
+                            """
+                            UPDATE execution_intents
+                            SET status = ?, reason_code = ?, pending_bars_elapsed = ?,
+                                last_evaluated_candle_ts = ?, updated_at_ts = ?
+                            WHERE id = ?;
+                            """,
+                            (new_status, reason_code, new_bars, c_ts, ts_int, intent_id),
+                        )
+                    elif cur_status == IntentStatus.SHADOW_APPROVED.value:
+                        if candle_ohlc is None:
+                            continue
+                        new_shadow_json, close_reason, details = step_shadow_position(
+                            row["shadow_pos_json"],
+                            _row_to_intent(row),
+                            c_ts,
+                            candle_ohlc,
+                            sim_cfg=sim_cfg,
+                        )
+                        if close_reason is not None:
+                            new_status = IntentStatus.SHADOW_CLOSED.value
+                            reason_code = close_reason
+                            event_type = "SHADOW_POSITION_CLOSED"
+                        else:
+                            new_status = IntentStatus.SHADOW_APPROVED.value
                             reason_code = row["reason_code"]
                             event_type = ""
-                            details = {}
+                        conn.execute(
+                            """
+                            UPDATE execution_intents
+                            SET status = ?, reason_code = ?, shadow_pos_json = ?,
+                                last_evaluated_candle_ts = ?, updated_at_ts = ?
+                            WHERE id = ?;
+                            """,
+                            (new_status, reason_code, new_shadow_json, c_ts, ts_int, intent_id),
+                        )
+                    else:
+                        continue
 
-                    conn.execute(
-                        """
-                        UPDATE execution_intents
-                        SET status = ?, reason_code = ?, pending_bars_elapsed = ?,
-                            last_evaluated_candle_ts = ?, updated_at_ts = ?
-                        WHERE id = ?;
-                        """,
-                        (new_status, reason_code, new_bars, c_ts, ts_int, intent_id),
-                    )
                     if event_type:
                         conn.execute(
                             """

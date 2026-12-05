@@ -51,10 +51,12 @@ class ExecutionManager:
             # Invariant [R1]: Zero side-effects in OFF mode (no DB tables, no HTTP client).
             self.store: Optional[ExecutionStore] = None
             self.okx_client: Optional[OKXPublicClient] = None
+            self._sim_cfg = None
         else:
             db_target = self.config.db_path or "signal_tracker.db"
             self.store = store or ExecutionStore(db_target)
             self.okx_client = okx_client or OKXPublicClient(clock=self._clock)
+            self._sim_cfg = self.config.to_x5_sim_config()
 
     @property
     def is_enabled(self) -> bool:
@@ -123,6 +125,16 @@ class ExecutionManager:
         if existing is not None:
             return existing
 
+        tf_norm = str(request.timeframe or "").strip().lower()
+        effective_bar_limit = max(
+            1,
+            int(
+                request.pending_bar_limit
+                if request.pending_bar_limit is not None
+                else self.config.pending_expiry_candles.get(tf_norm, 5)
+            ),
+        )
+
         def _reject(
             reason_code: str,
             details: Optional[dict[str, Any]] = None,
@@ -136,6 +148,7 @@ class ExecutionManager:
                 details=details,
                 max_active_positions=self.config.max_active_positions,
                 now_ts=now_ts if decision_ts is None else int(decision_ts),
+                pending_bar_limit=effective_bar_limit,
             )
             return intent
 
@@ -280,6 +293,7 @@ class ExecutionManager:
             details=decision_details,
             max_active_positions=self.config.max_active_positions,
             now_ts=decision_now_ts,
+            pending_bar_limit=effective_bar_limit,
         )
         return intent
 
@@ -289,10 +303,13 @@ class ExecutionManager:
         timeframe: str,
         candle_ts: int,
         latest_advice_validity_status: Optional[str] = None,
+        candle_ohlc: Optional[tuple[float, float, float, float]] = None,
     ) -> list[ExecutionIntent]:
         """
-        Update active SHADOW_PENDING intents on a closed candle (5-bar expiry or INVALIDATED).
-        Kill-switch MUST NOT block pending order cancellations.
+        Update active SHADOW intents on a closed candle:
+        - SHADOW_PENDING: 5-bar/configured expiry or INVALIDATED cancellation.
+        - SHADOW_APPROVED: step shadow X5DCASimulator position when `candle_ohlc` is provided.
+        Kill-switch MUST NOT block pending order cancellations or open-position exits.
         """
         if not self.is_enabled or self.store is None:
             return []
@@ -304,6 +321,8 @@ class ExecutionManager:
             candle_ts=int(candle_ts),
             validity_status=latest_advice_validity_status,
             now_ts=int(self._clock()),
+            candle_ohlc=candle_ohlc,
+            sim_cfg=self._sim_cfg,
         )
 
     def on_shadow_track_closed(
