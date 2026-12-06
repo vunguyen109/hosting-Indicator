@@ -10608,7 +10608,11 @@ class IndicatorOrchestrator:
                             continue
                         if self.outcome_tracker and f"{a}_{tf}" in self.outcome_tracker._active_tracks:
                             tracker_entries[(a, tf)] = (a, tf, uc, False)
-                        elif self.execution_manager and self.execution_manager.get_pending_intent(a, tf) is not None:
+                        elif (
+                            self.execution_manager is not None
+                            and self.execution_manager.is_testnet
+                            and self.execution_manager.get_pending_intent(a, tf) is not None
+                        ):
                             self._sync_execution_after_closed_candle(
                                 a, tf, ts_step, None, None,
                                 candle_ohlc=(float(uc.open), float(uc.high), float(uc.low), float(uc.close)),

@@ -1339,3 +1339,73 @@ class TestExecutionPhase2Testnet(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(final_unk.status, IntentStatus.CANCELLED_EXPIRED.value)
         self.assertEqual(final_unk.pending_bars_elapsed, 5)
         self.assertEqual([], mgr_r2.store.list_slot_holding_intents())
+
+    async def test_round4_replay_unsynced_pending_intent_scoped_to_testnet_only(self) -> None:
+        """[engine.py:10611] [R7] Unsynced replay branch without active paper track must run only in TESTNET, never SHADOW."""
+        t_sig = 1_700_003_600
+        unsynced_bars = [
+            engine.Candle(ts=t_sig + i * 3600, open=44642.0, high=44645.0, low=44640.0, close=44642.0, volume=10.0)
+            for i in range(1, 6)
+        ]
+
+        # 1. SHADOW mode with NO active paper track MUST keep SHADOW_PENDING intact across unsynced replay
+        shadow_db = str(Path(self._tmp.name) / "r4_shadow.db")
+        clock_s = FakeClock(float(t_sig + 10))
+        pub_s, _ = _make_offline_okx_client(clock_s)
+        mgr_s = ExecutionManager(
+            _make_testnet_config(shadow_db, mode="SHADOW", equity_usdt="1000.0"),
+            okx_client=pub_s,
+            clock=clock_s,
+        )
+        req_s = SignalIntentRequest("BTC", "1h", "BUY", "wait_pullback", t_sig, Decimal("44642.0"))
+        sh_intent = await mgr_s.on_signal_intent(req_s)
+        assert sh_intent is not None and sh_intent.status == IntentStatus.SHADOW_PENDING.value
+        assert mgr_s.store is not None
+
+        orch_s = engine.IndicatorOrchestrator(tracker_db_path=shadow_db, execution_manager=mgr_s)
+        orch_s._bufs["BTC"] = {"1h": engine.CircularBuffer(50, "BTC", "1h")}
+        for c in unsynced_bars:
+            orch_s._bufs["BTC"]["1h"].push(c)
+        orch_s._replay_synced_and_backfill_portfolio(
+            [("BTC", ["1h"], {"1h": unsynced_bars}, {"1h": []}, {"1h": t_sig})]
+        )
+        sh_after = mgr_s.store.get_intent_by_signal_key(sh_intent.signal_key)
+        assert sh_after is not None
+        self.assertEqual(sh_after.status, IntentStatus.SHADOW_PENDING.value)
+        self.assertEqual(sh_after.pending_bars_elapsed, 0)
+        self.assertEqual(len(mgr_s.store.list_slot_holding_intents()), 1)
+
+        # 2. TESTNET mode with NO active paper track advances all 5 unsynced bars and frees slot via cancel reconcile
+        tn_db = str(Path(self._tmp.name) / "r4_testnet.db")
+        clock_t = FakeClock(float(t_sig + 10))
+        pub_t, _ = _make_offline_okx_client(clock_t)
+        ex_t = FakeOKXDemoExchange(self.creds, pos_mode="net_mode")
+        priv_t = OKXPrivateClient(self.creds, simulated=True, requester=ex_t, clock=clock_t)
+        mgr_t = ExecutionManager(
+            _make_testnet_config(tn_db, mode="TESTNET", equity_usdt="1000.0"),
+            okx_client=pub_t,
+            clock=clock_t,
+            private_client=priv_t,
+        )
+        self.assertTrue(await mgr_t.reconcile_on_startup())
+        req_t = SignalIntentRequest("BTC", "1h", "BUY", "wait_pullback", t_sig, Decimal("44642.0"))
+        tn_intent = await mgr_t.on_signal_intent(req_t)
+        assert tn_intent is not None and tn_intent.status == IntentStatus.OPEN_ORDER.value
+        assert mgr_t.store is not None
+
+        orch_t = engine.IndicatorOrchestrator(tracker_db_path=tn_db, execution_manager=mgr_t)
+        orch_t._bufs["BTC"] = {"1h": engine.CircularBuffer(50, "BTC", "1h")}
+        for c in unsynced_bars:
+            orch_t._bufs["BTC"]["1h"].push(c)
+        orch_t._replay_synced_and_backfill_portfolio(
+            [("BTC", ["1h"], {"1h": unsynced_bars}, {"1h": []}, {"1h": t_sig})]
+        )
+        tn_mid = mgr_t.store.get_intent_by_signal_key(tn_intent.signal_key)
+        assert tn_mid is not None
+        self.assertEqual(tn_mid.status, IntentStatus.CANCEL_PENDING.value)
+        self.assertEqual(tn_mid.pending_bars_elapsed, 5)
+        await mgr_t.reconcile_and_process_cancellations()
+        tn_after = mgr_t.store.get_intent_by_signal_key(tn_intent.signal_key)
+        assert tn_after is not None
+        self.assertEqual(tn_after.status, IntentStatus.CANCELLED_EXPIRED.value)
+        self.assertEqual([], mgr_t.store.list_slot_holding_intents())
