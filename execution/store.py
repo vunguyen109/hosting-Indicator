@@ -26,16 +26,20 @@ _SHADOW_SLOT_HOLDING_STATUSES: tuple[str, ...] = (
 )
 
 
+def _safe_json_dict(raw_val: Optional[str]) -> Optional[dict[str, Any]]:
+    if not raw_val:
+        return None
+    try:
+        loaded = json.loads(raw_val)
+        return loaded if isinstance(loaded, dict) else None
+    except Exception:
+        return None
+
+
 def _row_to_intent(row: sqlite3.Row) -> ExecutionIntent:
-    raw_plan = row["order_plan_json"]
-    plan_obj: Optional[dict[str, Any]] = None
-    if raw_plan:
-        try:
-            loaded = json.loads(raw_plan)
-            if isinstance(loaded, dict):
-                plan_obj = loaded
-        except Exception:
-            plan_obj = None
+    keys = set(row.keys())
+    plan_obj = _safe_json_dict(row["order_plan_json"])
+    pos_state_obj = _safe_json_dict(row["position_state_json"]) if "position_state_json" in keys else None
     return ExecutionIntent(
         intent_id=int(row["id"]),
         signal_key=str(row["signal_key"]),
@@ -51,9 +55,33 @@ def _row_to_intent(row: sqlite3.Row) -> ExecutionIntent:
         pending_bar_limit=int(row["pending_bar_limit"]),
         last_evaluated_candle_ts=int(row["last_evaluated_candle_ts"]),
         order_plan=plan_obj,
+        position_state=pos_state_obj,
         created_at_ts=int(row["created_at_ts"]),
         updated_at_ts=int(row["updated_at_ts"]),
     )
+
+
+_ORDER_PATCH_COLS: tuple[str, ...] = (
+    "ord_id",
+    "pos_side",
+    "px",
+    "sz",
+    "filled_sz",
+    "avg_px",
+    "exchange_state",
+    "last_error_code",
+    "last_error_msg",
+)
+
+
+def _build_order_patch_sql(ts_int: int, order_updates: dict[str, Any]) -> tuple[str, list[Any]]:
+    assignments = ["updated_at_ts = ?"]
+    params: list[Any] = [ts_int]
+    for col in _ORDER_PATCH_COLS:
+        if col in order_updates:
+            assignments.append(f"{col} = ?")
+            params.append(order_updates[col])
+    return ", ".join(assignments), params
 
 
 def _row_to_order(row: sqlite3.Row) -> ExecutionOrder:
@@ -137,6 +165,7 @@ class ExecutionStore:
                         last_evaluated_candle_ts INTEGER NOT NULL DEFAULT 0,
                         order_plan_json TEXT,
                         shadow_pos_json TEXT,
+                        position_state_json TEXT,
                         created_at_ts INTEGER NOT NULL,
                         updated_at_ts INTEGER NOT NULL
                     );
@@ -148,6 +177,8 @@ class ExecutionStore:
                 }
                 if "shadow_pos_json" not in cols:
                     conn.execute("ALTER TABLE execution_intents ADD COLUMN shadow_pos_json TEXT;")
+                if "position_state_json" not in cols:
+                    conn.execute("ALTER TABLE execution_intents ADD COLUMN position_state_json TEXT;")
                 conn.execute(
                     """
                     CREATE INDEX IF NOT EXISTS idx_execution_intents_asset_status
@@ -228,7 +259,7 @@ class ExecutionStore:
                 conn.execute(
                     """
                     INSERT INTO execution_meta(key, value, updated_at_ts)
-                    VALUES ('schema_version', '2', ?)
+                    VALUES ('schema_version', '3', ?)
                     ON CONFLICT(key) DO UPDATE SET
                         value = excluded.value,
                         updated_at_ts = excluded.updated_at_ts;
@@ -298,6 +329,10 @@ class ExecutionStore:
 
     def get_entry_order(self, signal_key: str) -> Optional[ExecutionOrder]:
         """Return the ENTRY execution order for a signal_key, if persisted."""
+        return self.get_order_by_role(signal_key, "ENTRY")
+
+    def get_order_by_role(self, signal_key: str, role: str) -> Optional[ExecutionOrder]:
+        """Return the execution order for (signal_key, role), if persisted."""
         self.ensure_initialized()
         with self._lock:
             conn = self._connect()
@@ -305,12 +340,239 @@ class ExecutionStore:
                 row = conn.execute(
                     """
                     SELECT * FROM execution_orders
-                    WHERE signal_key = ? AND role = 'ENTRY'
+                    WHERE signal_key = ? AND role = ?
                     ORDER BY id ASC LIMIT 1;
                     """,
-                    (signal_key,),
+                    (signal_key, str(role)),
                 ).fetchone()
                 return _row_to_order(row) if row is not None else None
+            finally:
+                conn.close()
+
+    def get_order_by_cl_ord_id(self, cl_ord_id: str) -> Optional[ExecutionOrder]:
+        """Return the execution order matching a deterministic cl_ord_id / algo_cl_ord_id."""
+        self.ensure_initialized()
+        with self._lock:
+            conn = self._connect()
+            try:
+                row = conn.execute(
+                    "SELECT * FROM execution_orders WHERE cl_ord_id = ? LIMIT 1;",
+                    (str(cl_ord_id),),
+                ).fetchone()
+                return _row_to_order(row) if row is not None else None
+            finally:
+                conn.close()
+
+    def upsert_child_order(
+        self,
+        intent_id: int,
+        signal_key: str,
+        role: str,
+        order_data: Mapping[str, Any],
+        now_ts: int,
+        event_type: str = "",
+        details: Optional[dict[str, Any]] = None,
+    ) -> tuple[ExecutionOrder, bool]:
+        """
+        Atomically commit a deterministic child order (`Commit-Before-Submit`) inside SQLite.
+        Idempotent on unique `cl_ord_id`: returns `(existing_order, False)` if already stored.
+        """
+        self.ensure_initialized()
+        cl_ord_id = str(order_data["cl_ord_id"])
+        ts_int = int(now_ts)
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE;")
+                existing = conn.execute(
+                    "SELECT * FROM execution_orders WHERE cl_ord_id = ? LIMIT 1;",
+                    (cl_ord_id,),
+                ).fetchone()
+                if existing is not None:
+                    conn.execute("COMMIT;")
+                    return _row_to_order(existing), False
+
+                conn.execute(
+                    """
+                    INSERT INTO execution_orders (
+                        intent_id, signal_key, role, inst_id, cl_ord_id, ord_id,
+                        side, pos_side, ord_type, td_mode, px, sz, filled_sz, avg_px,
+                        exchange_state, last_error_code, last_error_msg, created_at_ts, updated_at_ts
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                    """,
+                    (
+                        int(intent_id),
+                        str(signal_key),
+                        str(role),
+                        str(order_data["inst_id"]),
+                        cl_ord_id,
+                        order_data.get("ord_id"),
+                        str(order_data["side"]),
+                        order_data.get("pos_side"),
+                        str(order_data["ord_type"]),
+                        str(order_data.get("td_mode", "isolated")),
+                        order_data.get("px"),
+                        str(order_data["sz"]),
+                        str(order_data.get("filled_sz", "0")),
+                        order_data.get("avg_px"),
+                        str(order_data.get("exchange_state", "submitting")),
+                        order_data.get("last_error_code"),
+                        order_data.get("last_error_msg"),
+                        ts_int,
+                        ts_int,
+                    ),
+                )
+                if event_type:
+                    conn.execute(
+                        """
+                        INSERT INTO execution_decisions (
+                            intent_id, signal_key, event_type, status, reason_code, details_json, ts
+                        ) VALUES (?, ?, ?, ?, NULL, ?, ?);
+                        """,
+                        (
+                            int(intent_id),
+                            str(signal_key),
+                            str(event_type),
+                            str(order_data.get("exchange_state", "submitting")),
+                            json.dumps(details, sort_keys=True) if details else None,
+                            ts_int,
+                        ),
+                    )
+                created = conn.execute(
+                    "SELECT * FROM execution_orders WHERE cl_ord_id = ? LIMIT 1;",
+                    (cl_ord_id,),
+                ).fetchone()
+                assert created is not None
+                conn.execute("COMMIT;")
+                return _row_to_order(created), True
+            except Exception:
+                try:
+                    conn.execute("ROLLBACK;")
+                except Exception:
+                    pass
+                raise
+            finally:
+                conn.close()
+
+    def update_order_by_cl_ord_id(
+        self,
+        cl_ord_id: str,
+        now_ts: int,
+        order_updates: dict[str, Any],
+        event_type: str = "",
+        reason_code: Optional[str] = None,
+        details: Optional[dict[str, Any]] = None,
+    ) -> Optional[ExecutionOrder]:
+        """Atomically update any execution_orders row identified by `cl_ord_id`."""
+        self.ensure_initialized()
+        ts_int = int(now_ts)
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE;")
+                row = conn.execute(
+                    "SELECT * FROM execution_orders WHERE cl_ord_id = ? LIMIT 1;",
+                    (str(cl_ord_id),),
+                ).fetchone()
+                if row is None:
+                    conn.execute("COMMIT;")
+                    return None
+                set_sql, params = _build_order_patch_sql(ts_int, order_updates)
+                params.append(str(cl_ord_id))
+                conn.execute(f"UPDATE execution_orders SET {set_sql} WHERE cl_ord_id = ?;", tuple(params))
+                if event_type:
+                    conn.execute(
+                        """
+                        INSERT INTO execution_decisions (
+                            intent_id, signal_key, event_type, status, reason_code, details_json, ts
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?);
+                        """,
+                        (
+                            int(row["intent_id"]),
+                            str(row["signal_key"]),
+                            str(event_type),
+                            str(order_updates.get("exchange_state", row["exchange_state"])),
+                            reason_code,
+                            json.dumps(details, sort_keys=True) if details else None,
+                            ts_int,
+                        ),
+                    )
+                refreshed = conn.execute(
+                    "SELECT * FROM execution_orders WHERE cl_ord_id = ? LIMIT 1;",
+                    (str(cl_ord_id),),
+                ).fetchone()
+                conn.execute("COMMIT;")
+                return _row_to_order(refreshed) if refreshed is not None else None
+            except Exception:
+                try:
+                    conn.execute("ROLLBACK;")
+                except Exception:
+                    pass
+                raise
+            finally:
+                conn.close()
+
+    def update_position_state(
+        self,
+        signal_key: str,
+        position_state: dict[str, Any],
+        now_ts: int,
+        event_type: str = "",
+        reason_code: Optional[str] = None,
+        details: Optional[dict[str, Any]] = None,
+    ) -> Optional[ExecutionIntent]:
+        """Atomically persist `position_state_json` for an intent and optional audit decision."""
+        self.ensure_initialized()
+        ts_int = int(now_ts)
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE;")
+                row = conn.execute(
+                    "SELECT * FROM execution_intents WHERE signal_key = ? LIMIT 1;",
+                    (signal_key,),
+                ).fetchone()
+                if row is None:
+                    conn.execute("COMMIT;")
+                    return None
+                intent_id = int(row["id"])
+                conn.execute(
+                    """
+                    UPDATE execution_intents
+                    SET position_state_json = ?, updated_at_ts = ?
+                    WHERE id = ?;
+                    """,
+                    (json.dumps(position_state, sort_keys=True), ts_int, intent_id),
+                )
+                if event_type:
+                    conn.execute(
+                        """
+                        INSERT INTO execution_decisions (
+                            intent_id, signal_key, event_type, status, reason_code, details_json, ts
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?);
+                        """,
+                        (
+                            intent_id,
+                            signal_key,
+                            str(event_type),
+                            str(row["status"]),
+                            reason_code,
+                            json.dumps(details, sort_keys=True) if details else None,
+                            ts_int,
+                        ),
+                    )
+                refreshed = conn.execute(
+                    "SELECT * FROM execution_intents WHERE id = ?;",
+                    (intent_id,),
+                ).fetchone()
+                conn.execute("COMMIT;")
+                return _row_to_intent(refreshed) if refreshed is not None else None
+            except Exception:
+                try:
+                    conn.execute("ROLLBACK;")
+                except Exception:
+                    pass
+                raise
             finally:
                 conn.close()
 
@@ -390,26 +652,10 @@ class ExecutionStore:
                 )
 
                 if order_updates:
-                    allowed_cols = (
-                        "ord_id",
-                        "pos_side",
-                        "px",
-                        "sz",
-                        "filled_sz",
-                        "avg_px",
-                        "exchange_state",
-                        "last_error_code",
-                        "last_error_msg",
-                    )
-                    assignments = ["updated_at_ts = ?"]
-                    params: list[Any] = [ts_int]
-                    for col in allowed_cols:
-                        if col in order_updates:
-                            assignments.append(f"{col} = ?")
-                            params.append(order_updates[col])
+                    set_sql, params = _build_order_patch_sql(ts_int, order_updates)
                     params.append(signal_key)
                     conn.execute(
-                        f"UPDATE execution_orders SET {', '.join(assignments)} WHERE signal_key = ? AND role = 'ENTRY';",
+                        f"UPDATE execution_orders SET {set_sql} WHERE signal_key = ? AND role = 'ENTRY';",
                         tuple(params),
                     )
 
@@ -791,6 +1037,29 @@ class ExecutionStore:
                             WHERE id = ?;
                             """,
                             (new_status, reason_code, new_shadow_json, c_ts, ts_int, intent_id),
+                        )
+                    elif cur_status == IntentStatus.FILLED.value:
+                        if candle_ohlc is None:
+                            continue
+                        pos_state = _safe_json_dict(row["position_state_json"]) or {}
+                        pos_state["pending_dca_candle"] = {
+                            "ts": c_ts,
+                            "open": float(candle_ohlc[0]),
+                            "high": float(candle_ohlc[1]),
+                            "low": float(candle_ohlc[2]),
+                            "close": float(candle_ohlc[3]),
+                        }
+                        new_status = cur_status
+                        reason_code = row["reason_code"]
+                        event_type = ""
+                        details = {}
+                        conn.execute(
+                            """
+                            UPDATE execution_intents
+                            SET position_state_json = ?, last_evaluated_candle_ts = ?, updated_at_ts = ?
+                            WHERE id = ?;
+                            """,
+                            (json.dumps(pos_state, sort_keys=True), c_ts, ts_int, intent_id),
                         )
                     else:
                         continue

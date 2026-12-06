@@ -221,3 +221,127 @@ def build_order_plan(
         "entry_notional_usdt": str(plan.entry_notional_usdt),
         "dca_notional_usdt": str(plan.dca_notional_usdt),
     }
+
+
+def build_tp_ladder_for_position(
+    spec: Optional[InstrumentSpec],
+    direction: str,
+    avg_entry_px: Any,
+    position_contracts: Any,
+    tp_tiers: Sequence[Decimal] = (Decimal("0.010"), Decimal("0.015"), Decimal("0.020")),
+    tp_pcts: Sequence[Decimal] = (Decimal("0.40"), Decimal("0.35"), Decimal("0.25")),
+) -> list[tuple[str, Decimal, Decimal]]:
+    """
+    Recompute exact Decimal reduceOnly TP legs from actual exchange avg_entry_px and pos_sz.
+    Supports 3 -> 2 -> 1 leg fallback on small partial fills with zero unallocated dust.
+    Returns list of `(role_prefix, price, contracts)` tuples.
+    """
+    if spec is None:
+        return []
+    dir_norm = str(direction or "").strip().upper()
+    if dir_norm not in ("BUY", "SELL"):
+        return []
+    try:
+        avg_dec = avg_entry_px if isinstance(avg_entry_px, Decimal) else Decimal(str(avg_entry_px))
+        pos_raw = position_contracts if isinstance(position_contracts, Decimal) else Decimal(str(position_contracts))
+    except (InvalidOperation, ValueError, TypeError):
+        return []
+
+    if (
+        not _is_finite_pos(spec.min_sz)
+        or not _is_finite_pos(spec.lot_sz)
+        or not _is_finite_pos(spec.tick_sz)
+        or not _is_finite_pos(avg_dec)
+        or not _is_finite_pos(pos_raw)
+        or len(tp_tiers) != 3
+        or len(tp_pcts) != 3
+        or not all(_is_finite_pos(x) for x in tp_tiers)
+        or not all(_is_finite_pos(x) for x in tp_pcts)
+    ):
+        return []
+
+    pos_sz = floor_to_step(pos_raw, spec.lot_sz)
+    if pos_sz < spec.min_sz or not _is_exact_step_multiple(pos_sz, spec.lot_sz):
+        return []
+
+    avg_rounded = round_to_tick(avg_dec, spec.tick_sz)
+    tp_mults = [(_ONE + tier) if dir_norm == "BUY" else (_ONE - tier) for tier in tp_tiers]
+    if any(m <= _ZERO for m in tp_mults):
+        return []
+    tp_prices = [round_to_tick(avg_rounded * m, spec.tick_sz) for m in tp_mults]
+    if any(p <= _ZERO for p in tp_prices):
+        return []
+
+    # 1) Full 3-leg split: TP1 (40%), TP2 (35%), TP3 (25% + remainder)
+    tp1_sz = floor_to_step(pos_sz * tp_pcts[0], spec.lot_sz)
+    tp2_sz = floor_to_step(pos_sz * tp_pcts[1], spec.lot_sz)
+    tp3_sz = (pos_sz - tp1_sz - tp2_sz).normalize()
+    if (
+        tp1_sz >= spec.min_sz
+        and tp2_sz >= spec.min_sz
+        and tp3_sz >= spec.min_sz
+        and _is_exact_step_multiple(tp1_sz, spec.lot_sz)
+        and _is_exact_step_multiple(tp2_sz, spec.lot_sz)
+        and _is_exact_step_multiple(tp3_sz, spec.lot_sz)
+        and (tp1_sz + tp2_sz + tp3_sz) == pos_sz
+    ):
+        return [
+            ("TP1", tp_prices[0], tp1_sz),
+            ("TP2", tp_prices[1], tp2_sz),
+            ("TP3", tp_prices[2], tp3_sz),
+        ]
+
+    # 2) Fallback 2-leg split: TP1 + TP3
+    split_1 = floor_to_step(pos_sz * tp_pcts[0], spec.lot_sz)
+    if split_1 < spec.min_sz:
+        split_1 = spec.min_sz
+    split_3 = (pos_sz - split_1).normalize()
+    if (
+        split_1 >= spec.min_sz
+        and split_3 >= spec.min_sz
+        and _is_exact_step_multiple(split_1, spec.lot_sz)
+        and _is_exact_step_multiple(split_3, spec.lot_sz)
+        and (split_1 + split_3) == pos_sz
+    ):
+        return [
+            ("TP1", tp_prices[0], split_1),
+            ("TP3", tp_prices[2], split_3),
+        ]
+
+    # 3) Minimum viable 1-leg fallback: full pos on TP1 (still triggers BE SL lock if partially filled)
+    return [("TP1", tp_prices[0], pos_sz)]
+
+
+def compute_dca_order_qty(
+    spec: Optional[InstrumentSpec],
+    initial_notional_usdt: Any,
+    dca_notional_pct: Any,
+    trigger_price: Any,
+) -> Optional[Decimal]:
+    """Compute exact Decimal DCA contract size (`floor_to_step`), returning None if below minSz."""
+    if spec is None:
+        return None
+    try:
+        init_notional = initial_notional_usdt if isinstance(initial_notional_usdt, Decimal) else Decimal(str(initial_notional_usdt))
+        dca_pct = dca_notional_pct if isinstance(dca_notional_pct, Decimal) else Decimal(str(dca_notional_pct))
+        trig_px = trigger_price if isinstance(trigger_price, Decimal) else Decimal(str(trigger_price))
+    except (InvalidOperation, ValueError, TypeError):
+        return None
+
+    if (
+        not _is_finite_pos(spec.ct_val)
+        or not _is_finite_pos(spec.min_sz)
+        or not _is_finite_pos(spec.lot_sz)
+        or not _is_finite_pos(init_notional)
+        or not _is_finite_pos(dca_pct)
+        or not _is_finite_pos(trig_px)
+    ):
+        return None
+
+    per_contract = trig_px * spec.ct_val
+    if per_contract <= _ZERO:
+        return None
+    dca_qty = floor_to_step((init_notional * dca_pct) / per_contract, spec.lot_sz)
+    if dca_qty < spec.min_sz or not _is_exact_step_multiple(dca_qty, spec.lot_sz):
+        return None
+    return dca_qty

@@ -13,7 +13,7 @@ import time
 import urllib.parse
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
-from typing import Any, Awaitable, Callable, Mapping, Optional
+from typing import Any, Awaitable, Callable, Mapping, Optional, Sequence
 
 import aiohttp
 
@@ -189,9 +189,10 @@ class OKXPrivateClient:
         path: str,
         params: Optional[Mapping[str, Any]] = None,
         body_dict: Optional[Mapping[str, Any]] = None,
+        body_payload: Optional[Any] = None,
     ) -> OKXApiResponse:
         if not self._simulated:
-            raise RuntimeError("Live OKX trading is disabled in Phase 2")
+            raise RuntimeError("Live OKX trading is disabled in Phase 3")
         if self._credentials is None:
             return OKXApiResponse(
                 ok=False,
@@ -219,9 +220,10 @@ class OKXPrivateClient:
         else:
             request_path = norm_path
 
+        effective_payload = body_payload if body_payload is not None else body_dict
         body_str = (
-            json.dumps(body_dict, separators=(",", ":"), sort_keys=True)
-            if body_dict is not None
+            json.dumps(effective_payload, separators=(",", ":"), sort_keys=True)
+            if effective_payload is not None
             else ""
         )
         ts_str = format_okx_timestamp(float(self._clock()))
@@ -303,13 +305,16 @@ class OKXPrivateClient:
 
         s_code = ""
         s_msg = ""
+        for item in data_rows:
+            if item.get("sMsg") is not None:
+                item["sMsg"] = redact_okx_secrets(
+                    str(item.get("sMsg", "") or "").strip(),
+                    self._credentials,
+                    signature=signature,
+                )
         if data_rows:
             s_code = str(data_rows[0].get("sCode", "") or "").strip()
-            s_msg = redact_okx_secrets(
-                str(data_rows[0].get("sMsg", "") or "").strip(),
-                self._credentials,
-                signature=signature,
-            )
+            s_msg = str(data_rows[0].get("sMsg", "") or "").strip()
 
         is_ok = (status_int == 200) and (code == "0") and (s_code in ("", "0"))
         return OKXApiResponse(
@@ -358,6 +363,7 @@ class OKXPrivateClient:
         cl_ord_id: str,
         px: Optional[str] = None,
         pos_side: Optional[str] = None,
+        reduce_only: bool = False,
     ) -> OKXApiResponse:
         payload: dict[str, Any] = {
             "instId": str(inst_id),
@@ -371,6 +377,8 @@ class OKXPrivateClient:
             payload["px"] = str(px)
         if pos_side:
             payload["posSide"] = str(pos_side)
+        if reduce_only:
+            payload["reduceOnly"] = True
         resp = await self._request("POST", "/api/v5/trade/order", body_dict=payload)
         if resp.ok:
             if not resp.data:
@@ -413,25 +421,25 @@ class OKXPrivateClient:
                 return _invalid_envelope(resp.http_status, "INVALID_GET_ORDER_DATA")
         return resp
 
-    async def get_pending_orders(
+    async def _paginate_after(
         self,
-        inst_type: str = "SWAP",
-        inst_id: Optional[str] = None,
+        path: str,
+        base_params: Mapping[str, Any],
+        id_field: str,
         page_limit: int = 100,
     ) -> OKXApiResponse:
         limit_val = max(1, min(100, int(page_limit)))
         all_rows: list[dict[str, Any]] = []
-        seen_ord_ids: set[str] = set()
+        seen_ids: set[str] = set()
         after: Optional[str] = None
         last_resp: Optional[OKXApiResponse] = None
 
         while True:
-            params: dict[str, Any] = {"instType": str(inst_type), "limit": str(limit_val)}
-            if inst_id:
-                params["instId"] = str(inst_id)
+            params: dict[str, Any] = {str(k): str(v) for k, v in base_params.items() if v is not None}
+            params["limit"] = str(limit_val)
             if after:
                 params["after"] = after
-            resp = await self._request("GET", "/api/v5/trade/orders-pending", params=params)
+            resp = await self._request("GET", path, params=params)
             last_resp = resp
             if not resp.ok:
                 return OKXApiResponse(
@@ -448,19 +456,19 @@ class OKXPrivateClient:
             if not page_rows:
                 break
             added = 0
-            last_ord_id = ""
+            last_id = ""
             for row in page_rows:
-                oid = str(row.get("ordId", "") or "").strip()
-                if oid:
-                    last_ord_id = oid
-                    if oid in seen_ord_ids:
+                item_id = str(row.get(id_field, "") or "").strip()
+                if item_id:
+                    last_id = item_id
+                    if item_id in seen_ids:
                         continue
-                    seen_ord_ids.add(oid)
+                    seen_ids.add(item_id)
                 all_rows.append(row)
                 added += 1
-            if len(page_rows) < limit_val or not last_ord_id or added == 0:
+            if len(page_rows) < limit_val or not last_id or added == 0:
                 break
-            after = last_ord_id
+            after = last_id
 
         assert last_resp is not None
         return OKXApiResponse(
@@ -473,6 +481,190 @@ class OKXPrivateClient:
             transport_error=False,
             http_status=last_resp.http_status,
         )
+
+    async def get_pending_orders(
+        self,
+        inst_type: str = "SWAP",
+        inst_id: Optional[str] = None,
+        page_limit: int = 100,
+    ) -> OKXApiResponse:
+        params: dict[str, Any] = {"instType": str(inst_type)}
+        if inst_id:
+            params["instId"] = str(inst_id)
+        return await self._paginate_after(
+            "/api/v5/trade/orders-pending",
+            base_params=params,
+            id_field="ordId",
+            page_limit=page_limit,
+        )
+
+    async def place_algo_order(
+        self,
+        inst_id: str,
+        td_mode: str,
+        side: str,
+        sz: str,
+        sl_trigger_px: str,
+        algo_cl_ord_id: str,
+        sl_ord_px: str = "-1",
+        sl_trigger_px_type: str = "mark",
+        reduce_only: bool = True,
+        pos_side: Optional[str] = None,
+    ) -> OKXApiResponse:
+        payload: dict[str, Any] = {
+            "instId": str(inst_id),
+            "tdMode": str(td_mode),
+            "side": str(side),
+            "ordType": "conditional",
+            "sz": str(sz),
+            "slTriggerPx": str(sl_trigger_px),
+            "slOrdPx": str(sl_ord_px),
+            "slTriggerPxType": str(sl_trigger_px_type),
+            "algoClOrdId": str(algo_cl_ord_id),
+        }
+        if reduce_only:
+            payload["reduceOnly"] = True
+        if pos_side:
+            payload["posSide"] = str(pos_side)
+        resp = await self._request("POST", "/api/v5/trade/order-algo", body_payload=payload)
+        if resp.ok:
+            if not resp.data:
+                return _invalid_envelope(resp.http_status, "EMPTY_PLACE_ALGO_DATA")
+            row = resp.data[0]
+            if not str(row.get("algoId", "") or "").strip() and not str(row.get("algoClOrdId", "") or "").strip():
+                return _invalid_envelope(resp.http_status, "MISSING_ALGO_IDS_IN_RESPONSE")
+        return resp
+
+    async def cancel_algo_orders(
+        self,
+        items: Sequence[Mapping[str, str]],
+    ) -> OKXApiResponse:
+        clean_items: list[dict[str, str]] = []
+        for item in items:
+            inst_id = str(item.get("instId", "") or "").strip()
+            algo_id = str(item.get("algoId", "") or "").strip()
+            algo_cl_id = str(item.get("algoClOrdId", "") or "").strip()
+            if not inst_id or (not algo_id and not algo_cl_id):
+                continue
+            entry: dict[str, str] = {"instId": inst_id}
+            if algo_id:
+                entry["algoId"] = algo_id
+            if algo_cl_id:
+                entry["algoClOrdId"] = algo_cl_id
+            clean_items.append(entry)
+        if not clean_items:
+            return OKXApiResponse(
+                ok=False,
+                code="INVALID_CANCEL_ALGO_REQUEST",
+                msg="No valid cancel-algos items supplied",
+                s_code="",
+                s_msg="",
+                data=[],
+                transport_error=False,
+                http_status=0,
+            )
+
+        all_rows: list[dict[str, Any]] = []
+        last_resp: Optional[OKXApiResponse] = None
+        for idx in range(0, len(clean_items), 10):
+            chunk = clean_items[idx : idx + 10]
+            resp = await self._request("POST", "/api/v5/trade/cancel-algos", body_payload=chunk)
+            last_resp = resp
+            if not resp.ok or not resp.data:
+                return resp if not resp.ok else _invalid_envelope(resp.http_status, "EMPTY_CANCEL_ALGO_DATA")
+            for row in resp.data:
+                row_sc = str(row.get("sCode", "") or "").strip()
+                if row_sc and row_sc != "0":
+                    return OKXApiResponse(
+                        ok=False,
+                        code=resp.code,
+                        msg=resp.msg,
+                        s_code=row_sc,
+                        s_msg=redact_okx_secrets(str(row.get("sMsg", "") or ""), self._credentials),
+                        data=resp.data,
+                        transport_error=False,
+                        http_status=resp.http_status,
+                    )
+            all_rows.extend(resp.data)
+
+        assert last_resp is not None
+        return OKXApiResponse(
+            ok=True,
+            code=last_resp.code,
+            msg=last_resp.msg,
+            s_code=last_resp.s_code,
+            s_msg=last_resp.s_msg,
+            data=all_rows,
+            transport_error=False,
+            http_status=last_resp.http_status,
+        )
+
+    async def get_algo_order(
+        self,
+        algo_cl_ord_id: Optional[str] = None,
+        algo_id: Optional[str] = None,
+    ) -> OKXApiResponse:
+        params: dict[str, Any] = {}
+        if algo_id:
+            params["algoId"] = str(algo_id)
+        if algo_cl_ord_id:
+            params["algoClOrdId"] = str(algo_cl_ord_id)
+        if not params:
+            return _invalid_envelope(0, "MISSING_ALGO_QUERY_ID")
+        resp = await self._request("GET", "/api/v5/trade/order-algo", params=params)
+        if resp.ok:
+            if not resp.data or not str(resp.data[0].get("state", "") or "").strip():
+                return _invalid_envelope(resp.http_status, "INVALID_GET_ALGO_ORDER_DATA")
+        return resp
+
+    async def get_pending_algo_orders(
+        self,
+        ord_type: str = "conditional",
+        inst_type: str = "SWAP",
+        inst_id: Optional[str] = None,
+        page_limit: int = 100,
+    ) -> OKXApiResponse:
+        params: dict[str, Any] = {
+            "ordType": str(ord_type),
+            "instType": str(inst_type),
+        }
+        if inst_id:
+            params["instId"] = str(inst_id)
+        return await self._paginate_after(
+            "/api/v5/trade/orders-algo-pending",
+            base_params=params,
+            id_field="algoId",
+            page_limit=page_limit,
+        )
+
+    async def get_balance(self, ccy: str = "USDT") -> OKXApiResponse:
+        params: dict[str, Any] = {}
+        if ccy:
+            params["ccy"] = str(ccy).strip().upper()
+        resp = await self._request("GET", "/api/v5/account/balance", params=params or None)
+        if resp.ok:
+            if not resp.data:
+                return _invalid_envelope(resp.http_status, "EMPTY_BALANCE_DATA")
+            details = resp.data[0].get("details")
+            if not isinstance(details, list) or not all(isinstance(d, Mapping) for d in details):
+                return _invalid_envelope(resp.http_status, "INVALID_BALANCE_DETAILS")
+            ccy_target = params.get("ccy", "")
+            for item in details:
+                if ccy_target and str(item.get("ccy", "") or "").strip().upper() != ccy_target:
+                    continue
+                raw_avail = item.get("availBal")
+                if raw_avail is None or isinstance(raw_avail, bool):
+                    return _invalid_envelope(resp.http_status, "INVALID_BALANCE_AVAIL")
+                s_avail = str(raw_avail).strip()
+                if not s_avail:
+                    return _invalid_envelope(resp.http_status, "INVALID_BALANCE_AVAIL")
+                try:
+                    dec = Decimal(s_avail)
+                    if not dec.is_finite() or dec < Decimal("0"):
+                        return _invalid_envelope(resp.http_status, "INVALID_BALANCE_AVAIL")
+                except (InvalidOperation, ValueError, TypeError):
+                    return _invalid_envelope(resp.http_status, "INVALID_BALANCE_AVAIL")
+        return resp
 
     async def get_positions(
         self,

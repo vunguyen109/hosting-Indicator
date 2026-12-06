@@ -29,7 +29,7 @@ from execution.okx_private import (
     sign_okx_request,
 )
 from execution.okx_specs import OKX_INSTRUMENTS_URL, OKX_TICKER_URL, OKXPublicClient
-from execution.sizing import build_order_plan, floor_to_step, round_to_tick
+from execution.sizing import build_order_plan, build_tp_ladder_for_position, compute_dca_order_qty, floor_to_step, round_to_tick
 from execution.store import ExecutionStore
 
 __all__ = [
@@ -57,6 +57,8 @@ __all__ = [
     "TIMEFRAME_SECONDS",
     "TickerSnapshot",
     "build_order_plan",
+    "build_tp_ladder_for_position",
+    "compute_dca_order_qty",
     "floor_to_step",
     "format_okx_timestamp",
     "make_client_order_id",

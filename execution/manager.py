@@ -22,16 +22,27 @@ from execution.models import (
 )
 from execution.okx_private import OKXApiResponse, OKXCredentials, OKXPrivateClient, redact_okx_secrets
 from execution.okx_specs import OKXPublicClient
+from execution.position_manager import (
+    RECON_UNVERIFIED as _RECON_UNVERIFIED,
+    RECON_UPDATED as _RECON_UPDATED,
+    RECON_VERIFIED as _RECON_VERIFIED,
+    TERMINAL_ALGO_ORDER_STATES as _TERMINAL_ALGO_STATES,
+    TERMINAL_REGULAR_ORDER_STATES as _TERMINAL_REGULAR_STATES,
+    PositionLifecycleManager,
+    extract_order_snapshot as _extract_order_snapshot,
+    find_matching_position_sz as _find_matching_position_sz,
+    is_ambiguous_place_error as _is_ambiguous_place_error,
+    is_order_not_found as _is_order_not_found,
+    is_timeout_or_transport as _is_timeout_or_transport,
+    parse_finite_decimal as _parse_finite_decimal,
+    parse_non_negative_decimal as _parse_non_negative_decimal,
+)
 from execution.sizing import build_order_plan
 from execution.store import ExecutionStore
 
 logger = logging.getLogger("IndicatorEngine.Execution.Manager")
 
 _OKX_SWAP_TO_ASSET: dict[str, str] = {inst_id: asset for asset, inst_id in OKX_SWAP_SYMBOLS.items()}
-
-_RECON_UPDATED = "UPDATED"
-_RECON_VERIFIED = "VERIFIED"
-_RECON_UNVERIFIED = "UNVERIFIED"
 
 _TESTNET_SLOT_STATUSES: tuple[str, ...] = (
     IntentStatus.SUBMITTING.value,
@@ -52,115 +63,17 @@ _TESTNET_CANDLE_STATUSES: tuple[str, ...] = (
     IntentStatus.PARTIALLY_FILLED.value,
 )
 
-_VALID_OKX_ORDER_STATES = frozenset({
-    "live",
-    "partially_filled",
-    "filled",
-    "canceled",
-    "mmp_canceled",
-})
-
-
-def _parse_finite_decimal(val: Any) -> Optional[Decimal]:
-    if val is None or isinstance(val, bool):
-        return None
-    s = str(val).strip()
-    if not s:
-        return None
-    try:
-        dec = Decimal(s)
-        if not dec.is_finite():
-            return None
-        return dec
-    except (InvalidOperation, ValueError, TypeError):
-        return None
-
-
-def _parse_non_negative_decimal(val: Any) -> Optional[Decimal]:
-    dec = _parse_finite_decimal(val)
-    if dec is None or dec < Decimal("0"):
-        return None
-    return dec
+_TESTNET_CANDLE_WITH_FILLED_STATUSES: tuple[str, ...] = (
+    IntentStatus.OPEN_ORDER.value,
+    IntentStatus.PARTIALLY_FILLED.value,
+    IntentStatus.FILLED.value,
+)
 
 
 def _resolve_pos_side(pos_mode: Optional[str], direction: str) -> Optional[str]:
     if str(pos_mode or "").strip().lower() == "long_short_mode":
         return "long" if str(direction).strip().upper() == "BUY" else "short"
     return None
-
-
-def _is_order_not_found(resp: OKXApiResponse) -> bool:
-    return (not resp.transport_error) and (resp.code == "51603" or resp.s_code == "51603")
-
-
-def _is_timeout_or_transport(resp: OKXApiResponse) -> bool:
-    return resp.transport_error or resp.code == "50004" or resp.s_code == "50004"
-
-
-def _is_ambiguous_place_error(resp: OKXApiResponse) -> bool:
-    return _is_timeout_or_transport(resp) or resp.code == "51016" or resp.s_code == "51016"
-
-
-def _extract_order_snapshot(row: Mapping[str, Any]) -> Optional[dict[str, Any]]:
-    """
-    Strictly validate an OKX order payload. Returns None when state or accFillSz
-    is missing, malformed, or negative so callers never treat unverified data as zero-fill.
-    """
-    raw_state = str(row.get("state", "") or "").strip().lower()
-    if raw_state not in _VALID_OKX_ORDER_STATES:
-        return None
-    norm_state = "canceled" if raw_state == "mmp_canceled" else raw_state
-    acc_fill = _parse_non_negative_decimal(row.get("accFillSz"))
-    if acc_fill is None:
-        return None
-    avg_dec = _parse_non_negative_decimal(row.get("avgPx"))
-    avg_px = str(row.get("avgPx", "") or "").strip() if (avg_dec is not None and avg_dec > Decimal("0")) else None
-    ord_id_raw = str(row.get("ordId", "") or "").strip()
-    return {
-        "ord_id": ord_id_raw or None,
-        "state": norm_state,
-        "acc_fill_sz": acc_fill,
-        "filled_sz_str": str(acc_fill),
-        "avg_px": avg_px,
-    }
-
-
-def _find_matching_position_sz(
-    positions: Sequence[Mapping[str, Any]],
-    inst_id: str,
-    side: str,
-    pos_side: Optional[str],
-    td_mode: str = "isolated",
-) -> Optional[Decimal]:
-    """
-    Return absolute open position size matching an order's instrument, direction, and margin mode.
-    Returns None if any position row for `inst_id` has missing/unparseable `pos` so callers
-    never confuse malformed data with a confirmed zero position.
-    """
-    side_norm = str(side or "").strip().lower()
-    exp_ps = str(pos_side or "").strip().lower() or None
-    exp_mgn = str(td_mode or "isolated").strip().lower()
-    matched = Decimal("0")
-    for row in positions:
-        if str(row.get("instId", "") or "").strip() != inst_id:
-            continue
-        pos_dec = _parse_finite_decimal(row.get("pos"))
-        if pos_dec is None:
-            return None
-        if abs(pos_dec) <= Decimal("0"):
-            continue
-        row_mgn = str(row.get("mgnMode", "") or "").strip().lower()
-        if row_mgn != exp_mgn:
-            continue
-        row_ps = str(row.get("posSide", "") or "").strip().lower()
-        if exp_ps in ("long", "short"):
-            if row_ps == exp_ps:
-                matched += abs(pos_dec)
-        else:
-            if row_ps in ("", "net"):
-                if (side_norm == "buy" and pos_dec > 0) or (side_norm == "sell" and pos_dec < 0):
-                    matched += abs(pos_dec)
-    return matched
 
 
 def _attribute_position_fill_sz(pos_sz: Decimal, order_sz_raw: Any) -> Decimal:
@@ -211,6 +124,7 @@ class ExecutionManager:
             self.store = store or ExecutionStore(db_target)
             self.okx_client = okx_client or OKXPublicClient(clock=self._clock)
             self._sim_cfg = self.config.to_x5_sim_config()
+            self.position_manager: Optional[PositionLifecycleManager] = None
             if self.config.mode == ExecutionMode.TESTNET:
                 if private_client is not None:
                     self.private_client = private_client
@@ -223,6 +137,14 @@ class ExecutionManager:
                             base_url=self.config.okx_base_url,
                             clock=self._clock,
                         )
+                if self.private_client is not None:
+                    self.position_manager = PositionLifecycleManager(
+                        config=self.config,
+                        store=self.store,
+                        private_client=self.private_client,
+                        okx_public=self.okx_client,
+                        clock=self._clock,
+                    )
 
     @property
     def is_enabled(self) -> bool:
@@ -355,71 +277,87 @@ class ExecutionManager:
             elif outcome == _RECON_UNVERIFIED:
                 all_verified = False
 
-        # Step 3: Reconcile FILLED positions + detect untracked exchange positions/orders
+        # Step 3: Reconcile FILLED positions (X5-DCA TP/DCA/BE SL/cleanup) + detect untracked drift
         pos_resp = await self.private_client.get_positions(inst_type="SWAP")
         pend_resp = await self.private_client.get_pending_orders(inst_type="SWAP")
-        if not pos_resp.ok or not pend_resp.ok:
+        algo_resp = await self.private_client.get_pending_algo_orders(ord_type="conditional", inst_type="SWAP")
+        if not pos_resp.ok or not pend_resp.ok or not algo_resp.ok:
             return False
 
-        now_ts = int(self._clock())
         pending_cl_ids = {
             str(r.get("clOrdId", "") or "").strip()
             for r in pend_resp.data
             if str(r.get("clOrdId", "") or "").strip()
         }
+        pending_algo_cl_ids = {
+            str(r.get("algoClOrdId", "") or "").strip()
+            for r in algo_resp.data
+            if str(r.get("algoClOrdId", "") or "").strip()
+        }
 
+        any_pos_mutated = False
         for intent in self.store.list_intents_by_statuses((IntentStatus.FILLED.value,)):
-            order = self.store.get_entry_order(intent.signal_key)
-            if order is None:
-                all_verified = False
-                continue
-            pos_sz = _find_matching_position_sz(
-                pos_resp.data,
-                order.inst_id,
-                order.side,
-                order.pos_side,
-                td_mode=order.td_mode,
-            )
-            if pos_sz is None:
-                all_verified = False
-                continue
-            still_pending = order.cl_ord_id in pending_cl_ids
-            if pos_sz <= Decimal("0") and not still_pending:
-                self.store.transition_intent_and_order(
-                    signal_key=intent.signal_key,
-                    new_status=IntentStatus.CLOSED_EXCHANGE.value,
-                    reason_code="POSITION_CLOSED_ON_EXCHANGE",
-                    event_type="EXCHANGE_POSITION_CLOSED",
-                    now_ts=now_ts,
-                    details={"inst_id": order.inst_id, "cl_ord_id": order.cl_ord_id},
-                    allowed_from_statuses=(IntentStatus.FILLED.value,),
+            if self.position_manager is not None:
+                # Sync config reference in case kill_switch or runtime flags changed
+                self.position_manager.config = self.config
+                outcome, closed_now, mutated = await self.position_manager.sync_and_manage_filled_intent(
+                    intent=intent,
+                    positions_data=pos_resp.data,
+                    pending_cl_ids=pending_cl_ids,
+                    pending_algo_cl_ids=pending_algo_cl_ids,
                 )
-                if summary is not None:
+                if outcome == _RECON_UNVERIFIED:
+                    all_verified = False
+                if closed_now and summary is not None:
                     summary["closed_positions"] += 1
+                if mutated:
+                    any_pos_mutated = True
+
+        # Re-read exchange snapshots if Step 3 placed DCA/TP/emergency or closed positions before Drift Guard
+        if any_pos_mutated:
+            pos_resp = await self.private_client.get_positions(inst_type="SWAP")
+            pend_resp = await self.private_client.get_pending_orders(inst_type="SWAP")
+            algo_resp = await self.private_client.get_pending_algo_orders(ord_type="conditional", inst_type="SWAP")
+            if not pos_resp.ok or not pend_resp.ok or not algo_resp.ok:
+                return False
 
         # Drift guard across all enabled TESTNET assets
-        # Pending orders match strictly by tracked clOrdId; open exchange positions match strictly
-        # against orders with verified filled quantity (> 0), matching instId, direction, and mgnMode.
+        # Pending orders & conditional algos match strictly by tracked client IDs;
+        # open exchange positions match net tracked filled exposure: sum(ENTRY+DCA) - sum(TP+EMERGENCY).
         held_testnet = self.store.list_intents_by_statuses(_TESTNET_SLOT_STATUSES)
         tracked_cl_ids: set[str] = set()
+        tracked_algo_cl_ids: set[str] = set()
         tracked_filled_by_inst: dict[str, list[tuple[str, Optional[str], str, Decimal]]] = {}
         for h_intent in held_testnet:
-            h_order = self.store.get_entry_order(h_intent.signal_key)
-            if h_order is None:
+            h_orders = self.store.list_orders(h_intent.signal_key)
+            entry_ord = next((o for o in h_orders if o.role == "ENTRY"), None)
+            if entry_ord is None:
                 continue
-            tracked_cl_ids.add(h_order.cl_ord_id)
-            filled_dec = _parse_non_negative_decimal(h_order.filled_sz)
+            add_sz = Decimal("0")
+            sub_sz = Decimal("0")
+            for o in h_orders:
+                if o.ord_type == "conditional":
+                    if o.exchange_state not in _TERMINAL_ALGO_STATES:
+                        tracked_algo_cl_ids.add(o.cl_ord_id)
+                    continue
+                if o.exchange_state not in _TERMINAL_REGULAR_STATES:
+                    tracked_cl_ids.add(o.cl_ord_id)
+                f_dec = _parse_non_negative_decimal(o.filled_sz) or Decimal("0")
+                if o.role == "ENTRY" or o.role.startswith("DCA_"):
+                    add_sz += f_dec
+                elif o.role.startswith("TP") or o.role == "BE_SL_EMERGENCY":
+                    sub_sz += f_dec
+            net_filled = max(Decimal("0"), add_sz - sub_sz)
             if (
-                filled_dec is not None
-                and filled_dec > Decimal("0")
+                net_filled > Decimal("0")
                 and h_intent.status in (
                     IntentStatus.FILLED.value,
                     IntentStatus.PARTIALLY_FILLED.value,
                     IntentStatus.CANCEL_PENDING.value,
                 )
             ):
-                tracked_filled_by_inst.setdefault(h_order.inst_id, []).append(
-                    (h_order.side.lower(), h_order.pos_side, h_order.td_mode.lower(), filled_dec)
+                tracked_filled_by_inst.setdefault(entry_ord.inst_id, []).append(
+                    (entry_ord.side.lower(), entry_ord.pos_side, entry_ord.td_mode.lower(), net_filled)
                 )
 
         enabled_assets = {a for a in self.config.assets if a in OKX_SWAP_SYMBOLS}
@@ -459,6 +397,15 @@ class ExecutionManager:
                 continue
             cl_id = str(o_row.get("clOrdId", "") or "").strip()
             if not cl_id or cl_id not in tracked_cl_ids:
+                halted.add(asset)
+
+        for a_row in algo_resp.data:
+            inst_id = str(a_row.get("instId", "") or "").strip()
+            asset = _OKX_SWAP_TO_ASSET.get(inst_id)
+            if asset is None or asset not in enabled_assets:
+                continue
+            algo_cl_id = str(a_row.get("algoClOrdId", "") or "").strip()
+            if not algo_cl_id or algo_cl_id not in tracked_algo_cl_ids:
                 halted.add(asset)
 
         newly_halted = halted - self._reconcile_halted_assets
@@ -1269,6 +1216,19 @@ class ExecutionManager:
             details={"cl_ord_id": cl_ord_id, "ord_id": order_patch["ord_id"], "filled_sz": snap["filled_sz_str"], "avg_px": snap["avg_px"]},
             order_updates=order_patch,
         )
+        if (
+            updated is not None
+            and updated.status == IntentStatus.FILLED.value
+            and self.position_manager is not None
+        ):
+            self.position_manager.config = self.config
+            pos_resp = await self.private_client.get_positions(inst_type="SWAP", inst_id=plan.inst_id)
+            pend_resp = await self.private_client.get_pending_orders(inst_type="SWAP", inst_id=plan.inst_id)
+            algo_resp = await self.private_client.get_pending_algo_orders(ord_type="conditional", inst_type="SWAP", inst_id=plan.inst_id)
+            if pos_resp.ok and pend_resp.ok and algo_resp.ok:
+                p_cl = {str(r.get("clOrdId", "") or "").strip() for r in pend_resp.data if str(r.get("clOrdId", "") or "").strip()}
+                a_cl = {str(r.get("algoClOrdId", "") or "").strip() for r in algo_resp.data if str(r.get("algoClOrdId", "") or "").strip()}
+                await self.position_manager.sync_and_manage_filled_intent(updated, pos_resp.data, p_cl, a_cl)
         return updated or intent
 
     def on_closed_candle(
@@ -1282,7 +1242,7 @@ class ExecutionManager:
         """
         Update active SHADOW/TESTNET intents on a closed candle (strictly mode-scoped):
         - SHADOW: SHADOW_PENDING / SHADOW_APPROVED only.
-        - TESTNET: OPEN_ORDER / PARTIALLY_FILLED (`wait_pullback`) only.
+        - TESTNET: OPEN_ORDER / PARTIALLY_FILLED (`wait_pullback`) + FILLED (DCA candle snapshot).
         Kill-switch MUST NOT block pending order cancellations or open-position exits.
         """
         if not self.is_enabled or self.store is None:
@@ -1305,9 +1265,9 @@ class ExecutionManager:
                 candle_ts=int(candle_ts),
                 validity_status=latest_advice_validity_status,
                 now_ts=int(self._clock()),
-                candle_ohlc=None,
+                candle_ohlc=candle_ohlc,
                 sim_cfg=None,
-                allowed_statuses=_TESTNET_CANDLE_STATUSES,
+                allowed_statuses=_TESTNET_CANDLE_WITH_FILLED_STATUSES,
             )
         return []
 

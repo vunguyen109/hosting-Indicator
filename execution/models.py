@@ -157,6 +157,8 @@ class ExecutionConfig:
     reconcile_sec: int = 30
     okx_base_url: str = "https://www.okx.com"
     kill_switch: bool = False
+    max_dca_per_position: int = 2
+    sl_trigger_px_type: str = "mark"
     assets: tuple[str, ...] = DEFAULT_EXECUTION_ASSETS
     leverage: Decimal = Decimal("5")
     initial_margin_pct: Decimal = Decimal("0.15")
@@ -206,6 +208,14 @@ class ExecutionConfig:
             e.get("EXECUTION_KILL_SWITCH", c.get("EXECUTION_KILL_SWITCH", False)),
             default=False,
         )
+        max_dca = max(
+            0,
+            _parse_int(e.get("EXECUTION_MAX_DCA_PER_POSITION", c.get("EXECUTION_MAX_DCA_PER_POSITION", 2)), 2),
+        )
+        raw_trig_type = str(
+            e.get("EXECUTION_SL_TRIGGER_PX_TYPE", c.get("EXECUTION_SL_TRIGGER_PX_TYPE", "mark")) or "mark"
+        ).strip().lower()
+        sl_trigger_px_type = raw_trig_type if raw_trig_type in ("mark", "last", "index") else "mark"
         assets = _parse_assets(
             e.get("EXECUTION_ASSETS", c.get("EXECUTION_ASSETS", DEFAULT_EXECUTION_ASSETS)),
             DEFAULT_EXECUTION_ASSETS,
@@ -237,6 +247,8 @@ class ExecutionConfig:
             reconcile_sec=reconcile_sec,
             okx_base_url=okx_base_url,
             kill_switch=kill_switch,
+            max_dca_per_position=max_dca,
+            sl_trigger_px_type=sl_trigger_px_type,
             assets=assets,
             leverage=leverage,
             initial_margin_pct=init_margin,
@@ -349,6 +361,7 @@ class ExecutionIntent:
     pending_bar_limit: int = 5
     last_evaluated_candle_ts: int = 0
     order_plan: Optional[dict[str, Any]] = None
+    position_state: Optional[dict[str, Any]] = None
     created_at_ts: int = 0
     updated_at_ts: int = 0
     intent_id: Optional[int] = None

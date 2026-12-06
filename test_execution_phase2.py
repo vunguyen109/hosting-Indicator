@@ -82,12 +82,28 @@ class FakeOKXDemoExchange:
         self.requests: list[dict[str, Any]] = []
         self.leverage_settings: dict[tuple[str, str, str], str] = {}
         self.orders: dict[str, dict[str, Any]] = {}
+        self.algo_orders: dict[str, dict[str, Any]] = {}
         self.positions: dict[tuple[str, str], Decimal] = {}
+        self.position_avg_px: dict[tuple[str, str], str] = {}
+        self.usdt_avail: str = "10000.0"
         self._ord_seq = 100000
         self.on_before_place_hook: Any = None
 
         # Scriptable fault queues: endpoint_key -> deque of callables or outcome tokens
         self.faults: dict[str, deque[Any]] = {}
+
+    @staticmethod
+    def _default_px_for_inst(inst_id: str) -> str:
+        prefix = str(inst_id or "").split("-", 1)[0].upper()
+        defaults = {
+            "BTC": "44642.5",
+            "ETH": "1413.70",
+            "XAU": "3795.9",
+            "XAG": "46.32",
+            "CL": "83.35",
+            "BZ": "91.67",
+        }
+        return defaults.get(prefix, "100.0")
 
     def queue_fault(self, key: str, fault: Any) -> None:
         self.faults.setdefault(key, deque()).append(fault)
@@ -98,12 +114,86 @@ class FakeOKXDemoExchange:
             return q.popleft()
         return None
 
-    def set_position(self, inst_id: str, signed_or_abs_sz: str, pos_side: str = "net") -> None:
+    def set_position(
+        self,
+        inst_id: str,
+        signed_or_abs_sz: str,
+        pos_side: str = "net",
+        avg_px: Optional[str] = None,
+    ) -> None:
         dec = Decimal(signed_or_abs_sz)
         if dec == Decimal("0"):
             self.positions.pop((inst_id, pos_side), None)
+            self.position_avg_px.pop((inst_id, pos_side), None)
         else:
             self.positions[(inst_id, pos_side)] = dec
+            if avg_px is not None:
+                self.position_avg_px[(inst_id, pos_side)] = str(avg_px)
+            elif (inst_id, pos_side) not in self.position_avg_px:
+                self.position_avg_px[(inst_id, pos_side)] = self._default_px_for_inst(inst_id)
+
+    def _apply_position_fill(
+        self,
+        inst_id: str,
+        side: str,
+        pos_side: str,
+        fill_delta: Decimal,
+        fill_px: str,
+        reduce_only: bool,
+    ) -> None:
+        key = (inst_id, pos_side)
+        cur = self.positions.get(key, Decimal("0"))
+        if pos_side == "net":
+            signed_delta = fill_delta if side == "buy" else -fill_delta
+            new_pos = cur + signed_delta
+        elif reduce_only or (pos_side == "long" and side == "sell") or (pos_side == "short" and side == "buy"):
+            new_pos = max(Decimal("0"), cur - fill_delta)
+        else:
+            new_pos = cur + fill_delta
+
+        if new_pos == Decimal("0"):
+            self.positions.pop(key, None)
+            self.position_avg_px.pop(key, None)
+            return
+
+        self.positions[key] = new_pos
+        prev_abs = abs(cur)
+        new_abs = abs(new_pos)
+        if prev_abs == Decimal("0"):
+            self.position_avg_px[key] = str(fill_px)
+        elif new_abs > prev_abs:
+            old_avg = Decimal(self.position_avg_px.get(key, str(fill_px)))
+            weighted = (old_avg * prev_abs + Decimal(str(fill_px)) * fill_delta) / new_abs
+            self.position_avg_px[key] = format(weighted.quantize(Decimal("0.000001")), "f").rstrip("0").rstrip(".") or "0"
+
+    def simulate_order_fill(
+        self,
+        cl_ord_id: str,
+        fill_sz: Optional[str] = None,
+        fill_px: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """Simulate an exchange partial or full fill on an existing live/partially_filled order."""
+        order = self.orders[cl_ord_id]
+        total_sz = Decimal(str(order["sz"]))
+        prev_filled = Decimal(str(order.get("accFillSz") or "0"))
+        new_filled = total_sz if fill_sz is None else min(total_sz, prev_filled + Decimal(str(fill_sz)))
+        delta = new_filled - prev_filled
+        px_used = str(fill_px or order.get("px") or self._default_px_for_inst(order["instId"]))
+        if delta > Decimal("0"):
+            old_avg = Decimal(str(order.get("avgPx") or px_used))
+            weighted = (old_avg * prev_filled + Decimal(px_used) * delta) / new_filled
+            order["avgPx"] = format(weighted.quantize(Decimal("0.000001")), "f").rstrip("0").rstrip(".") or "0"
+            order["accFillSz"] = str(new_filled)
+            self._apply_position_fill(
+                inst_id=order["instId"],
+                side=order["side"],
+                pos_side=order["posSide"],
+                fill_delta=delta,
+                fill_px=px_used,
+                reduce_only=bool(order.get("reduceOnly", False)),
+            )
+        order["state"] = "filled" if new_filled >= total_sz else "partially_filled"
+        return dict(order)
 
     async def __call__(
         self,
@@ -165,9 +255,10 @@ class FakeOKXDemoExchange:
             ord_type = str(body["ordType"]).lower()
             sz = Decimal(str(body["sz"]))
             px = body.get("px")
+            reduce_only = bool(body.get("reduceOnly", False))
 
             if ord_type == "market":
-                fill_px = "44642.5" if inst_id.startswith("BTC") else "1413.70"
+                fill_px = self._default_px_for_inst(inst_id)
                 self.orders[cl_ord_id] = {
                     "instId": inst_id,
                     "clOrdId": cl_ord_id,
@@ -179,11 +270,17 @@ class FakeOKXDemoExchange:
                     "sz": str(sz),
                     "accFillSz": str(sz),
                     "avgPx": fill_px,
+                    "reduceOnly": reduce_only,
                     "state": "filled",
                 }
-                signed_delta = sz if side == "buy" else (-sz if pos_side == "net" else sz)
-                cur = self.positions.get((inst_id, pos_side), Decimal("0"))
-                self.positions[(inst_id, pos_side)] = cur + signed_delta
+                self._apply_position_fill(
+                    inst_id=inst_id,
+                    side=side,
+                    pos_side=pos_side,
+                    fill_delta=sz,
+                    fill_px=fill_px,
+                    reduce_only=reduce_only,
+                )
             else:
                 self.orders[cl_ord_id] = {
                     "instId": inst_id,
@@ -196,6 +293,7 @@ class FakeOKXDemoExchange:
                     "sz": str(sz),
                     "accFillSz": "0",
                     "avgPx": "",
+                    "reduceOnly": reduce_only,
                     "state": "live",
                 }
             return 200, {"code": "0", "msg": "", "data": [{"clOrdId": cl_ord_id, "ordId": ord_id, "sCode": "0", "sMsg": ""}]}
@@ -239,6 +337,97 @@ class FakeOKXDemoExchange:
             ]
             return 200, {"code": "0", "msg": "", "data": rows}
 
+        if route_key == "POST:/api/v5/trade/order-algo":
+            self._ord_seq += 1
+            algo_cl = str(body["algoClOrdId"])
+            algo_id = str(self._ord_seq)
+            inst_id = str(body["instId"])
+            pos_side = str(body.get("posSide") or "net").lower()
+            self.algo_orders[algo_cl] = {
+                "instId": inst_id,
+                "algoId": algo_id,
+                "algoClOrdId": algo_cl,
+                "side": str(body["side"]).lower(),
+                "posSide": pos_side,
+                "ordType": str(body.get("ordType") or "conditional"),
+                "sz": str(body["sz"]),
+                "slTriggerPx": str(body.get("slTriggerPx") or ""),
+                "slOrdPx": str(body.get("slOrdPx") or "-1"),
+                "slTriggerPxType": str(body.get("slTriggerPxType") or "mark"),
+                "reduceOnly": bool(body.get("reduceOnly", False)),
+                "state": "live",
+            }
+            return 200, {"code": "0", "msg": "", "data": [{"algoClOrdId": algo_cl, "algoId": algo_id, "sCode": "0", "sMsg": ""}]}
+
+        if route_key == "POST:/api/v5/trade/cancel-algos":
+            items = body if isinstance(body, list) else []
+            results = []
+            for item in items:
+                algo_cl = str(item.get("algoClOrdId") or "")
+                algo_id = str(item.get("algoId") or "")
+                found = self.algo_orders.get(algo_cl)
+                if found is None and algo_id:
+                    for row in self.algo_orders.values():
+                        if row["algoId"] == algo_id:
+                            found = row
+                            break
+                if found is None:
+                    results.append({"algoClOrdId": algo_cl, "algoId": algo_id, "sCode": "51603", "sMsg": "Order does not exist"})
+                elif found["state"] in ("effective", "canceled", "order_failed"):
+                    results.append({"algoClOrdId": found["algoClOrdId"], "algoId": found["algoId"], "sCode": "51400", "sMsg": "Already inactive"})
+                else:
+                    found["state"] = "canceled"
+                    results.append({"algoClOrdId": found["algoClOrdId"], "algoId": found["algoId"], "sCode": "0", "sMsg": ""})
+            return 200, {"code": "0", "msg": "", "data": results}
+
+        if route_key == "GET:/api/v5/trade/order-algo":
+            algo_cl = str(params.get("algoClOrdId") or "")
+            algo_id = str(params.get("algoId") or "")
+            found = self.algo_orders.get(algo_cl)
+            if found is None and algo_id:
+                for row in self.algo_orders.values():
+                    if row["algoId"] == algo_id:
+                        found = row
+                        break
+            if found is None:
+                return 200, {"code": "51603", "msg": "Order does not exist", "data": []}
+            return 200, {"code": "0", "msg": "", "data": [dict(found)]}
+
+        if route_key == "GET:/api/v5/trade/orders-algo-pending":
+            inst_filter = params.get("instId")
+            ord_type_filter = params.get("ordType")
+            after = str(params.get("after") or "")
+            limit = int(params.get("limit") or 100)
+            rows = [
+                dict(a)
+                for a in self.algo_orders.values()
+                if a["state"] in ("live", "pause", "partially_effective")
+                and (not inst_filter or a["instId"] == inst_filter)
+                and (not ord_type_filter or a["ordType"] == ord_type_filter)
+            ]
+            if after:
+                idx = next((i for i, r in enumerate(rows) if r["algoId"] == after), -1)
+                rows = rows[idx + 1 :] if idx >= 0 else []
+            return 200, {"code": "0", "msg": "", "data": rows[:limit]}
+
+        if route_key == "GET:/api/v5/account/balance":
+            return 200, {
+                "code": "0",
+                "msg": "",
+                "data": [
+                    {
+                        "totalEq": self.usdt_avail,
+                        "details": [
+                            {
+                                "ccy": "USDT",
+                                "availBal": self.usdt_avail,
+                                "eq": self.usdt_avail,
+                            }
+                        ],
+                    }
+                ],
+            }
+
         if route_key == "GET:/api/v5/account/positions":
             inst_filter = params.get("instId")
             rows = []
@@ -247,7 +436,15 @@ class FakeOKXDemoExchange:
                     continue
                 if pos_sz == Decimal("0"):
                     continue
-                rows.append({"instId": inst_id, "posSide": pos_side, "pos": str(pos_sz), "mgnMode": "isolated"})
+                rows.append(
+                    {
+                        "instId": inst_id,
+                        "posSide": pos_side,
+                        "pos": str(pos_sz),
+                        "avgPx": self.position_avg_px.get((inst_id, pos_side), self._default_px_for_inst(inst_id)),
+                        "mgnMode": "isolated",
+                    }
+                )
             return 200, {"code": "0", "msg": "", "data": rows}
 
         raise AssertionError(f"Unexpected route {route_key}")
@@ -485,16 +682,19 @@ class TestExecutionPhase2Testnet(unittest.IsolatedAsyncioTestCase):
         assert mgr.store is not None
         mgr.store.ensure_initialized()
 
-        # Verify schema upgraded to '2', Phase 1 rows & signal_tracks preserved
+        # Verify schema upgraded to >= '2' (v3 in Phase 3), Phase 1 rows & signal_tracks preserved
         conn = sqlite3.connect(self.db_path)
-        ver = conn.execute("SELECT value FROM execution_meta WHERE key = 'schema_version';").fetchone()[0]
-        self.assertEqual(ver, "2")
-        self.assertEqual(conn.execute("SELECT status FROM signal_tracks WHERE track_id='trk_1';").fetchone()[0], "OPEN")
-        self.assertEqual(
-            conn.execute("SELECT status FROM execution_intents WHERE signal_key='BTC:4h:1700000000:BUY';").fetchone()[0],
-            "SHADOW_CLOSED",
-        )
-        conn.close()
+        try:
+            ver = conn.execute("SELECT value FROM execution_meta WHERE key = 'schema_version';").fetchone()[0]
+            self.assertEqual(ver, "3")
+            self.assertGreaterEqual(int(ver), 2)
+            self.assertEqual(conn.execute("SELECT status FROM signal_tracks WHERE track_id='trk_1';").fetchone()[0], "OPEN")
+            self.assertEqual(
+                conn.execute("SELECT status FROM execution_intents WHERE signal_key='BTC:4h:1700000000:BUY';").fetchone()[0],
+                "SHADOW_CLOSED",
+            )
+        finally:
+            conn.close()
 
         # Deterministic clOrdId check (verbatim ROLE:signal_key digest per [R3])
         sig_key = make_signal_key("BTC", "1h", 1_700_003_600, "BUY")
