@@ -74,18 +74,27 @@ from execution import (
 
 def _load_dotenv(filepath: str = ".env") -> None:
     """Zero-dependency .env loader using standard library only."""
-    if not os.path.exists(filepath):
+    target_path = filepath
+    if not os.path.exists(target_path) and filepath == ".env":
+        fallback_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env")
+        if os.path.exists(fallback_path):
+            target_path = fallback_path
+    if not os.path.exists(target_path):
         return
     try:
-        with open(filepath, "r", encoding="utf-8") as f:
+        with open(target_path, "r", encoding="utf-8-sig") as f:
             for line in f:
                 line = line.strip()
                 if not line or line.startswith("#") or "=" not in line:
                     continue
+                if line.startswith("export "):
+                    line = line[7:].strip()
                 k, v = line.split("=", 1)
                 k = k.strip()
-                v = v.strip().strip('"').strip("'")
-                if k and k not in os.environ:
+                v = v.strip()
+                if len(v) >= 2 and ((v[0] == '"' and v[-1] == '"') or (v[0] == "'" and v[-1] == "'")):
+                    v = v[1:-1]
+                if k and (k not in os.environ or (not os.environ.get(k, "").strip() and v != "")):
                     os.environ[k] = v
     except Exception:
         pass
@@ -1535,6 +1544,68 @@ def migrate_deprecated_timeframe_trades(db_conn_or_path: Any = None) -> int:
                 pass
 
 
+def migrate_orphaned_asset_tracks(
+    db_conn_or_path: Any = None,
+    active_assets: Optional[list[str]] = None,
+) -> int:
+    """Expire orphaned pending_entry tracks for removed or disabled assets without touching open positions."""
+    if active_assets is None:
+        raw_assets = CONFIG.get("assets") or {}
+        if isinstance(raw_assets, dict):
+            active_assets = [
+                k for k, v in raw_assets.items()
+                if isinstance(v, dict) and v.get("enabled", True)
+            ]
+        else:
+            active_assets = []
+    enabled = sorted({str(a).strip() for a in active_assets if str(a).strip()})
+    if not enabled:
+        return 0
+
+    close_conn = False
+    if db_conn_or_path is None:
+        db_path = CONFIG.get("TRACKER_DB_PATH", os.path.join(BASE_DIR, "data", "signal_tracker.db"))
+        conn = sqlite3.connect(db_path)
+        close_conn = True
+    elif isinstance(db_conn_or_path, str):
+        conn = sqlite3.connect(db_conn_or_path)
+        close_conn = True
+    else:
+        conn = db_conn_or_path
+
+    try:
+        cursor = conn.cursor()
+        placeholders = ",".join(["?"] * len(enabled))
+        now_ts = int(time.time())
+        cursor.execute(
+            f"""
+            UPDATE signal_tracks
+            SET status = 'expired',
+                closed_at_ts = COALESCE(closed_at_ts, ?),
+                result_note = 'asset_deprecated_or_disabled_migration'
+            WHERE status = 'pending_entry'
+              AND asset NOT IN ({placeholders})
+            """,
+            [now_ts, *enabled],
+        )
+        expired_cnt = cursor.rowcount
+        conn.commit()
+        if expired_cnt > 0:
+            logger.info(
+                f"[MIGRATION] Expired {expired_cnt} orphaned pending track(s) for removed/disabled assets"
+            )
+        return expired_cnt
+    except Exception as e:
+        logger.error(f"[MIGRATION] Orphaned asset track migration error: {e}", exc_info=True)
+        raise
+    finally:
+        if close_conn:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
 
 def check_advice_validity(
     advice: TradeAdvice,
@@ -2466,7 +2537,23 @@ class SignalOutcomeTracker:
         if self._init_ok:
             return True
         init_ok = bool(self._init_db())
-        load_ok = bool(self._load_active_tracks()) if init_ok else False
+        if not init_ok:
+            self._init_ok = False
+            return False
+        assets_cfg = self.config.get("assets") if isinstance(self.config, dict) else None
+        if isinstance(assets_cfg, dict) and assets_cfg:
+            active_assets = [
+                k for k, v in assets_cfg.items()
+                if isinstance(v, dict) and v.get("enabled", True)
+            ]
+            if active_assets:
+                try:
+                    migrate_orphaned_asset_tracks(self.db_path, active_assets=active_assets)
+                except Exception as exc:
+                    logger.error(f"[Tracker] Orphaned asset track migration failed: {exc}")
+                    self._init_ok = False
+                    return False
+        load_ok = bool(self._load_active_tracks())
         self._init_ok = bool(init_ok and load_ok)
         return self._init_ok
 
@@ -10073,6 +10160,27 @@ class IndicatorOrchestrator:
         return now
 
     @staticmethod
+    def _is_yahoo_asset(asset: str) -> bool:
+        """Return True only when the asset's configured market data source is Yahoo Finance."""
+        return CONFIG.get("assets", {}).get(asset, {}).get("source") == "yahoo"
+
+    @staticmethod
+    def _yahoo_1h_passed_4h_boundary(
+        asset: str,
+        tf: str,
+        peer_tf: str,
+        boundary_ts: int,
+        peer_max_ts: int,
+    ) -> bool:
+        """Return True for Yahoo 4h when 1h has already progressed past boundary_ts across a holiday/maintenance gap."""
+        return (
+            IndicatorOrchestrator._is_yahoo_asset(asset)
+            and tf == "4h"
+            and peer_tf == "1h"
+            and int(peer_max_ts) > int(boundary_ts)
+        )
+
+    @staticmethod
     def _expected_next_session_close_ts(asset: str, tf: str, prev_close_ts: int) -> int:
         """
         D1/D2: Compute the next expected candle close timestamp according to the asset's trading session.
@@ -10162,6 +10270,9 @@ class IndicatorOrchestrator:
                             return [], []
                         new_closed = [c for c in closed_valid if int(c.ts) > int(last_proc)]
                         return closed_valid, new_closed
+            tf_sec = TF_SECONDS.get(tf, 3600)
+            is_yahoo_asset = self._is_yahoo_asset(asset)
+            yahoo_gap_grace_sec = max(2 * tf_sec, 7200)
             for c in closed_valid:
                 c_ts = int(c.ts)
                 if c_ts <= anchor:
@@ -10172,6 +10283,16 @@ class IndicatorOrchestrator:
                     contiguous_new.append(c)
                     expected_ts = self._expected_next_session_close_ts(asset, tf, c_ts)
                 elif c_ts > expected_ts:
+                    gap_age_sec = int(obs_ts) - int(expected_ts)
+                    if is_yahoo_asset and gap_age_sec >= yahoo_gap_grace_sec:
+                        logger.warning(
+                            f"[{asset} {tf}] Confirmed historical Yahoo gap at ts={expected_ts} before ts={c_ts} "
+                            f"(age={gap_age_sec}s >= {yahoo_gap_grace_sec}s); advancing across holiday/maintenance break."
+                        )
+                        to_push.append(c)
+                        contiguous_new.append(c)
+                        expected_ts = self._expected_next_session_close_ts(asset, tf, c_ts)
+                        continue
                     logger.warning(
                         f"[{asset} {tf}] Missing intermediate session candle ts={expected_ts} before ts={c_ts}; "
                         f"deferring newer bars to prevent skipping SL/TP."
@@ -10315,6 +10436,9 @@ class IndicatorOrchestrator:
                         rtf for rtf in req_tfs
                         if rtf != tf
                         and c_ts not in avail_by_tf.get(rtf, set())
+                        and not self._yahoo_1h_passed_4h_boundary(
+                            asset, tf, rtf, c_ts, max_ts_by_tf.get(rtf, 0)
+                        )
                         and (
                             (tf_anchor > 0 and c_ts >= tf_anchor)
                             or (max_ts_by_tf.get(rtf, 0) > 0 and c_ts >= min_ts_by_tf.get(rtf, 0))
@@ -12530,13 +12654,21 @@ class IndicatorOrchestrator:
                             c_ts = int(c.ts)
                             req_tfs = self._expected_co_closing_tfs(asset, c_ts, active_tfs=active_asset_tfs)
                             if len(req_tfs) > 1:
-                                missing_other = [
-                                    rtf for rtf in req_tfs
-                                    if rtf != tf and not any(
-                                        int(bc.ts) == c_ts
-                                        for bc in self._bufs.get(asset, {}).get(rtf, CircularBuffer(1, asset, rtf))._buf
+                                missing_other = []
+                                for rtf in req_tfs:
+                                    if rtf == tf:
+                                        continue
+                                    buf_rtf = self._bufs.get(asset, {}).get(rtf, CircularBuffer(1, asset, rtf))._buf
+                                    if any(int(bc.ts) == c_ts for bc in buf_rtf):
+                                        continue
+                                    staged_rtf = staged.get(rtf, (None, 0, [], []))[2]
+                                    peer_max_ts = max(
+                                        max((int(bc.ts) for bc in buf_rtf), default=0),
+                                        max((int(sc.ts) for sc in staged_rtf), default=0),
                                     )
-                                ]
+                                    if self._yahoo_1h_passed_4h_boundary(asset, tf, rtf, c_ts, peer_max_ts):
+                                        continue
+                                    missing_other.append(rtf)
                                 if missing_other:
                                     blocked_ts = c_ts
                                     blocked_req_tfs = req_tfs
@@ -12692,11 +12824,21 @@ class IndicatorOrchestrator:
                     req_tfs = self._expected_co_closing_tfs(a, ts_step, active_tfs=active_tfs_by_asset[a])
                     if len(req_tfs) > 1:
                         step_tf_set = {tf for tf, _ in a_items}
-                        missing_co = [
-                            rtf for rtf in req_tfs
-                            if rtf not in step_tf_set
-                            and not any(int(bc.ts) == ts_step for bc in self._bufs.get(a, {}).get(rtf, CircularBuffer(1, a, rtf))._buf)
-                        ]
+                        missing_co = []
+                        for rtf in req_tfs:
+                            if rtf in step_tf_set:
+                                continue
+                            buf_rtf = self._bufs.get(a, {}).get(rtf, CircularBuffer(1, a, rtf))._buf
+                            if any(int(bc.ts) == ts_step for bc in buf_rtf):
+                                continue
+                            raw_rtf = raw_to_push_by_asset_tf.get((a, rtf), [])
+                            peer_max_ts = max(
+                                max((int(bc.ts) for bc in buf_rtf), default=0),
+                                max((int(sc.ts) for sc in raw_rtf), default=0),
+                            )
+                            if "4h" in step_tf_set and self._yahoo_1h_passed_4h_boundary(a, "4h", rtf, ts_step, peer_max_ts):
+                                continue
+                            missing_co.append(rtf)
                         if missing_co:
                             logger.warning(
                                 f"[{a}] Halting catch-up replay before shared close ts={ts_step}; "

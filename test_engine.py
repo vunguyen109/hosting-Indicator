@@ -14108,6 +14108,159 @@ class TestPortfolioConflictAndSlotPrecheck(unittest.TestCase):
         self.assertEqual((pend_cb, def_cb, pend_rb, def_rb), ({}, {}, {}, {}))
 
 
+class TestHotfixOrphanYahooDotenv(unittest.TestCase):
+    """Regression tests for H1..H4 (orphan pending migration, Yahoo historical gaps/sync, hardened dotenv)."""
+
+    def test_h1_migrate_orphaned_asset_pending_tracks_preserves_open_positions(self):
+        import sqlite3
+        from engine import make_advice, migrate_orphaned_asset_tracks
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            db_path = os.path.join(tmp_dir, "orphan_h1.db")
+            t0 = SignalOutcomeTracker(db_path=db_path, config=CONFIG)
+            # 1) Orphaned asset OIL pending_entry (must be auto-expired on next startup)
+            t0.maybe_create_track(
+                "OIL",
+                "1h",
+                make_advice("SELL", "Cao", entry_price=70.0),
+                candle_ts=1_795_804_200,
+            )
+            # 2) Orphaned asset OIL open position (must NEVER be touched!)
+            t0.maybe_create_track(
+                "OIL",
+                "4h",
+                make_advice("BUY", "Cao", entry_price=70.0),
+                candle_ts=1_795_804_200,
+            )
+            res_open = t0.process_closed_candle(
+                "OIL",
+                "4h",
+                Candle(ts=1_795_804_200 + 14400, open=70.0, high=70.2, low=69.8, close=70.0),
+            )
+            self.assertEqual(res_open.status, TrackStatus.OPEN.value)
+            cash_after_open = float(t0.free_cash)
+            # 3) Active asset BTC pending_entry (must stay pending_entry)
+            t0.maybe_create_track(
+                "BTC",
+                "1h",
+                make_advice("BUY", "Cao", entry_price=40000.0, entry_type="wait_pullback"),
+                candle_ts=1_795_804_200,
+            )
+            del t0
+
+            t1 = SignalOutcomeTracker(db_path=db_path, config=CONFIG)
+            self.assertTrue(t1._init_ok)
+            self.assertNotIn("OIL_1h", t1._active_tracks)
+            self.assertIn("OIL_4h", t1._active_tracks)
+            self.assertIn("BTC_1h", t1._active_tracks)
+            self.assertAlmostEqual(float(t1.free_cash), cash_after_open, places=6)
+
+            conn = sqlite3.connect(db_path)
+            try:
+                rows = {
+                    (r[0], r[1]): (r[2], r[3], r[4])
+                    for r in conn.execute(
+                        "SELECT asset, timeframe, status, result_note, closed_at_ts FROM signal_tracks"
+                    ).fetchall()
+                }
+            finally:
+                conn.close()
+
+            self.assertEqual(rows[("OIL", "1h")][0], TrackStatus.EXPIRED.value)
+            self.assertEqual(rows[("OIL", "1h")][1], "asset_deprecated_or_disabled_migration")
+            self.assertIsNotNone(rows[("OIL", "1h")][2])
+            self.assertEqual(rows[("OIL", "4h")][0], TrackStatus.OPEN.value)
+            self.assertEqual(rows[("BTC", "1h")][0], TrackStatus.PENDING_ENTRY.value)
+            self.assertEqual(migrate_orphaned_asset_tracks(db_path), 0)
+
+    def test_h2_yahoo_filter_contiguous_advances_confirmed_historical_gap_but_defers_recent_and_non_yahoo(self):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tr = SignalOutcomeTracker(db_path=os.path.join(tmp_dir, "h2.db"), config=CONFIG)
+            orch = IndicatorOrchestrator(outcome_tracker=tr)
+            t0 = 1_795_651_200  # Thu 2026-11-26 00:00 UTC
+            wti_feed = [
+                Candle(ts=t0, open=68.0, high=68.5, low=67.5, close=68.0),
+                Candle(ts=t0 + 7200, open=68.2, high=68.7, low=67.9, close=68.4),
+            ]
+            # Recent Yahoo gap (< max(2*tf, 7200)) must still defer
+            _, recent_closed = orch._filter_contiguous_candles(
+                "WTI", "1h", wti_feed, last_proc=t0, obs_ts=t0 + 7200 + 300
+            )
+            self.assertEqual(recent_closed, [])
+
+            # Confirmed historical Yahoo gap (>= max(2*tf, 7200)) must advance
+            _, hist_closed = orch._filter_contiguous_candles(
+                "WTI", "1h", wti_feed, last_proc=t0, obs_ts=t0 + 3600 + 7200
+            )
+            self.assertEqual([int(c.ts) for c in hist_closed], [t0 + 7200])
+
+            # Non-Yahoo assets (XAU / BTC) must still defer regardless of gap age
+            for non_yahoo in ("XAU", "BTC"):
+                _, ny_closed = orch._filter_contiguous_candles(
+                    non_yahoo, "1h", wti_feed, last_proc=t0, obs_ts=t0 + 86400 + 3600
+                )
+                self.assertEqual(ny_closed, [], msg=f"{non_yahoo} should defer missing bar")
+
+    def test_h3_yahoo_trim_unpaired_shared_tail_allows_4h_when_1h_passed_holiday_gap(self):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tr = SignalOutcomeTracker(db_path=os.path.join(tmp_dir, "h3.db"), config=CONFIG)
+            orch = IndicatorOrchestrator(outcome_tracker=tr)
+            t_boundary = 1_794_787_200  # Mon 2026-11-16 00:00 UTC
+            bars_1h_passed = [
+                Candle(ts=1_794_607_200, open=30.0, high=30.5, low=29.5, close=30.2),
+                Candle(ts=1_794_783_600, open=30.2, high=30.6, low=30.0, close=30.4),
+                Candle(ts=1_794_790_800, open=30.4, high=30.8, low=30.1, close=30.6),
+            ]
+            bars_4h = [
+                Candle(ts=t_boundary, open=30.0, high=30.6, low=29.5, close=30.4),
+            ]
+
+            synced_xag = orch._trim_unpaired_shared_tail(
+                "XAG",
+                {"1h": bars_1h_passed, "4h": bars_4h},
+                anchor_by_tf={"1h": 1_794_607_200, "4h": 0},
+            )
+            self.assertEqual([int(c.ts) for c in synced_xag["4h"]], [t_boundary])
+            self.assertEqual(
+                [int(c.ts) for c in synced_xag["1h"]],
+                [1_794_607_200, 1_794_783_600, 1_794_790_800],
+            )
+
+            # Contrast 1: XAG when 1h has NOT progressed past t_boundary must still block 4h
+            synced_xag_wait = orch._trim_unpaired_shared_tail(
+                "XAG",
+                {"1h": bars_1h_passed[:2], "4h": bars_4h},
+                anchor_by_tf={"1h": 1_794_607_200, "4h": 0},
+            )
+            self.assertEqual(synced_xag_wait["4h"], [])
+
+            # Contrast 2: XAU (twelvedata, non-Yahoo) must still block unpaired 4h even when max(1h) > t_boundary
+            synced_xau = orch._trim_unpaired_shared_tail(
+                "XAU",
+                {"1h": bars_1h_passed, "4h": bars_4h},
+                anchor_by_tf={"1h": 1_794_607_200, "4h": 0},
+            )
+            self.assertEqual(synced_xau["4h"], [])
+            self.assertEqual([int(c.ts) for c in synced_xau["1h"]], [1_794_607_200, 1_794_783_600])
+
+    def test_h4_load_dotenv_bom_export_and_empty_env_override(self):
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            env_path = os.path.join(tmp_dir, ".env")
+            with open(env_path, "wb") as f:
+                f.write('\ufeffexport OKX_DEMO_API_KEY="bom_key"\nEXECUTION_MODE=\'TESTNET\'\n'.encode("utf-8"))
+
+            with patch.dict(
+                os.environ,
+                {"OKX_DEMO_API_KEY": "", "EXECUTION_MODE": "SHADOW"},
+                clear=False,
+            ):
+                _load_dotenv(env_path)
+                self.assertEqual(os.environ["OKX_DEMO_API_KEY"], "bom_key")
+                self.assertEqual(os.environ["EXECUTION_MODE"], "SHADOW")
+
+
 if __name__ == "__main__":
     unittest.main()
 
