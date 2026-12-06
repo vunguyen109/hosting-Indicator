@@ -357,7 +357,7 @@ class TestExecutionPhase2Testnet(unittest.IsolatedAsyncioTestCase):
 
         async def _recorder(method: str, url: str, headers: Mapping[str, str], body: str) -> tuple[int, Any]:
             captured.append({"method": method, "url": url, "headers": dict(headers), "body": body})
-            return 200, {"code": "0", "msg": "", "data": [{"posMode": "net_mode"}]}
+            return 200, {"code": "0", "msg": "", "data": [{"posMode": "net_mode", "state": "live", "accFillSz": "0"}]}
 
         client = OKXPrivateClient(self.creds, simulated=True, requester=_recorder, clock=self.clock)
         resp_get = await client.get_order("BTC-USDT-SWAP", cl_ord_id="ind123")
@@ -496,9 +496,10 @@ class TestExecutionPhase2Testnet(unittest.IsolatedAsyncioTestCase):
         )
         conn.close()
 
-        # Deterministic clOrdId check
+        # Deterministic clOrdId check (verbatim ROLE:signal_key digest per [R3])
         sig_key = make_signal_key("BTC", "1h", 1_700_003_600, "BUY")
         cl_id = make_client_order_id(sig_key, role="ENTRY")
+        self.assertEqual(cl_id, "indf1518046fd0842de421278829b626")
         self.assertEqual(cl_id, make_client_order_id(sig_key, role="ENTRY"))
         self.assertLessEqual(len(cl_id), 32)
         self.assertTrue(cl_id.isalnum() and cl_id.islower())
@@ -893,3 +894,194 @@ class TestExecutionPhase2Testnet(unittest.IsolatedAsyncioTestCase):
                  patch.object(asyncio, "gather", side_effect=_fake_gather):
                 await orch_p.run()
             self.assertNotIn("execution_reconcile", scheduled_names)
+
+    async def test_round2_audit_security_reconciliation_and_drift_regressions(self) -> None:
+        """Regression suite covering Blocker and Majors 1..8 from Phase 2 Round 1 Audit."""
+        # --- Blocker: HTTPS requirement + allow_redirects=False + 3xx handling ---
+        http_client = OKXPrivateClient(self.creds, simulated=True, base_url="http://evil.example", clock=self.clock)
+        resp_http = await http_client.get_account_config()
+        self.assertFalse(resp_http.ok)
+        self.assertTrue(resp_http.transport_error)
+
+        captured_kwargs: list[dict[str, Any]] = []
+
+        class _RedirectResp:
+            status = 302
+
+            async def __aenter__(self) -> "_RedirectResp":
+                return self
+
+            async def __aexit__(self, *args: Any) -> None:
+                return None
+
+            async def json(self, content_type: Any = None) -> Any:
+                return {}
+
+        class _FakeSession:
+            closed = False
+
+            def request(self, method: str, url: str, **kwargs: Any) -> _RedirectResp:
+                captured_kwargs.append({"method": method, "url": url, **kwargs})
+                return _RedirectResp()
+
+            async def close(self) -> None:
+                return None
+
+        redir_client = OKXPrivateClient(
+            self.creds,
+            simulated=True,
+            base_url="https://www.okx.com",
+            session=_FakeSession(),  # type: ignore[arg-type]
+            clock=self.clock,
+        )
+        resp_302 = await redir_client.get_account_config()
+        self.assertFalse(resp_302.ok)
+        self.assertTrue(resp_302.transport_error)
+        self.assertEqual(resp_302.http_status, 302)
+        self.assertFalse(captured_kwargs[0]["allow_redirects"])
+
+        # --- Major 1 & Major 4: startup/periodic reconciled=False on timeout or missing accFillSz ---
+        mgr, exchange, _ = self._build_manager(mode="TESTNET", equity_usdt="1000.0")
+        self.assertTrue(await mgr.reconcile_on_startup())
+        assert mgr.store is not None
+        t0 = 1_700_003_600
+        lim_btc = await mgr.on_signal_intent(
+            SignalIntentRequest("BTC", "1h", "BUY", "wait_pullback", t0, Decimal("44642.0"))
+        )
+        assert lim_btc is not None and lim_btc.status == IntentStatus.OPEN_ORDER.value
+
+        # Simulate restart where get_order times out while positions/pending succeed
+        pub2, _ = _make_offline_okx_client(self.clock)
+        priv2 = OKXPrivateClient(self.creds, simulated=True, requester=exchange, clock=self.clock)
+        mgr_restart = ExecutionManager(
+            _make_testnet_config(self.db_path, mode="TESTNET", equity_usdt="1000.0"),
+            okx_client=pub2,
+            clock=self.clock,
+            private_client=priv2,
+        )
+        exchange.queue_fault("GET:/api/v5/trade/order", asyncio.TimeoutError("order query timeout"))
+        self.assertFalse(await mgr_restart.reconcile_on_startup())
+        blocked_new = await mgr_restart.on_signal_intent(
+            SignalIntentRequest("ETH", "1h", "BUY", "now", t0, Decimal("1413.66"))
+        )
+        assert blocked_new is not None
+        self.assertEqual(blocked_new.reason_code, "REJECTED_RECONCILE_REQUIRED")
+
+        # Once get_order recovers, reconcile_and_process_cancellations sets reconciled=True & opens gate
+        rec_ok = await mgr_restart.reconcile_and_process_cancellations()
+        self.assertTrue(rec_ok["reconciled"])
+        self.assertTrue(mgr_restart._startup_reconciled)
+
+        # Major 4: missing / malformed accFillSz on canceled order must keep CANCEL_PENDING
+        mgr_restart.on_closed_candle("BTC", "1h", t0 + 3600, "INVALIDATED")
+        exchange.queue_fault(
+            "GET:/api/v5/trade/order",
+            (200, {"code": "0", "msg": "", "data": [{"instId": "BTC-USDT-SWAP", "ordId": "100001", "state": "canceled"}]}),
+        )
+        rec_bad_fill = await mgr_restart.reconcile_and_process_cancellations()
+        self.assertFalse(rec_bad_fill["reconciled"])
+        self.assertEqual(mgr_restart.store.get_intent_by_signal_key(lim_btc.signal_key).status, IntentStatus.CANCEL_PENDING.value)
+
+        # --- Major 6: Unfilled OPEN_ORDER must NOT mask same-direction untracked position ---
+        # First let pending cancel complete with valid zero fill, then open unfilled limit BTC
+        rec_done = await mgr_restart.reconcile_and_process_cancellations()
+        self.assertTrue(rec_done["reconciled"])
+        self.assertEqual(mgr_restart.store.get_intent_by_signal_key(lim_btc.signal_key).status, IntentStatus.CANCELLED_INVALIDATED.value)
+
+        t1 = t0 + 7200
+        self.clock.now = float(t1 + 10)
+        lim_btc2 = await mgr_restart.on_signal_intent(
+            SignalIntentRequest("BTC", "4h", "BUY", "wait_pullback", t1, Decimal("44642.0"))
+        )
+        assert lim_btc2 is not None and lim_btc2.status == IntentStatus.OPEN_ORDER.value
+        exchange.set_position("BTC-USDT-SWAP", "1", "net")
+        with self.assertLogs("IndicatorEngine.Execution.Manager", level="ERROR"):
+            rec_drift = await mgr_restart.reconcile_and_process_cancellations()
+        self.assertIn("BTC", rec_drift["halted_assets"])
+        # Remains locked while external position stays open
+        rec_drift2 = await mgr_restart.reconcile_and_process_cancellations()
+        self.assertIn("BTC", rec_drift2["halted_assets"])
+        # Unlocks only once external position closes
+        exchange.set_position("BTC-USDT-SWAP", "0", "net")
+        rec_clear = await mgr_restart.reconcile_and_process_cancellations()
+        self.assertEqual(rec_clear["halted_assets"], [])
+
+        # --- Major 5: Cross-mode SHADOW isolation sharing same SQLite DB ---
+        shadow_pub, _ = _make_offline_okx_client(self.clock)
+        shadow_mgr = ExecutionManager(
+            _make_testnet_config(self.db_path, mode="SHADOW", equity_usdt="1000.0"),
+            okx_client=shadow_pub,
+            clock=self.clock,
+        )
+        shadow_mgr.on_closed_candle("BTC", "4h", t1 + 14400, "INVALIDATED", candle_ohlc=(44642.0, 44645.0, 44640.0, 44641.0))
+        shadow_mgr.on_shadow_track_closed(lim_btc2.signal_key, reason="TP3_HIT")
+        # TESTNET OPEN_ORDER MUST remain intact!
+        self.assertEqual(mgr_restart.store.get_intent_by_signal_key(lim_btc2.signal_key).status, IntentStatus.OPEN_ORDER.value)
+
+        # --- Major 2 & Major 3: 50004 timeout code + malformed JSON envelopes ({}, data:null) ---
+        exchange.queue_fault("POST:/api/v5/trade/order", (400, {"code": "50004", "msg": "Endpoint request timeout", "data": []}))
+        eth_50004 = await mgr_restart.on_signal_intent(
+            SignalIntentRequest("ETH", "1h", "BUY", "wait_pullback", t1, Decimal("1413.60"))
+        )
+        assert eth_50004 is not None
+        self.assertEqual(eth_50004.status, IntentStatus.ORDER_UNKNOWN.value)
+
+        exchange.queue_fault("POST:/api/v5/trade/order", (200, {}))
+        xau_empty_json = await mgr_restart.on_signal_intent(
+            SignalIntentRequest("XAU", "1h", "BUY", "wait_pullback", t1, Decimal("3795.9"))
+        )
+        assert xau_empty_json is not None
+        self.assertEqual(xau_empty_json.status, IntentStatus.ORDER_UNKNOWN.value)
+
+        exchange.queue_fault("GET:/api/v5/account/positions", (200, {"code": "0", "msg": "", "data": None}))
+        rec_null_pos = await mgr_restart.reconcile_and_process_cancellations()
+        self.assertFalse(rec_null_pos["reconciled"])
+
+        # --- Major 7: Multi-page orders-pending pagination + legacy stored cl_ord_id preserved ---
+        page1_rows = [
+            {
+                "instId": "SOL-USDT-SWAP",
+                "clOrdId": f"other{i:04d}",
+                "ordId": str(5000 - i),
+                "state": "live",
+                "accFillSz": "0",
+            }
+            for i in range(100)
+        ]
+        page2_rows = [
+            {
+                "instId": "XAG-USDT-SWAP",
+                "clOrdId": "untrackedpage2order",
+                "ordId": "4899",
+                "state": "live",
+                "accFillSz": "0",
+            }
+        ]
+        # Clean previous UNKNOWN orders on exchange first by simulating 51603 cleanly
+        exchange.queue_fault("GET:/api/v5/trade/orders-pending", (200, {"code": "0", "msg": "", "data": page1_rows}))
+        exchange.queue_fault("GET:/api/v5/trade/orders-pending", (200, {"code": "0", "msg": "", "data": page2_rows}))
+        rec_pag = await mgr_restart.reconcile_and_process_cancellations()
+        self.assertIn("XAG", rec_pag["halted_assets"])
+
+        # Verify page-2 failure causes get_pending_orders to fail completely (no partial list!)
+        exchange.queue_fault("GET:/api/v5/trade/orders-pending", (200, {"code": "0", "msg": "", "data": page1_rows}))
+        exchange.queue_fault("GET:/api/v5/trade/orders-pending", asyncio.TimeoutError("page 2 timeout"))
+        pend_fail = await priv2.get_pending_orders(inst_type="SWAP")
+        self.assertFalse(pend_fail.ok)
+        self.assertTrue(pend_fail.transport_error)
+        self.assertEqual(pend_fail.data, [])
+
+        # Major 8: Legacy pre-existing stored clOrdId continues to reconcile seamlessly
+        btc_ord_saved = mgr_restart.store.get_entry_order(lim_btc2.signal_key)
+        assert btc_ord_saved is not None
+        legacy_cl_id = "indb4b44d821145f59d555e309178c77"
+        conn = sqlite3.connect(self.db_path)
+        conn.execute("UPDATE execution_orders SET cl_ord_id = ? WHERE signal_key = ? AND role = 'ENTRY';", (legacy_cl_id, lim_btc2.signal_key))
+        conn.commit()
+        conn.close()
+        old_entry = exchange.orders.pop(btc_ord_saved.cl_ord_id)
+        old_entry["clOrdId"] = legacy_cl_id
+        exchange.orders[legacy_cl_id] = old_entry
+        mgr_restart.on_closed_candle("BTC", "4h", t1 + 14400, "INVALIDATED")
+        await mgr_restart.reconcile_and_process_cancellations()
+        self.assertEqual(mgr_restart.store.get_intent_by_signal_key(lim_btc2.signal_key).status, IntentStatus.CANCELLED_INVALIDATED.value)

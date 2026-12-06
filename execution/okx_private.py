@@ -101,10 +101,24 @@ class OKXApiResponse:
     http_status: int = 0
 
 
+def _invalid_envelope(http_status: int, reason: str) -> OKXApiResponse:
+    return OKXApiResponse(
+        ok=False,
+        code="",
+        msg=reason,
+        s_code="",
+        s_msg="",
+        data=[],
+        transport_error=True,
+        http_status=int(http_status),
+    )
+
+
 class OKXPrivateClient:
     """
     OKX V5 Demo Trading private REST client.
-    Hard-enforces simulated=True (`x-simulated-trading: 1`) in Phase 2.
+    Hard-enforces simulated=True (`x-simulated-trading: 1`), allow_redirects=False,
+    and HTTPS for real network transport in Phase 2.
     """
 
     def __init__(
@@ -165,6 +179,12 @@ class OKXPrivateClient:
                 http_status=0,
             )
 
+        if self._requester is None:
+            parsed_base = urllib.parse.urlparse(self._base_url)
+            if parsed_base.scheme.lower() != "https" or not parsed_base.netloc:
+                logger.error("[OKXPrivate] Refusing real HTTP transport on non-HTTPS base URL.")
+                return _invalid_envelope(0, "HTTPS_REQUIRED")
+
         method_up = str(method).strip().upper()
         norm_path = path if path.startswith("/") else f"/{path}"
         if params:
@@ -213,47 +233,45 @@ class OKXPrivateClient:
                     headers=headers,
                     data=body_str if body_str else None,
                     timeout=timeout,
+                    allow_redirects=False,
                 ) as resp:
                     status = int(resp.status)
+                    if 300 <= status < 400:
+                        logger.warning(f"[OKXPrivate] Blocked HTTP {status} redirect on {method_up} {norm_path}")
+                        return _invalid_envelope(status, f"HTTP_REDIRECT_{status}")
                     try:
                         raw_payload = await resp.json(content_type=None)
                     except Exception:
                         raw_payload = None
         except (asyncio.TimeoutError, TimeoutError, aiohttp.ClientError, OSError) as exc:
             logger.warning(f"[OKXPrivate] Transport error on {method_up} {norm_path}: {type(exc).__name__}")
-            return OKXApiResponse(
-                ok=False,
-                code="",
-                msg=type(exc).__name__,
-                s_code="",
-                s_msg="",
-                data=[],
-                transport_error=True,
-                http_status=0,
-            )
+            return _invalid_envelope(0, type(exc).__name__)
 
         status_int = int(status)
-        if status_int >= 500 or status_int == 429 or not isinstance(raw_payload, dict):
+        if status_int >= 500 or status_int == 429 or (300 <= status_int < 400) or not isinstance(raw_payload, dict):
             logger.warning(f"[OKXPrivate] Transient HTTP {status_int} / invalid payload on {method_up} {norm_path}")
-            return OKXApiResponse(
-                ok=False,
-                code="",
-                msg=f"HTTP {status_int}",
-                s_code="",
-                s_msg="",
-                data=[],
-                transport_error=True,
-                http_status=status_int,
-            )
+            return _invalid_envelope(status_int, f"HTTP {status_int}")
 
-        code = str(raw_payload.get("code", "") or "").strip()
+        raw_code = raw_payload.get("code")
+        code = str(raw_code).strip() if isinstance(raw_code, (str, int)) else ""
+        if not code:
+            logger.warning(f"[OKXPrivate] Missing/empty code in response on {method_up} {norm_path}")
+            return _invalid_envelope(status_int, "MISSING_OKX_CODE")
+
         msg = str(raw_payload.get("msg", "") or "").strip()
         raw_data = raw_payload.get("data")
-        data_rows: list[dict[str, Any]] = (
-            [dict(item) for item in raw_data if isinstance(item, Mapping)]
-            if isinstance(raw_data, list)
-            else []
-        )
+        if code == "0":
+            if not isinstance(raw_data, list) or not all(isinstance(item, Mapping) for item in raw_data):
+                logger.warning(f"[OKXPrivate] Malformed data list in OKX response on {method_up} {norm_path}")
+                return _invalid_envelope(status_int, "MALFORMED_OKX_DATA")
+            data_rows = [dict(item) for item in raw_data]
+        else:
+            data_rows = (
+                [dict(item) for item in raw_data if isinstance(item, Mapping)]
+                if isinstance(raw_data, list)
+                else []
+            )
+
         s_code = ""
         s_msg = ""
         if data_rows:
@@ -273,7 +291,10 @@ class OKXPrivateClient:
         )
 
     async def get_account_config(self) -> OKXApiResponse:
-        return await self._request("GET", "/api/v5/account/config")
+        resp = await self._request("GET", "/api/v5/account/config")
+        if resp.ok and (not resp.data or not str(resp.data[0].get("posMode", "") or "").strip()):
+            return _invalid_envelope(resp.http_status, "INVALID_ACCOUNT_CONFIG_DATA")
+        return resp
 
     async def set_leverage(
         self,
@@ -289,7 +310,10 @@ class OKXPrivateClient:
         }
         if pos_side:
             payload["posSide"] = str(pos_side)
-        return await self._request("POST", "/api/v5/account/set-leverage", body_dict=payload)
+        resp = await self._request("POST", "/api/v5/account/set-leverage", body_dict=payload)
+        if resp.ok and not resp.data:
+            return _invalid_envelope(resp.http_status, "EMPTY_SET_LEVERAGE_DATA")
+        return resp
 
     async def place_order(
         self,
@@ -314,7 +338,14 @@ class OKXPrivateClient:
             payload["px"] = str(px)
         if pos_side:
             payload["posSide"] = str(pos_side)
-        return await self._request("POST", "/api/v5/trade/order", body_dict=payload)
+        resp = await self._request("POST", "/api/v5/trade/order", body_dict=payload)
+        if resp.ok:
+            if not resp.data:
+                return _invalid_envelope(resp.http_status, "EMPTY_PLACE_ORDER_DATA")
+            row = resp.data[0]
+            if not str(row.get("ordId", "") or "").strip() and not str(row.get("clOrdId", "") or "").strip():
+                return _invalid_envelope(resp.http_status, "MISSING_ORDER_IDS_IN_RESPONSE")
+        return resp
 
     async def cancel_order(
         self,
@@ -327,7 +358,10 @@ class OKXPrivateClient:
             payload["clOrdId"] = str(cl_ord_id)
         if ord_id:
             payload["ordId"] = str(ord_id)
-        return await self._request("POST", "/api/v5/trade/cancel-order", body_dict=payload)
+        resp = await self._request("POST", "/api/v5/trade/cancel-order", body_dict=payload)
+        if resp.ok and not resp.data:
+            return _invalid_envelope(resp.http_status, "EMPTY_CANCEL_ORDER_DATA")
+        return resp
 
     async def get_order(
         self,
@@ -340,17 +374,72 @@ class OKXPrivateClient:
             params["clOrdId"] = str(cl_ord_id)
         if ord_id:
             params["ordId"] = str(ord_id)
-        return await self._request("GET", "/api/v5/trade/order", params=params)
+        resp = await self._request("GET", "/api/v5/trade/order", params=params)
+        if resp.ok:
+            if not resp.data or not str(resp.data[0].get("state", "") or "").strip():
+                return _invalid_envelope(resp.http_status, "INVALID_GET_ORDER_DATA")
+        return resp
 
     async def get_pending_orders(
         self,
         inst_type: str = "SWAP",
         inst_id: Optional[str] = None,
+        page_limit: int = 100,
     ) -> OKXApiResponse:
-        params: dict[str, Any] = {"instType": str(inst_type)}
-        if inst_id:
-            params["instId"] = str(inst_id)
-        return await self._request("GET", "/api/v5/trade/orders-pending", params=params)
+        limit_val = max(1, min(100, int(page_limit)))
+        all_rows: list[dict[str, Any]] = []
+        seen_ord_ids: set[str] = set()
+        after: Optional[str] = None
+        last_resp: Optional[OKXApiResponse] = None
+
+        while True:
+            params: dict[str, Any] = {"instType": str(inst_type), "limit": str(limit_val)}
+            if inst_id:
+                params["instId"] = str(inst_id)
+            if after:
+                params["after"] = after
+            resp = await self._request("GET", "/api/v5/trade/orders-pending", params=params)
+            last_resp = resp
+            if not resp.ok:
+                return OKXApiResponse(
+                    ok=False,
+                    code=resp.code,
+                    msg=resp.msg,
+                    s_code=resp.s_code,
+                    s_msg=resp.s_msg,
+                    data=[],
+                    transport_error=resp.transport_error,
+                    http_status=resp.http_status,
+                )
+            page_rows = resp.data
+            if not page_rows:
+                break
+            added = 0
+            last_ord_id = ""
+            for row in page_rows:
+                oid = str(row.get("ordId", "") or "").strip()
+                if oid:
+                    last_ord_id = oid
+                    if oid in seen_ord_ids:
+                        continue
+                    seen_ord_ids.add(oid)
+                all_rows.append(row)
+                added += 1
+            if len(page_rows) < limit_val or not last_ord_id or added == 0:
+                break
+            after = last_ord_id
+
+        assert last_resp is not None
+        return OKXApiResponse(
+            ok=True,
+            code=last_resp.code,
+            msg=last_resp.msg,
+            s_code=last_resp.s_code,
+            s_msg=last_resp.s_msg,
+            data=all_rows,
+            transport_error=False,
+            http_status=last_resp.http_status,
+        )
 
     async def get_positions(
         self,
@@ -360,4 +449,9 @@ class OKXPrivateClient:
         params: dict[str, Any] = {"instType": str(inst_type)}
         if inst_id:
             params["instId"] = str(inst_id)
-        return await self._request("GET", "/api/v5/account/positions", params=params)
+        resp = await self._request("GET", "/api/v5/account/positions", params=params)
+        if resp.ok:
+            for row in resp.data:
+                if not str(row.get("instId", "") or "").strip():
+                    return _invalid_envelope(resp.http_status, "INVALID_POSITIONS_DATA")
+        return resp

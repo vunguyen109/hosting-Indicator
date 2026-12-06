@@ -1,55 +1,50 @@
-# REPORT (Executor — Phase 2 Round 1)
+# REPORT (Executor — Phase 2 Round 2)
 
 ## Đã làm
-- **`[R1]` Cấu hình & Cách ly Credentials (`execution/models.py`, `execution/okx_private.py`)**:
-  - Thêm `reconcile_sec: int = 30` (`EXECUTION_RECONCILE_SEC`) và `okx_base_url: str = "https://www.okx.com"` (`EXECUTION_OKX_BASE_URL`) vào `ExecutionConfig`; không lưu secret trong config.
-  - Tạo `OKXCredentials` với `__repr__`/`__str__` che secret hoàn toàn và `from_env()` chỉ nạp `OKX_DEMO_API_KEY`, `OKX_DEMO_API_SECRET`, `OKX_DEMO_API_PASSPHRASE` khi `mode == ExecutionMode.TESTNET`.
-  - Giữ `LIVE` và `INVALID` fail-closed (`SHADOW_REJECTED` / `REJECTED_MODE_NOT_ENABLED`); từ chối intent `TESTNET` thiếu key với `REJECTED_PREFLIGHT` (`REJECTED_MISSING_CREDENTIALS`).
-- **`[R2]` Client OKX V5 Demo (`execution/okx_private.py`, `execution/__init__.py`)**:
-  - Bổ sung `format_okx_timestamp()`, `sign_okx_request()` (HMAC-SHA256 Base64, query string nằm trong `requestPath`, `POST` compact JSON), `OKXApiResponse`, và `OKXPrivateClient` ép cứng header `x-simulated-trading: 1` (khởi tạo với `simulated=False` raise `RuntimeError`), hỗ trợ 7 endpoint V5 Demo và DI `requester` cho unit test offline.
-  - Phân loại chuẩn `transport_error=True` cho timeout / `aiohttp.ClientError` / `OSError` / HTTP `>= 500` / `429` / payload không hợp lệ.
-- **`[R3]` SQLite `execution_orders`, Schema v2 & Commit-Before-Submit (`execution/store.py`, `execution/models.py`)**:
-  - Mở rộng `IntentStatus` (`SUBMITTING`, `OPEN_ORDER`, `PARTIALLY_FILLED`, `FILLED`, `ORDER_UNKNOWN`, `CANCEL_PENDING`, `REJECTED_PREFLIGHT`, `REJECTED_EXCHANGE`, `CLOSED_EXCHANGE`), cập nhật `SLOT_HOLDING_STATUSES`, thêm `make_client_order_id()` (`"ind" + sha256[:29]`).
-  - Migration SQLite lên `schema_version = '2'` bổ sung bảng `execution_orders` và index, bảo toàn nguyên vẹn dữ liệu Phase 1 và `signal_tracks`.
-  - Mở rộng `record_intent_with_slot_check()` hỗ trợ `reject_status` và ghi nguyên tử `SUBMITTING` + dòng `execution_orders` trong cùng transaction `BEGIN IMMEDIATE` trước khi gọi sàn; bổ sung `get_entry_order()`, `list_orders()`, `list_intents_by_statuses()`, `transition_intent_and_order()`, và cập nhật `get_pending_intent()` cho cả `SHADOW_PENDING`, `OPEN_ORDER`, `PARTIALLY_FILLED`.
-- **`[R4]` Vòng đời Đặt lệnh Entry `TESTNET` (`execution/manager.py`)**:
-  - Tự nhận diện `posMode` (`net_mode` vs `long_short_mode`), thiết lập `set_leverage(mgnMode="isolated", lever=5)` trước khi đặt lệnh (kèm cache và re-check stale signal), đặt `ordType="market"` cho `now` (kèm `get_order` ngay sau đặt) và `ordType="limit"` cho `wait_pullback`, chuyển `REJECTED_EXCHANGE` khi sàn từ chối hoặc `ORDER_UNKNOWN` (giữ slot) khi timeout/HTTP 5xx/`51016`.
-- **`[R5]` Hủy Hết hạn 5 Nến / `INVALIDATED` & Race Hủy-đụng-khớp (`execution/store.py`, `execution/manager.py`)**:
-  - `evaluate_closed_candle()` tăng đếm nến cho `OPEN_ORDER`/`PARTIALLY_FILLED` (`wait_pullback`) một cách idempotent và chuyển sang `CANCEL_PENDING`.
-  - `_process_single_cancellation_locked()` gọi `cancel_order` và luôn kiểm chứng lại `get_order` (kể cả khi gặp `51400`/`51401`/`51603`): chuyển `FILLED` (giữ slot) nếu `filled` hoặc `canceled` với `accFillSz > 0`, chỉ giải phóng slot (`CANCELLED_EXPIRED` / `CANCELLED_INVALIDATED`) khi `accFillSz == 0` hoặc `51603` kèm vị thế `0`.
-- **`[R6]` Đối soát Khởi động, Định kỳ & Drift Guard (`execution/manager.py`)**:
-  - `reconcile_on_startup()` + `reconcile_and_process_cancellations()` giải quyết `CANCEL_PENDING`, `SUBMITTING`, `ORDER_UNKNOWN`, `OPEN_ORDER`, `PARTIALLY_FILLED`, đồng bộ `FILLED -> CLOSED_EXCHANGE` khi vị thế về `0`, và khóa mở mới tài sản bị lệch vị thế/lệnh ngoại lai (`REJECTED_EXCHANGE_DRIFT`, tự mở lại khi hết lệch). Đảm bảo `on_shadow_track_closed` hoàn toàn là no-op ở `TESTNET`.
-- **`[R7]` Kill-Switch & Hook `engine.py` + Cô lập Sandbox Test**:
-  - `EXECUTION_KILL_SWITCH` chặn intent mới (`REJECTED_PREFLIGHT`, `REJECTED_KILL_SWITCH`) nhưng không chặn `CANCEL_PENDING` và đối soát.
-  - Thêm `_reconcile_execution_if_testnet()`, `_execution_reconcile_loop()` (chỉ bật ở `TESTNET`), gọi `reconcile_on_startup()` trong `run()` và `reconcile_and_process_cancellations()` trước khi flush batch ở `_flush_ready_execution_batches()`, cuối `_process_portfolio_close()`, và trong `finally` của `_finalize_late_yahoo_fetch()`.
-  - Cô lập `EXECUTION_MODE="OFF"` trong sandbox đầu file `test_engine.py` và tại `test_execution_phase1.py:test_r6_orchestrator_replay_cutoff_and_live_hook` để bộ test nền tảng không bị `.env` local ảnh hưởng.
+Khắc phục triệt để toàn bộ **1 Blocker và 8 Major** từ [handoff/AUDIT.md](file:///d:/project/hosting-Indicator/handoff/AUDIT.md) (Round 1):
+
+1. **Blocker (`[execution/okx_private.py]`)**:
+   - Ép `allow_redirects=False` trong `self._session.request(...)`, xử lý mọi HTTP `3xx` (`300 <= status < 400`) thành `transport_error=True`, và từ chối chạy real HTTP transport nếu `base_url` không phải `https://` (`HTTPS_REQUIRED`), loại bỏ hoàn toàn nguy cơ chuyển tiếp header `OK-ACCESS-*` sang origin khác.
+2. **Major 1 (`[execution/manager.py]`, `[R4/R6]`)**:
+   - Tách kết quả đối soát thành 3 trạng thái `_RECON_UPDATED`, `_RECON_VERIFIED`, `_RECON_UNVERIFIED`.
+   - `reconcile_on_startup()` và `reconcile_and_process_cancellations()` chỉ trả `reconciled=True` (và chỉ mở cổng `_startup_reconciled=True`) khi toàn bộ Step 1 (`CANCEL_PENDING`), Step 2 (`SUBMITTING`/`ORDER_UNKNOWN`/`OPEN_ORDER`/`PARTIALLY_FILLED`), và Step 3 (`get_positions` + `get_pending_orders`) đều được xác minh sạch.
+3. **Major 2 (`[execution/manager.py]`, `[R4]`)**:
+   - Thêm `_is_timeout_or_transport()` và `_is_ambiguous_place_error()` xử lý mã lỗi `50004` (ở cả `code` và `sCode`) thành kết quả chưa xác định (`ORDER_UNKNOWN` khi đặt lệnh, `_RECON_UNVERIFIED` khi tra cứu), giữ nguyên slot để đối soát lại bằng `cl_ord_id`.
+4. **Major 3 (`[execution/okx_private.py]`, `[R2/R4/R6]`)**:
+   - Kiểm tra chặt JSON envelope: yêu cầu `code` không rỗng; khi `code == "0"` bắt buộc `data` là `list` các `Mapping`.
+   - Kiểm tra hợp đồng tối thiểu cho từng endpoint (`get_account_config` đòi `posMode`, `place_order` đòi `ordId`/`clOrdId`, `get_order` đòi `state`, `set_leverage`/`cancel_order` đòi `data` không rỗng, `get_positions` đòi `instId`), trả `transport_error=True` nếu thiếu trường.
+5. **Major 4 (`[execution/manager.py]`, `[R4/R5/R6]`)**:
+   - Thay `_safe_decimal` trong `_extract_order_snapshot()` bằng `_parse_non_negative_decimal()` + kiểm tra `state` hợp lệ. Nếu `accFillSz` thiếu, rỗng, âm hoặc không parse được, trả `None` -> chuyển `ORDER_UNKNOWN` (market) hoặc giữ trạng thái `_RECON_UNVERIFIED` (cancel / reconcile), tuyệt đối không suy thành `0`.
+6. **Major 5 (`[execution/store.py]`, `[execution/manager.py]`, `[R5/R6]`)**:
+   - `close_shadow_intent()` giới hạn nghiêm ngặt trong `_SHADOW_SLOT_HOLDING_STATUSES` (`SHADOW_PENDING`, `SHADOW_APPROVED`).
+   - `evaluate_closed_candle()` và `get_pending_intent()` nhận `allowed_statuses` lọc theo mode (`SHADOW` chỉ chạm `SHADOW_*`; `TESTNET` chỉ chạm `OPEN_ORDER` / `PARTIALLY_FILLED`).
+7. **Major 6 (`[execution/manager.py]`, `[R6]`)**:
+   - Bộ phát hiện drift chỉ coi vị thế mở trên OKX là hợp lệ khi có order `TESTNET` đã có khối lượng khớp thực tế (`filled_sz > 0`, thuộc `FILLED`/`PARTIALLY_FILLED`/`CANCEL_PENDING`), khớp `instId`, chiều/`posSide`, `mgnMode` (`isolated`), và `abs(pos) <= matched_filled_sz`; lệnh `OPEN_ORDER` chưa khớp (`filled_sz=0`) không bao giờ che được vị thế ngoại lai cùng chiều.
+8. **Major 7 (`[execution/okx_private.py]`, `[R6]`)**:
+   - `get_pending_orders()` đọc hết mọi trang bằng cursor `after` (`limit=100`) và trả `ok=False` với `data=[]` nếu bất kỳ trang nào lỗi hoặc `transport_error`.
+9. **Major 8 (`[execution/models.py]`, `[R3]`)**:
+   - `make_client_order_id()` băm nguyên văn `f"{role}:{signal_key}"` (`"BTC:1h:1700003600:BUY"`, `"ENTRY"` -> `"indf1518046fd0842de421278829b626"`), vẫn giữ đối soát các lệnh cũ bằng `cl_ord_id` đã lưu trong `execution_orders`.
 
 ## Kiểm tra đồng bộ & hồi quy (Peer-Path Check)
-- Rà soát đồng bộ các nhánh xử lý `get_order` giữa 3 luồng (`_submit_testnet_entry_locked` cho lệnh `market`, `_process_single_cancellation_locked` cho `CANCEL_PENDING`, và `_sync_active_order_intent_locked` cho `SUBMITTING`/`ORDER_UNKNOWN`/`OPEN_ORDER`/`PARTIALLY_FILLED`): đều dùng `_extract_order_snapshot()`, `_find_matching_position_sz()`, và giữ slot khi `accFillSz > 0`.
-- Rà soát cả 3 luồng kích hoạt execution trong `engine.py`: `_flush_ready_execution_batches()` trước khi flush batch mới, cuối `_process_portfolio_close()`, và `finally` trong `_finalize_late_yahoo_fetch()` đều gọi `_reconcile_execution_if_testnet()`, trong khi `OFF`/`SHADOW` return ngay với chi phí bằng 0.
-- Pre-Audit Gate: `python -m pytest -q` pass `292/292`; `git diff --check` thoát mã `0`.
+- Kiểm tra đồng bộ cả 3 luồng đọc `get_order` (`_submit_testnet_entry_locked` cho `market`, `_process_single_cancellation_locked` cho `CANCEL_PENDING`, `_sync_active_order_intent_locked` cho `SUBMITTING`/`ORDER_UNKNOWN`/`OPEN_ORDER`/`PARTIALLY_FILLED`): đều dùng chung `_extract_order_snapshot()`, `_is_timeout_or_transport()` (kèm `50004`), và `_find_matching_position_sz(..., td_mode=order.td_mode)`.
+- Kiểm tra đồng bộ các luồng SQLite chia sẻ giữa `SHADOW` và `TESTNET` (`evaluate_closed_candle`, `get_pending_intent`, `close_shadow_intent`): tất cả đều tách rạch ròi tập trạng thái theo mode.
+- Pre-Audit Gate: `python -m pytest -q` pass `293/293`; `git diff --check` thoát mã `0`.
 
 ## File đã thay đổi
-- `execution/__init__.py`
 - `execution/models.py`
-- `execution/okx_private.py` *(mới)*
+- `execution/okx_private.py`
 - `execution/store.py`
 - `execution/manager.py`
-- `engine.py`
-- `test_engine.py`
-- `test_execution_phase1.py`
-- `test_execution_phase2.py` *(mới)*
+- `test_execution_phase2.py`
 - `handoff/REPORT.md`
-- `handoff/history/REPORT_phase2_r1.md` *(mới)*
+- `handoff/history/REPORT_phase2_r2.md` *(mới)*
 
 ## Cách kiểm tra / lệnh đã chạy và kết quả
-- `python -m pytest -v test_execution_phase1.py test_execution_phase2.py`: `34 passed in 16.20s` (27 tests Phase 1 + 7 tests Phase 2 offline/deterministic).
-- `python -m pytest -q`: `292 passed in 106.23s` (258 tests nền tảng + 27 Phase 1 + 7 Phase 2).
-- `git diff --check`: thoát mã `0` (không có trailing whitespace hay conflict marker).
+- `python -m pytest -q`: `293 passed in 94.55s` (258 nền tảng + 27 Phase 1 + 8 Phase 2).
+- `git diff --check`: thoát mã `0`.
 
 ## Chưa làm / hạn chế / chưa test
-- Chưa đặt 3 lệnh TP `reduceOnly`, DCA, hay Breakeven SL trên sàn OKX (thuộc Phase 3 ngoài phạm vi).
-- Kiểm thử thực hiện 100% offline qua `FakeOKXDemoExchange` để đảm bảo deterministic; chưa thực hiện smoke-test trực tiếp lên OKX Demo thật trong quá trình chạy `pytest`.
+- Không phát sinh ngoài phạm vi Non-Goals của `handoff/TASK.md`.
 
 ## Câu hỏi cho người giám sát
 - Không có.

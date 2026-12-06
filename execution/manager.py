@@ -10,7 +10,6 @@ from typing import Any, Callable, Mapping, Optional, Sequence
 
 from execution.models import (
     OKX_SWAP_SYMBOLS,
-    SLOT_HOLDING_STATUSES,
     ExecutionConfig,
     ExecutionIntent,
     ExecutionMode,
@@ -30,17 +29,58 @@ logger = logging.getLogger("IndicatorEngine.Execution.Manager")
 
 _OKX_SWAP_TO_ASSET: dict[str, str] = {inst_id: asset for asset, inst_id in OKX_SWAP_SYMBOLS.items()}
 
+_RECON_UPDATED = "UPDATED"
+_RECON_VERIFIED = "VERIFIED"
+_RECON_UNVERIFIED = "UNVERIFIED"
 
-def _safe_decimal(val: Any, default: Decimal = Decimal("0")) -> Decimal:
-    if val is None or val == "":
-        return default
+_TESTNET_SLOT_STATUSES: tuple[str, ...] = (
+    IntentStatus.SUBMITTING.value,
+    IntentStatus.OPEN_ORDER.value,
+    IntentStatus.PARTIALLY_FILLED.value,
+    IntentStatus.FILLED.value,
+    IntentStatus.ORDER_UNKNOWN.value,
+    IntentStatus.CANCEL_PENDING.value,
+)
+
+_SHADOW_CANDLE_STATUSES: tuple[str, ...] = (
+    IntentStatus.SHADOW_PENDING.value,
+    IntentStatus.SHADOW_APPROVED.value,
+)
+
+_TESTNET_CANDLE_STATUSES: tuple[str, ...] = (
+    IntentStatus.OPEN_ORDER.value,
+    IntentStatus.PARTIALLY_FILLED.value,
+)
+
+_VALID_OKX_ORDER_STATES = frozenset({
+    "live",
+    "partially_filled",
+    "filled",
+    "canceled",
+    "mmp_canceled",
+})
+
+
+def _parse_finite_decimal(val: Any) -> Optional[Decimal]:
+    if val is None or isinstance(val, bool):
+        return None
+    s = str(val).strip()
+    if not s:
+        return None
     try:
-        dec = Decimal(str(val).strip())
+        dec = Decimal(s)
         if not dec.is_finite():
-            return default
+            return None
         return dec
     except (InvalidOperation, ValueError, TypeError):
-        return default
+        return None
+
+
+def _parse_non_negative_decimal(val: Any) -> Optional[Decimal]:
+    dec = _parse_finite_decimal(val)
+    if dec is None or dec < Decimal("0"):
+        return None
+    return dec
 
 
 def _resolve_pos_side(pos_mode: Optional[str], direction: str) -> Optional[str]:
@@ -53,16 +93,35 @@ def _is_order_not_found(resp: OKXApiResponse) -> bool:
     return (not resp.transport_error) and (resp.code == "51603" or resp.s_code == "51603")
 
 
-def _extract_order_snapshot(row: Mapping[str, Any]) -> dict[str, Any]:
-    acc_fill = _safe_decimal(row.get("accFillSz"), Decimal("0"))
-    avg_raw = str(row.get("avgPx", "") or "").strip()
+def _is_timeout_or_transport(resp: OKXApiResponse) -> bool:
+    return resp.transport_error or resp.code == "50004" or resp.s_code == "50004"
+
+
+def _is_ambiguous_place_error(resp: OKXApiResponse) -> bool:
+    return _is_timeout_or_transport(resp) or resp.code == "51016" or resp.s_code == "51016"
+
+
+def _extract_order_snapshot(row: Mapping[str, Any]) -> Optional[dict[str, Any]]:
+    """
+    Strictly validate an OKX order payload. Returns None when state or accFillSz
+    is missing, malformed, or negative so callers never treat unverified data as zero-fill.
+    """
+    raw_state = str(row.get("state", "") or "").strip().lower()
+    if raw_state not in _VALID_OKX_ORDER_STATES:
+        return None
+    norm_state = "canceled" if raw_state == "mmp_canceled" else raw_state
+    acc_fill = _parse_non_negative_decimal(row.get("accFillSz"))
+    if acc_fill is None:
+        return None
+    avg_dec = _parse_non_negative_decimal(row.get("avgPx"))
+    avg_px = str(row.get("avgPx", "") or "").strip() if (avg_dec is not None and avg_dec > Decimal("0")) else None
     ord_id_raw = str(row.get("ordId", "") or "").strip()
     return {
         "ord_id": ord_id_raw or None,
-        "state": str(row.get("state", "") or "").strip().lower(),
+        "state": norm_state,
         "acc_fill_sz": acc_fill,
         "filled_sz_str": str(acc_fill),
-        "avg_px": avg_raw if avg_raw and _safe_decimal(avg_raw, Decimal("0")) > 0 else None,
+        "avg_px": avg_px,
     }
 
 
@@ -71,16 +130,21 @@ def _find_matching_position_sz(
     inst_id: str,
     side: str,
     pos_side: Optional[str],
+    td_mode: str = "isolated",
 ) -> Decimal:
-    """Return absolute open position size matching an order's instrument/direction on OKX."""
+    """Return absolute open position size matching an order's instrument, direction, and margin mode."""
     side_norm = str(side or "").strip().lower()
     exp_ps = str(pos_side or "").strip().lower() or None
+    exp_mgn = str(td_mode or "isolated").strip().lower()
     matched = Decimal("0")
     for row in positions:
         if str(row.get("instId", "") or "").strip() != inst_id:
             continue
-        pos_dec = _safe_decimal(row.get("pos"), Decimal("0"))
-        if abs(pos_dec) <= Decimal("0"):
+        pos_dec = _parse_finite_decimal(row.get("pos"))
+        if pos_dec is None or abs(pos_dec) <= Decimal("0"):
+            continue
+        row_mgn = str(row.get("mgnMode", "") or "").strip().lower()
+        if row_mgn != exp_mgn:
             continue
         row_ps = str(row.get("posSide", "") or "").strip().lower()
         if exp_ps in ("long", "short"):
@@ -206,8 +270,10 @@ class ExecutionManager:
             if not self._startup_reconciled:
                 ok_init = await self._startup_sync_locked(summary=summary)
                 summary["reconciled"] = ok_init
+                summary["halted_assets"] = sorted(self._reconcile_halted_assets)
                 return summary
-            await self._reconcile_exchange_locked(summary=summary)
+            sync_ok = await self._reconcile_exchange_locked(summary=summary)
+            summary["reconciled"] = bool(sync_ok)
             summary["halted_assets"] = sorted(self._reconcile_halted_assets)
             return summary
 
@@ -236,7 +302,7 @@ class ExecutionManager:
         sync_ok = await self._reconcile_exchange_locked(summary=summary)
         self._startup_reconciled = bool(sync_ok)
         if not sync_ok:
-            logger.warning("[Execution.TESTNET] Startup exchange position/pending sync incomplete; waiting for retry.")
+            logger.warning("[Execution.TESTNET] Startup exchange reconciliation incomplete; waiting for retry.")
         return self._startup_reconciled
 
     async def _reconcile_exchange_locked(self, summary: Optional[dict[str, Any]] = None) -> bool:
@@ -244,12 +310,16 @@ class ExecutionManager:
         if self.private_client is None or not self.private_client.has_credentials:
             return False
 
+        all_verified = True
+
         # Step 1: Process pending cancellations (never blocked by kill-switch)
         cancel_intents = self.store.list_intents_by_statuses((IntentStatus.CANCEL_PENDING.value,))
         for intent in cancel_intents:
-            if await self._process_single_cancellation_locked(intent):
-                if summary is not None:
-                    summary["cancellations_processed"] += 1
+            outcome = await self._process_single_cancellation_locked(intent)
+            if outcome == _RECON_UPDATED and summary is not None:
+                summary["cancellations_processed"] += 1
+            elif outcome == _RECON_UNVERIFIED:
+                all_verified = False
 
         # Step 2: Query exchange state for unresolved / working entry orders
         active_order_intents = self.store.list_intents_by_statuses(
@@ -261,9 +331,11 @@ class ExecutionManager:
             )
         )
         for intent in active_order_intents:
-            if await self._sync_active_order_intent_locked(intent):
-                if summary is not None:
-                    summary["orders_updated"] += 1
+            outcome = await self._sync_active_order_intent_locked(intent)
+            if outcome == _RECON_UPDATED and summary is not None:
+                summary["orders_updated"] += 1
+            elif outcome == _RECON_UNVERIFIED:
+                all_verified = False
 
         # Step 3: Reconcile FILLED positions + detect untracked exchange positions/orders
         pos_resp = await self.private_client.get_positions(inst_type="SWAP")
@@ -281,8 +353,15 @@ class ExecutionManager:
         for intent in self.store.list_intents_by_statuses((IntentStatus.FILLED.value,)):
             order = self.store.get_entry_order(intent.signal_key)
             if order is None:
+                all_verified = False
                 continue
-            pos_sz = _find_matching_position_sz(pos_resp.data, order.inst_id, order.side, order.pos_side)
+            pos_sz = _find_matching_position_sz(
+                pos_resp.data,
+                order.inst_id,
+                order.side,
+                order.pos_side,
+                td_mode=order.td_mode,
+            )
             still_pending = order.cl_ord_id in pending_cl_ids
             if pos_sz <= Decimal("0") and not still_pending:
                 self.store.transition_intent_and_order(
@@ -297,16 +376,30 @@ class ExecutionManager:
                 if summary is not None:
                     summary["closed_positions"] += 1
 
-        # Drift guard across all enabled execution assets
-        held_intents = self.store.list_intents_by_statuses(tuple(sorted(SLOT_HOLDING_STATUSES)))
+        # Drift guard across all enabled TESTNET assets
+        # Pending orders match strictly by tracked clOrdId; open exchange positions match strictly
+        # against orders with verified filled quantity (> 0), matching instId, direction, and mgnMode.
+        held_testnet = self.store.list_intents_by_statuses(_TESTNET_SLOT_STATUSES)
         tracked_cl_ids: set[str] = set()
-        tracked_by_inst: dict[str, list[tuple[str, Optional[str]]]] = {}
-        for h_intent in held_intents:
+        tracked_filled_by_inst: dict[str, list[tuple[str, Optional[str], str, Decimal]]] = {}
+        for h_intent in held_testnet:
             h_order = self.store.get_entry_order(h_intent.signal_key)
             if h_order is None:
                 continue
             tracked_cl_ids.add(h_order.cl_ord_id)
-            tracked_by_inst.setdefault(h_order.inst_id, []).append((h_order.side.lower(), h_order.pos_side))
+            filled_dec = _parse_non_negative_decimal(h_order.filled_sz)
+            if (
+                filled_dec is not None
+                and filled_dec > Decimal("0")
+                and h_intent.status in (
+                    IntentStatus.FILLED.value,
+                    IntentStatus.PARTIALLY_FILLED.value,
+                    IntentStatus.CANCEL_PENDING.value,
+                )
+            ):
+                tracked_filled_by_inst.setdefault(h_order.inst_id, []).append(
+                    (h_order.side.lower(), h_order.pos_side, h_order.td_mode.lower(), filled_dec)
+                )
 
         enabled_assets = {a for a in self.config.assets if a in OKX_SWAP_SYMBOLS}
         halted: set[str] = set()
@@ -316,22 +409,26 @@ class ExecutionManager:
             asset = _OKX_SWAP_TO_ASSET.get(inst_id)
             if asset is None or asset not in enabled_assets:
                 continue
-            pos_dec = _safe_decimal(p_row.get("pos"), Decimal("0"))
+            pos_dec = _parse_finite_decimal(p_row.get("pos"))
+            if pos_dec is None:
+                halted.add(asset)
+                all_verified = False
+                continue
             if abs(pos_dec) <= Decimal("0"):
                 continue
             row_ps = str(p_row.get("posSide", "") or "").strip().lower()
-            tracked_entries = tracked_by_inst.get(inst_id, [])
-            is_tracked = False
-            for t_side, t_pos_side in tracked_entries:
+            row_mgn = str(p_row.get("mgnMode", "") or "").strip().lower()
+            matched_filled_sz = Decimal("0")
+            for t_side, t_pos_side, t_mgn, t_filled in tracked_filled_by_inst.get(inst_id, []):
+                if row_mgn != t_mgn:
+                    continue
                 if t_pos_side in ("long", "short"):
                     if row_ps == t_pos_side:
-                        is_tracked = True
-                        break
+                        matched_filled_sz += t_filled
                 elif row_ps in ("", "net"):
                     if (t_side == "buy" and pos_dec > 0) or (t_side == "sell" and pos_dec < 0):
-                        is_tracked = True
-                        break
-            if not is_tracked:
+                        matched_filled_sz += t_filled
+            if matched_filled_sz <= Decimal("0") or abs(pos_dec) > matched_filled_sz:
                 halted.add(asset)
 
         for o_row in pend_resp.data:
@@ -350,13 +447,13 @@ class ExecutionManager:
         for a in sorted(cleared):
             logger.info(f"[Execution.TESTNET] Untracked exchange drift cleared for {a}; resuming entries.")
         self._reconcile_halted_assets = halted
-        return True
+        return all_verified
 
-    async def _process_single_cancellation_locked(self, intent: ExecutionIntent) -> bool:
+    async def _process_single_cancellation_locked(self, intent: ExecutionIntent) -> str:
         assert self.store is not None and self.private_client is not None
         order = self.store.get_entry_order(intent.signal_key)
         if order is None:
-            return False
+            return _RECON_UNVERIFIED
 
         now_ts = int(self._clock())
         target_reason = (
@@ -386,14 +483,20 @@ class ExecutionManager:
             cl_ord_id=order.cl_ord_id,
             ord_id=order.ord_id,
         )
-        if q_resp.transport_error:
-            return False
+        if _is_timeout_or_transport(q_resp):
+            return _RECON_UNVERIFIED
 
         if _is_order_not_found(q_resp):
             pos_resp = await self.private_client.get_positions(inst_type="SWAP", inst_id=order.inst_id)
             if not pos_resp.ok:
-                return False
-            pos_sz = _find_matching_position_sz(pos_resp.data, order.inst_id, order.side, order.pos_side)
+                return _RECON_UNVERIFIED
+            pos_sz = _find_matching_position_sz(
+                pos_resp.data,
+                order.inst_id,
+                order.side,
+                order.pos_side,
+                td_mode=order.td_mode,
+            )
             if pos_sz > Decimal("0"):
                 self.store.transition_intent_and_order(
                     signal_key=intent.signal_key,
@@ -410,7 +513,7 @@ class ExecutionManager:
                     },
                     allowed_from_statuses=(IntentStatus.CANCEL_PENDING.value,),
                 )
-                return True
+                return _RECON_UPDATED
             self.store.transition_intent_and_order(
                 signal_key=intent.signal_key,
                 new_status=target_status,
@@ -425,12 +528,15 @@ class ExecutionManager:
                 },
                 allowed_from_statuses=(IntentStatus.CANCEL_PENDING.value,),
             )
-            return True
+            return _RECON_UPDATED
 
         if not q_resp.ok or not q_resp.data:
-            return False
+            return _RECON_UNVERIFIED
 
         snap = _extract_order_snapshot(q_resp.data[0])
+        if snap is None:
+            return _RECON_UNVERIFIED
+
         state = snap["state"]
         acc_fill = snap["acc_fill_sz"]
         order_patch = {
@@ -453,7 +559,7 @@ class ExecutionManager:
                 order_updates=order_patch,
                 allowed_from_statuses=(IntentStatus.CANCEL_PENDING.value,),
             )
-            return True
+            return _RECON_UPDATED
 
         if state == "canceled":
             if acc_fill > Decimal("0"):
@@ -467,7 +573,7 @@ class ExecutionManager:
                     order_updates=order_patch,
                     allowed_from_statuses=(IntentStatus.CANCEL_PENDING.value,),
                 )
-                return True
+                return _RECON_UPDATED
             self.store.transition_intent_and_order(
                 signal_key=intent.signal_key,
                 new_status=target_status,
@@ -478,9 +584,9 @@ class ExecutionManager:
                 order_updates=order_patch,
                 allowed_from_statuses=(IntentStatus.CANCEL_PENDING.value,),
             )
-            return True
+            return _RECON_UPDATED
 
-        # Still live or partially_filled on exchange; keep CANCEL_PENDING for next retry
+        # Still live or partially_filled on exchange; update observed snapshot and keep CANCEL_PENDING
         self.store.transition_intent_and_order(
             signal_key=intent.signal_key,
             new_status=IntentStatus.CANCEL_PENDING.value,
@@ -490,13 +596,13 @@ class ExecutionManager:
             order_updates=order_patch,
             allowed_from_statuses=(IntentStatus.CANCEL_PENDING.value,),
         )
-        return False
+        return _RECON_VERIFIED if cancel_resp.ok else _RECON_UNVERIFIED
 
-    async def _sync_active_order_intent_locked(self, intent: ExecutionIntent) -> bool:
+    async def _sync_active_order_intent_locked(self, intent: ExecutionIntent) -> str:
         assert self.store is not None and self.private_client is not None
         order = self.store.get_entry_order(intent.signal_key)
         if order is None:
-            return False
+            return _RECON_UNVERIFIED
 
         now_ts = int(self._clock())
         q_resp = await self.private_client.get_order(
@@ -504,8 +610,8 @@ class ExecutionManager:
             cl_ord_id=order.cl_ord_id,
             ord_id=order.ord_id,
         )
-        if q_resp.transport_error:
-            return False
+        if _is_timeout_or_transport(q_resp):
+            return _RECON_UNVERIFIED
 
         if _is_order_not_found(q_resp):
             if intent.status in (IntentStatus.SUBMITTING.value, IntentStatus.ORDER_UNKNOWN.value):
@@ -523,12 +629,18 @@ class ExecutionManager:
                     },
                     allowed_from_statuses=(IntentStatus.SUBMITTING.value, IntentStatus.ORDER_UNKNOWN.value),
                 )
-                return True
+                return _RECON_UPDATED
 
             pos_resp = await self.private_client.get_positions(inst_type="SWAP", inst_id=order.inst_id)
             if not pos_resp.ok:
-                return False
-            pos_sz = _find_matching_position_sz(pos_resp.data, order.inst_id, order.side, order.pos_side)
+                return _RECON_UNVERIFIED
+            pos_sz = _find_matching_position_sz(
+                pos_resp.data,
+                order.inst_id,
+                order.side,
+                order.pos_side,
+                td_mode=order.td_mode,
+            )
             if pos_sz > Decimal("0"):
                 self.store.transition_intent_and_order(
                     signal_key=intent.signal_key,
@@ -551,12 +663,15 @@ class ExecutionManager:
                     order_updates={"exchange_state": "not_found"},
                     allowed_from_statuses=(IntentStatus.OPEN_ORDER.value, IntentStatus.PARTIALLY_FILLED.value),
                 )
-            return True
+            return _RECON_UPDATED
 
         if not q_resp.ok or not q_resp.data:
-            return False
+            return _RECON_UNVERIFIED
 
         snap = _extract_order_snapshot(q_resp.data[0])
+        if snap is None:
+            return _RECON_UNVERIFIED
+
         state = snap["state"]
         acc_fill = snap["acc_fill_sz"]
         order_patch = {
@@ -570,7 +685,7 @@ class ExecutionManager:
 
         if state == "live":
             if intent.status == IntentStatus.OPEN_ORDER.value and order.ord_id == order_patch["ord_id"]:
-                return False
+                return _RECON_VERIFIED
             self.store.transition_intent_and_order(
                 signal_key=intent.signal_key,
                 new_status=IntentStatus.OPEN_ORDER.value,
@@ -585,11 +700,11 @@ class ExecutionManager:
                     IntentStatus.OPEN_ORDER.value,
                 ),
             )
-            return True
+            return _RECON_UPDATED
 
         if state == "partially_filled":
             if intent.status == IntentStatus.PARTIALLY_FILLED.value and order.filled_sz == order_patch["filled_sz"]:
-                return False
+                return _RECON_VERIFIED
             self.store.transition_intent_and_order(
                 signal_key=intent.signal_key,
                 new_status=IntentStatus.PARTIALLY_FILLED.value,
@@ -605,7 +720,7 @@ class ExecutionManager:
                     IntentStatus.PARTIALLY_FILLED.value,
                 ),
             )
-            return True
+            return _RECON_UPDATED
 
         if state == "filled":
             self.store.transition_intent_and_order(
@@ -623,7 +738,7 @@ class ExecutionManager:
                     IntentStatus.PARTIALLY_FILLED.value,
                 ),
             )
-            return True
+            return _RECON_UPDATED
 
         if state == "canceled":
             if acc_fill > Decimal("0"):
@@ -642,7 +757,7 @@ class ExecutionManager:
                         IntentStatus.PARTIALLY_FILLED.value,
                     ),
                 )
-                return True
+                return _RECON_UPDATED
             self.store.transition_intent_and_order(
                 signal_key=intent.signal_key,
                 new_status=IntentStatus.CLOSED_EXCHANGE.value,
@@ -658,9 +773,9 @@ class ExecutionManager:
                     IntentStatus.PARTIALLY_FILLED.value,
                 ),
             )
-            return True
+            return _RECON_UPDATED
 
-        return False
+        return _RECON_UNVERIFIED
 
     async def process_signal_batch(self, requests: Sequence[SignalIntentRequest]) -> list[ExecutionIntent]:
         """Evaluate a batch of signals in deterministic candle/timeframe priority (4h before 1h)."""
@@ -886,7 +1001,6 @@ class ExecutionManager:
             )
             return intent
 
-        # --- TESTNET Entry Execution ---
         return await self._submit_testnet_entry_locked(
             request=request,
             plan=plan,
@@ -1010,7 +1124,7 @@ class ExecutionManager:
         )
         after_ts = int(self._clock())
 
-        if place_resp.transport_error or place_resp.s_code == "51016" or place_resp.code == "51016":
+        if _is_ambiguous_place_error(place_resp):
             err_code = place_resp.s_code or place_resp.code or "TRANSPORT"
             updated = self.store.transition_intent_and_order(
                 signal_key=signal_key,
@@ -1066,7 +1180,8 @@ class ExecutionManager:
             ord_id=ord_id_val,
         )
         q_ts = int(self._clock())
-        if q_resp.transport_error or not q_resp.ok or not q_resp.data:
+        snap = _extract_order_snapshot(q_resp.data[0]) if (q_resp.ok and q_resp.data) else None
+        if _is_timeout_or_transport(q_resp) or not q_resp.ok or snap is None:
             err_code = q_resp.s_code or q_resp.code or "QUERY_ERROR"
             updated = self.store.transition_intent_and_order(
                 signal_key=signal_key,
@@ -1084,7 +1199,6 @@ class ExecutionManager:
             )
             return updated or intent
 
-        snap = _extract_order_snapshot(q_resp.data[0])
         state = snap["state"]
         acc_fill = snap["acc_fill_sz"]
         order_patch = {
@@ -1135,26 +1249,36 @@ class ExecutionManager:
         candle_ohlc: Optional[tuple[float, float, float, float]] = None,
     ) -> list[ExecutionIntent]:
         """
-        Update active SHADOW/TESTNET intents on a closed candle:
-        - SHADOW_PENDING: 5-bar/configured expiry or INVALIDATED cancellation.
-        - SHADOW_APPROVED: step shadow X5DCASimulator position when `candle_ohlc` is provided.
-        - TESTNET OPEN_ORDER / PARTIALLY_FILLED (`wait_pullback`): advance expiry bars and mark CANCEL_PENDING.
+        Update active SHADOW/TESTNET intents on a closed candle (strictly mode-scoped):
+        - SHADOW: SHADOW_PENDING / SHADOW_APPROVED only.
+        - TESTNET: OPEN_ORDER / PARTIALLY_FILLED (`wait_pullback`) only.
         Kill-switch MUST NOT block pending order cancellations or open-position exits.
         """
         if not self.is_enabled or self.store is None:
             return []
-        if self.config.mode not in (ExecutionMode.SHADOW, ExecutionMode.TESTNET):
-            return []
-        is_shadow = self.config.mode == ExecutionMode.SHADOW
-        return self.store.evaluate_closed_candle(
-            asset=asset,
-            timeframe=timeframe,
-            candle_ts=int(candle_ts),
-            validity_status=latest_advice_validity_status,
-            now_ts=int(self._clock()),
-            candle_ohlc=candle_ohlc if is_shadow else None,
-            sim_cfg=self._sim_cfg if is_shadow else None,
-        )
+        if self.config.mode == ExecutionMode.SHADOW:
+            return self.store.evaluate_closed_candle(
+                asset=asset,
+                timeframe=timeframe,
+                candle_ts=int(candle_ts),
+                validity_status=latest_advice_validity_status,
+                now_ts=int(self._clock()),
+                candle_ohlc=candle_ohlc,
+                sim_cfg=self._sim_cfg,
+                allowed_statuses=_SHADOW_CANDLE_STATUSES,
+            )
+        if self.config.mode == ExecutionMode.TESTNET:
+            return self.store.evaluate_closed_candle(
+                asset=asset,
+                timeframe=timeframe,
+                candle_ts=int(candle_ts),
+                validity_status=latest_advice_validity_status,
+                now_ts=int(self._clock()),
+                candle_ohlc=None,
+                sim_cfg=None,
+                allowed_statuses=_TESTNET_CANDLE_STATUSES,
+            )
+        return []
 
     def on_shadow_track_closed(
         self,
@@ -1176,7 +1300,13 @@ class ExecutionManager:
     def get_pending_intent(self, asset: str, timeframe: str) -> Optional[ExecutionIntent]:
         if not self.is_enabled or self.store is None:
             return None
-        return self.store.get_pending_intent(asset, timeframe)
+        if self.config.mode == ExecutionMode.SHADOW:
+            allowed: Optional[tuple[str, ...]] = (IntentStatus.SHADOW_PENDING.value,)
+        elif self.config.mode == ExecutionMode.TESTNET:
+            allowed = _TESTNET_CANDLE_STATUSES
+        else:
+            return None
+        return self.store.get_pending_intent(asset, timeframe, allowed_statuses=allowed)
 
     def build_signal_key(self, asset: str, timeframe: str, signal_candle_ts: int, direction: str) -> str:
         return make_signal_key(asset, timeframe, signal_candle_ts, direction)

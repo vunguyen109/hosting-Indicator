@@ -20,6 +20,12 @@ from execution.models import (
 from execution.shadow import step_shadow_position
 
 
+_SHADOW_SLOT_HOLDING_STATUSES: tuple[str, ...] = (
+    IntentStatus.SHADOW_PENDING.value,
+    IntentStatus.SHADOW_APPROVED.value,
+)
+
+
 def _row_to_intent(row: sqlite3.Row) -> ExecutionIntent:
     raw_plan = row["order_plan_json"]
     plan_obj: Optional[dict[str, Any]] = None
@@ -253,16 +259,27 @@ class ExecutionStore:
             finally:
                 conn.close()
 
-    def get_pending_intent(self, asset: str, timeframe: str) -> Optional[ExecutionIntent]:
-        """Return active pending wait_pullback intent for (asset, timeframe) across SHADOW/TESTNET."""
+    def get_pending_intent(
+        self,
+        asset: str,
+        timeframe: str,
+        allowed_statuses: Optional[Sequence[str]] = None,
+    ) -> Optional[ExecutionIntent]:
+        """Return active pending wait_pullback intent for (asset, timeframe), optionally mode-filtered."""
         self.ensure_initialized()
         asset_norm = str(asset).strip().upper()
         tf_norm = str(timeframe).strip().lower()
         pending_statuses = (
-            IntentStatus.SHADOW_PENDING.value,
-            IntentStatus.OPEN_ORDER.value,
-            IntentStatus.PARTIALLY_FILLED.value,
+            tuple(str(s) for s in allowed_statuses if str(s))
+            if allowed_statuses is not None
+            else (
+                IntentStatus.SHADOW_PENDING.value,
+                IntentStatus.OPEN_ORDER.value,
+                IntentStatus.PARTIALLY_FILLED.value,
+            )
         )
+        if not pending_statuses:
+            return None
         placeholders = ",".join("?" for _ in pending_statuses)
         with self._lock:
             conn = self._connect()
@@ -656,12 +673,12 @@ class ExecutionStore:
         now_ts: int,
         candle_ohlc: Optional[tuple[float, float, float, float]] = None,
         sim_cfg: Any = None,
+        allowed_statuses: Optional[Sequence[str]] = None,
     ) -> list[ExecutionIntent]:
         """
-        Advance active SHADOW intents on a closed candle:
-        - SHADOW_PENDING: increment wait bars and cancel on INVALIDATED or bar expiry.
-        - SHADOW_APPROVED (`now`): when `candle_ohlc` is provided, step self-contained X5DCASimulator
-          shadow position so closes release the slot even without a corresponding paper track.
+        Advance active SHADOW/TESTNET intents on a closed candle:
+        - SHADOW_PENDING / OPEN_ORDER / PARTIALLY_FILLED: increment wait bars and cancel/request cancel.
+        - SHADOW_APPROVED (`now`): when `candle_ohlc` is provided, step self-contained X5DCASimulator.
         Idempotent for repeated calls at the same `candle_ts`.
         """
         self.ensure_initialized()
@@ -670,7 +687,13 @@ class ExecutionStore:
         c_ts = int(candle_ts)
         ts_int = int(now_ts)
         is_invalidated = str(validity_status or "").strip().upper() == "INVALIDATED"
-        holders_tuple = tuple(sorted(SLOT_HOLDING_STATUSES))
+        holders_tuple = (
+            tuple(str(s) for s in allowed_statuses if str(s))
+            if allowed_statuses is not None
+            else tuple(sorted(SLOT_HOLDING_STATUSES))
+        )
+        if not holders_tuple:
+            return []
         placeholders = ",".join("?" for _ in holders_tuple)
 
         updated_intents: list[ExecutionIntent] = []
@@ -814,10 +837,10 @@ class ExecutionStore:
         reason: str,
         now_ts: int,
     ) -> Optional[ExecutionIntent]:
-        """SHADOW-only helper to release a holding slot when the paper track finishes."""
+        """SHADOW-only helper to release a SHADOW slot (never touches TESTNET/LIVE intents)."""
         self.ensure_initialized()
-        holders_tuple = tuple(sorted(SLOT_HOLDING_STATUSES))
-        placeholders = ",".join("?" for _ in holders_tuple)
+        shadow_tuple = _SHADOW_SLOT_HOLDING_STATUSES
+        placeholders = ",".join("?" for _ in shadow_tuple)
         ts_int = int(now_ts)
         with self._lock:
             conn = self._connect()
@@ -825,7 +848,7 @@ class ExecutionStore:
                 conn.execute("BEGIN IMMEDIATE;")
                 row = conn.execute(
                     f"SELECT * FROM execution_intents WHERE signal_key = ? AND status IN ({placeholders});",
-                    (signal_key, *holders_tuple),
+                    (signal_key, *shadow_tuple),
                 ).fetchone()
                 if row is None:
                     conn.execute("COMMIT;")
@@ -833,12 +856,12 @@ class ExecutionStore:
 
                 intent_id = int(row["id"])
                 conn.execute(
-                    """
+                    f"""
                     UPDATE execution_intents
                     SET status = ?, reason_code = ?, updated_at_ts = ?
-                    WHERE id = ?;
+                    WHERE id = ? AND status IN ({placeholders});
                     """,
-                    (IntentStatus.SHADOW_CLOSED.value, reason, ts_int, intent_id),
+                    (IntentStatus.SHADOW_CLOSED.value, reason, ts_int, intent_id, *shadow_tuple),
                 )
                 conn.execute(
                     """

@@ -94,8 +94,7 @@ def make_signal_key(asset: str, timeframe: str, signal_candle_ts: int, direction
 
 def make_client_order_id(signal_key: str, role: str = "ENTRY") -> str:
     """Build a deterministic OKX-compliant clOrdId (<= 32 alphanumeric lowercase chars)."""
-    role_norm = str(role or "ENTRY").strip().lower()
-    digest = hashlib.sha256(f"{role_norm}:{signal_key}".encode("utf-8")).hexdigest()[:29]
+    digest = hashlib.sha256(f"{role}:{signal_key}".encode("utf-8")).hexdigest()[:29]
     return f"ind{digest}"
 
 
