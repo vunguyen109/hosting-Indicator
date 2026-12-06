@@ -1,87 +1,75 @@
-# TASK — Phase 2: Execution Gateway TESTNET (OKX V5 Demo Entry & Expiry Lifecycle)
+# TASK — Phase 3: Execution Gateway TESTNET (Vòng đời Vị thế X5-DCA · 3 TP, DCA có trần & Breakeven SL)
 
 ## Mục tiêu & Phạm vi (1 Gói Độc lập)
-- Nâng cấp tầng `execution/` từ Phase 1 (`OFF -> SHADOW`) sang **Phase 2 (`TESTNET`)**: ký xác thực OKX V5 Demo (`x-simulated-trading: 1`), tự động nhận diện `posMode`, thiết lập `ISOLATED` + đòn bẩy `5x`, đặt lệnh Entry thực tế (`market` cho `now`, `limit` cho `wait_pullback`) với Commit-Before-Submit và `clOrdId` xác định, hủy phần lệnh Limit chưa khớp khi hết 5 nến đóng hoặc `INVALIDATED`, xử lý timeout `ORDER_UNKNOWN`, race hủy-đụng-khớp và đồng bộ trạng thái khi khởi động / định kỳ.
-- Bảo toàn 100% hành vi hiện tại của `OFF` (mặc định), `SHADOW`, toàn bộ bộ kiểm thử nền tảng (`258` tests) và Phase 1 (`26` tests + thu hẹp `TESTNET` khỏi `test_r1_testnet_and_live_fail_closed_in_phase1`).
+- Nâng cấp tầng `execution/` trên OKX V5 Demo (`EXECUTION_MODE=TESTNET`) từ quản lý Entry đơn thuần (Phase 2) sang quản trị **đầy đủ vòng đời vị thế X5-DCA** ngay sau khi Entry khớp (`FILLED`):
+  1. Tự động đặt 3 lệnh TP Limit `reduceOnly=True` (`40% / 35% / 25%`, fallback `3 -> 2 -> 1` chân nếu partial fill nhỏ) theo **`avgPx` và `pos` thực tế trên sàn OKX**.
+  2. Thực thi **DCA tự động có trần** (`EXECUTION_MAX_DCA_PER_POSITION=2`, tối đa 1 lần/nến, hysteresis reset, kiểm tra số dư `USDT`, kiểm tra lại `TP1` trước khi gửi DCA) và tự động hủy bộ TP cũ để đặt lại bộ 3 TP thế hệ mới (`G{k}`).
+  3. **Khóa DCA vĩnh viễn** từ lần khớp `TP1` đầu tiên (`accFillSz > 0`) và đặt lệnh **Conditional Stop Market `reduceOnly=True` (`BE_SL`)** tại điểm hòa vốn `avgPx` với `EXECUTION_SL_TRIGGER_PX_TYPE="mark"` (kèm `BE_SL_EMERGENCY` Market `reduceOnly` nếu giá đã xuyên qua breakeven).
+  4. Dọn sạch toàn bộ lệnh con còn mở (`TP*`, `DCA_*`, `BE_SL` algo) trước khi chuyển `FILLED -> CLOSED_EXCHANGE` và giải phóng slot, kèm Drift Guard nhận diện algo orders.
+- Bảo toàn 100% hành vi hiện tại của `OFF`, `SHADOW`, và toàn bộ `295` tests hiện có (`258` nền tảng + `27` Phase 1 + `10` Phase 2).
 
 ---
 
 ## Bất biến Kiến trúc (Invariants — Bắt buộc tuân thủ)
-1. **Zero-Impact `OFF` & Backward-Compatible `SHADOW`**: `EXECUTION_MODE=OFF` giữ nguyên hành vi zero-DB/zero-HTTP; `SHADOW` giữ nguyên 100% luồng và kế toán shadow của Phase 1; toàn bộ `258` test nền tảng và các test `SHADOW`/`OFF` Phase 1 phải pass 100%.
-2. **Fail-Closed `LIVE` & `INVALID`**: `EXECUTION_MODE=LIVE` và mọi giá trị mode không hợp lệ trong Phase 2 bắt buộc tiếp tục fail-closed (`SHADOW_REJECTED` với `reason_code="REJECTED_MODE_NOT_ENABLED"`), tuyệt đối không khởi tạo/gọi private client ở chế độ Live.
-3. **Cách ly tuyệt đối Demo Credentials & Header Simulated**: Chế độ `TESTNET` **CHỈ** đọc `OKX_DEMO_API_KEY`, `OKX_DEMO_API_SECRET`, `OKX_DEMO_API_PASSPHRASE` (tuyệt đối không đọc `OKX_API_*` hay `OKX_LIVE_*`), **BẮT BUỘC** ép header `x-simulated-trading: 1` trên mọi private HTTP request (từ chối chạy nếu `simulated=False`), và **TUYỆT ĐỐI KHÔNG** in, log, `__repr__`, hay serialize bất kỳ secret/passphrase/signature nào vào log hoặc SQLite.
-4. **Commit-Before-Submit & Deterministic `clOrdId`**: Mọi lệnh đặt ra sàn phải dùng `clOrdId` xác định theo `signal_key` (`<= 32` ký tự chữ-số thường `a-z0-9`) và phải ghi nguyên tử `SUBMITTING` + dòng `execution_orders` trong SQLite (`BEGIN IMMEDIATE`) **trước khi** gửi HTTP `POST /api/v5/trade/order`, đảm bảo crash/timeout/restart không bao giờ mở trùng lệnh.
-5. **Fail-Safe Slot Preservation**: Các trạng thái `SUBMITTING`, `ORDER_UNKNOWN`, `CANCEL_PENDING`, `OPEN_ORDER`, `PARTIALLY_FILLED`, `FILLED` (cùng `SHADOW_PENDING`, `SHADOW_APPROVED`) đều giữ slot; trong `TESTNET`, slot **KHÔNG BAO GIỜ** được giải phóng bởi `on_shadow_track_closed` hay lỗi mạng tạm thời — chỉ giải phóng khi có trạng thái kết thúc đã xác nhận từ sàn (`REJECTED_EXCHANGE`, `CANCELLED_EXPIRED`/`CANCELLED_INVALIDATED` với `accFillSz == 0`, hoặc `CLOSED_EXCHANGE`).
-6. **An toàn Race Hủy-đụng-khớp & Partial Fill**: Khi hủy lệnh `OPEN_ORDER` / `PARTIALLY_FILLED`, **BẮT BUỘC** tra cứu lại `GET /api/v5/trade/order` sau `cancel-order`; nếu `state == "filled"` hoặc (`state == "canceled"` và `accFillSz > 0`) thì **CHUYỂN SANG `FILLED` và GIỮ NGUYÊN SLOT** (không giải phóng slot).
+1. **Zero-Impact `OFF`, Backward-Compatible `SHADOW`, Fail-Closed `LIVE`**: `OFF` và `SHADOW` giữ nguyên 100% hành vi; `LIVE` và mọi giá trị mode lạ vẫn fail-closed (`SHADOW_REJECTED` / `REJECTED_MODE_NOT_ENABLED`). Không chỉnh sửa toán học `x5dca_simulation.py`, không chạm `signal_tracks` / `tracker_meta`, không thay đổi format Discord.
+2. **Cách ly Demo Credentials & Bảo mật Truyền tải**: Mọi API mới (Algo + Balance) đi qua `OKXPrivateClient._request()` duy nhất (`x-simulated-trading: 1`, `allow_redirects=False`, yêu cầu `HTTPS`, kiểm tra envelope chặt, lọc `redact_okx_secrets` toàn bộ secret/chữ ký phản chiếu).
+3. **Độ chính xác `Decimal` tuyệt đối**: Toàn bộ tính toán hợp đồng TP `reduceOnly`, DCA, và làm tròn giá theo `tick_sz`/`lot_sz` dùng `decimal.Decimal` (zero unallocated dust).
+4. **Commit-Before-Submit & Deterministic Client IDs**: Mọi lệnh con (`TP1_G*`, `TP2_G*`, `TP3_G*`, `DCA_*`, `BE_SL`, `BE_SL_EMERGENCY`) đều dùng `cl_ord_id` / `algo_cl_ord_id = make_client_order_id(signal_key, role)` (`<= 32` ký tự `a-z0-9`) và phải lưu vào `execution_orders` trong SQLite trước khi gửi HTTP ra sàn.
+5. **Khóa DCA Một Chiều & Chống Race TP1-vs-DCA**: Khi `TP1` đã có `accFillSz > 0`, `dca_locked=True` là vĩnh viễn (không bao giờ mở lại). Trước khi gửi bất kỳ lệnh `DCA_*` nào bắt buộc query lại `TP1` trên OKX.
+6. **Dọn sạch Lệnh con trước khi Nhả Slot**: Không được chuyển `FILLED -> CLOSED_EXCHANGE` hay giải phóng slot chừng nào vẫn còn lệnh TP thường hoặc lệnh `BE_SL` algo đang `live`/`unknown`/`cancelling` trên sàn.
+7. **Kill-Switch Chính xác**: `EXECUTION_KILL_SWITCH=True` chặn mọi Entry mới **và chặn mọi DCA mới**, nhưng **TUYỆT ĐỐI KHÔNG CHẶN** đặt/quản lý TP `reduceOnly`, đặt `BE_SL`, `BE_SL_EMERGENCY`, hủy Entry quá hạn, hoặc dọn lệnh con khi đóng vị thế.
 
 ---
 
 ## Yêu cầu chi tiết (Đánh mã R1, R2, ... để Auditor trích dẫn)
-- **`[R1]` Cấu hình & Cách ly Credentials (`execution/models.py` + `execution/okx_private.py`)**:
-  - `ExecutionConfig`: thêm `reconcile_sec: int = 30` (đọc `EXECUTION_RECONCILE_SEC`, tối thiểu `1`) và `okx_base_url: str = "https://www.okx.com"` (đọc `EXECUTION_OKX_BASE_URL`, chuẩn hóa bỏ `/` cuối); **không** lưu API secret/passphrase trong `ExecutionConfig`.
-  - `OKXCredentials.from_env(mode, env)`: chỉ nạp khi `mode == ExecutionMode.TESTNET`, chỉ đọc `OKX_DEMO_API_KEY`, `OKX_DEMO_API_SECRET`, `OKX_DEMO_API_PASSPHRASE` (nếu thiếu một trong ba hoặc rỗng trả `None`). Override `__repr__` / `__str__` để che hoàn toàn secret.
-  - `LIVE` và `INVALID` tiếp tục fail-closed (`SHADOW_REJECTED` / `REJECTED_MODE_NOT_ENABLED`). Nếu `TESTNET` thiếu credentials -> từ chối intent mới với `REJECTED_PREFLIGHT` (`reason_code="REJECTED_MISSING_CREDENTIALS"`).
+- **`[R1]` Cấu hình Phase 3 & Mở rộng Client OKX V5 Demo (`execution/models.py` + `execution/okx_private.py`)**:
+  - `ExecutionConfig`: thêm `max_dca_per_position: int = 2` (`EXECUTION_MAX_DCA_PER_POSITION`, `>= 0`) và `sl_trigger_px_type: str = "mark"` (`EXECUTION_SL_TRIGGER_PX_TYPE`, hợp lệ `{"mark", "last", "index"}`). `ExecutionIntent` thêm `position_state: Optional[dict[str, Any]] = None`.
+  - `OKXPrivateClient`: tổng quát `_request()` hỗ trợ body JSON dạng `dict` và `list[dict]`; thêm `reduce_only: bool = False` vào `place_order`; thêm 5 phương thức mới (`place_algo_order`, `cancel_algo_orders` chia chunk tối đa 10 phần tử/lần, `get_algo_order`, `get_pending_algo_orders` phân trang cursor `after` bằng `algoId`, `get_balance`), áp dụng strict envelope validation và `redact_okx_secrets`.
 
-- **`[R2]` OKX V5 Demo Private REST Client (`execution/okx_private.py`)**:
-  - Hàm `format_okx_timestamp(ts_sec)` xuất chuẩn UTC ISO-8601 millisecond (`YYYY-MM-DDTHH:MM:SS.mmmZ`) và `sign_okx_request(timestamp, method, request_path, body, api_secret)` tính `Base64(HMAC-SHA256(secret, timestamp + METHOD + requestPath + body))` (`requestPath` bao gồm query string đã encode khi có `params`, `POST` dùng compact JSON `separators=(",", ":")`, `sort_keys=True`).
-  - `OKXPrivateClient`: từ chối khởi tạo (`RuntimeError`) nếu `simulated=False`; bắt buộc đính kèm `OK-ACCESS-KEY`, `OK-ACCESS-SIGN`, `OK-ACCESS-TIMESTAMP`, `OK-ACCESS-PASSPHRASE`, `Content-Type: application/json`, `x-simulated-trading: 1`. Hỗ trợ DI `requester` bất đồng bộ để chạy 100% unit/integration test offline deterministic.
-  - Phân loại lỗi chuẩn: timeout (`asyncio.TimeoutError`/`TimeoutError`), lỗi kết nối (`aiohttp.ClientError`/`OSError`), HTTP `>= 500` hoặc `429` hoặc payload JSON không hợp lệ -> `OKXApiResponse(ok=False, ..., transport_error=True)`. Hỗ trợ đầy đủ 7 API: `get_account_config`, `set_leverage`, `place_order`, `cancel_order`, `get_order`, `get_pending_orders`, `get_positions`.
+- **`[R2]` Migration SQLite `schema_version = '3'` & Quản lý Lệnh con (`execution/store.py`)**:
+  - Nâng cấp an toàn từ v2 lên `'3'`: thêm cột `position_state_json TEXT` trên `execution_intents`, giữ nguyên toàn bộ dữ liệu Phase 1 & Phase 2 và bảng `signal_tracks`.
+  - Bổ sung `upsert_child_order()` (idempotent theo `cl_ord_id` trong `BEGIN IMMEDIATE`), `update_order_by_cl_ord_id()`, `get_order_by_role()`, `get_order_by_cl_ord_id()`, `update_position_state()`, và ghi nhận `pending_dca_candle` vào `evaluate_closed_candle()` chỉ khi `FILLED` nằm trong `allowed_statuses` (`TESTNET` khi có `candle_ohlc`).
 
-- **`[R3]` SQLite `execution_orders`, Schema v2 & Commit-Before-Submit (`execution/store.py`)**:
-  - Migration an toàn từ `schema_version = 1` lên `'2'`: tạo bảng `execution_orders` (`id`, `intent_id`, `signal_key`, `role`, `inst_id`, `cl_ord_id UNIQUE`, `ord_id`, `side`, `pos_side`, `ord_type`, `td_mode`, `px`, `sz`, `filled_sz`, `avg_px`, `exchange_state`, `last_error_code`, `last_error_msg`, `created_at_ts`, `updated_at_ts`) cùng các index cần thiết mà không mất dữ liệu Phase 1 hay chạm bảng `signal_tracks`.
-  - Bổ sung `IntentStatus` (`SUBMITTING`, `OPEN_ORDER`, `PARTIALLY_FILLED`, `FILLED`, `ORDER_UNKNOWN`, `CANCEL_PENDING`, `REJECTED_PREFLIGHT`, `REJECTED_EXCHANGE`, `CLOSED_EXCHANGE`) và cập nhật `SLOT_HOLDING_STATUSES`.
-  - Thêm `make_client_order_id(signal_key, role="ENTRY")` -> `"ind" + sha256(f"{role}:{signal_key}")[:29]`.
-  - `record_intent_with_slot_check()` hỗ trợ `reject_status` (`REJECTED_PREFLIGHT` cho `TESTNET`) và `initial_order`: chỉ khi qua được slot lock nguyên tử (`BEGIN IMMEDIATE`) mới ghi `SUBMITTING` + chèn dòng `execution_orders`; nếu trùng tài sản hoặc đủ slot thì ghi từ chối và không tạo `execution_orders`.
-  - Bổ sung `get_entry_order`, `list_orders`, `list_intents_by_statuses`, cập nhật `get_pending_intent` trả intent `wait_pullback` đang chờ (`SHADOW_PENDING`, `OPEN_ORDER`, `PARTIALLY_FILLED`), và helper nguyên tử `transition_intent_and_order`.
+- **`[R3]` Sizing `Decimal` cho TP Ladder động & DCA (`execution/sizing.py`)**:
+  - Thêm `build_tp_ladder_for_position(...) -> list[tuple[str, Decimal, Decimal]]`: tính giá TP từ `avg_entry_px` thực tế, chia `40%/35%/25%` theo `position_contracts` (tự động fallback về 2 chân `(TP1, TP3)` hoặc 1 chân `(TP1)` nếu vị thế khớp một phần quá nhỏ không chia đủ 3 chân `>= min_sz`, đảm bảo tổng luôn bằng `position_contracts` và không sót dust).
+  - Thêm `compute_dca_order_qty(...) -> Optional[Decimal]`: tính số hợp đồng DCA (`initial_notional * dca_notional_pct / (trigger_price * ct_val)`), làm tròn xuống `lot_sz` và kiểm tra `>= min_sz`.
 
-- **`[R4]` Vòng đời Đặt lệnh Entry `TESTNET` (`execution/manager.py`)**:
-  - Chặn đặt lệnh mới nếu chưa chạy `reconcile_on_startup()` thành công (`REJECTED_PREFLIGHT`, `REJECTED_RECONCILE_REQUIRED`) hoặc asset đang bị khóa do sai lệch sàn (`REJECTED_EXCHANGE_DRIFT`).
-  - Tự động đọc `posMode` từ `GET /api/v5/account/config`: `net_mode` (`pos_side=None`) vs `long_short_mode` (`"long"` cho `BUY`, `"short"` cho `SELL`).
-  - Gọi `set_leverage(inst_id, str(plan.leverage), mgn_mode="isolated", pos_side=...)` trước khi đặt lệnh lần đầu (có cache trong RAM và reset khi reconcile startup); nếu thất bại -> ghi `REJECTED_EXCHANGE` (`REJECTED_SET_LEVERAGE_FAILED`). Re-check stale signal ngay sau `set_leverage`.
-  - Commit `SUBMITTING` + `execution_orders` rồi gọi `place_order`:
-    - `entry_type="now"` -> `ordType="market"`, `tdMode="isolated"`, `sz=str(plan.entry_contracts)`, sau đó gọi ngay `get_order` để cập nhật `FILLED` / `PARTIALLY_FILLED` / `OPEN_ORDER` / `REJECTED_EXCHANGE` (nếu `canceled` với `accFillSz == 0`) / `ORDER_UNKNOWN` (nếu query lỗi transport).
-    - `entry_type="wait_pullback"` -> `ordType="limit"`, `px=str(plan.entry_price)` -> chuyển `OPEN_ORDER` (`exchange_state="live"`).
-    - `transport_error=True` hoặc `s_code == "51016"` -> chuyển `ORDER_UNKNOWN` (giữ slot); lỗi sàn xác định khác -> `REJECTED_EXCHANGE` (giải phóng slot).
+- **`[R4]` Đặt & Tự phục hồi 3 Lệnh TP `reduceOnly` (`execution/position_manager.py`)**:
+  - Ngay khi vị thế xác nhận `FILLED` (`pos > 0`), lấy `avgPx` và `pos` thực tế trên sàn OKX, Commit-Before-Submit & đặt 3 lệnh TP `limit` với `reduceOnly=True` cho thế hệ hiện tại (`TP{1..3}_G{gen}`) trên đủ 6 mã OKX SWAP (`BTC`, `ETH`, `XAU`, `XAG`, `WTI`, `BRENT`).
+  - Tự phục hồi khi mất mạng/timeout giữa chừng ở một chân TP: chu kỳ reconcile kế tiếp đồng bộ và đặt bù phần còn thiếu mà không trùng lệnh nhờ `clOrdId` xác định; khi nâng thế hệ `G{k}` sau DCA, hủy hết TP thế hệ cũ trước khi đặt thế hệ mới.
 
-- **`[R5]` Hủy Hết hạn 5 Nến / `INVALIDATED` & Xử lý Race (`execution/store.py` + `execution/manager.py`)**:
-  - Trong `evaluate_closed_candle()`, các intent `wait_pullback` ở `OPEN_ORDER` hoặc `PARTIALLY_FILLED` chống đếm trùng cùng `candle_ts` bằng `last_evaluated_candle_ts`; khi `validity_status == "INVALIDATED"` hoặc `pending_bars_elapsed + 1 >= pending_bar_limit` -> chuyển sang `CANCEL_PENDING` với `reason_code` tương ứng (`CANCELLED_INVALIDATED` / `CANCELLED_EXPIRED`) trong SQLite.
-  - `reconcile_and_process_cancellations()` xử lý các intent `CANCEL_PENDING`: gọi `cancel_order`, sau đó **luôn** gọi `get_order` (kể cả khi gặp `51400`/`51401`/`51603` hoặc lỗi cancel):
-    - `state == "filled"` -> `FILLED` (`FILLED_BEFORE_CANCEL`, giữ slot).
-    - `state == "canceled"` và `accFillSz > 0` -> `FILLED` (`PARTIALLY_FILLED_REMAINDER_CANCELLED`, giữ slot).
-    - `state == "canceled"` và `accFillSz == 0` -> chốt `CANCELLED_INVALIDATED` hoặc `CANCELLED_EXPIRED` (giải phóng slot).
-    - `51603` -> kiểm tra `get_positions`: nếu có vị thế mở -> `FILLED`, nếu vị thế `0` -> chốt lý do hủy và giải phóng slot.
-    - Còn `live` / `partially_filled` hoặc lỗi transport -> giữ nguyên `CANCEL_PENDING` để retry ở chu kỳ sau.
+- **`[R5]` Khớp TP1 → Khóa DCA Vĩnh viễn & Đặt Breakeven SL trên sàn (`execution/position_manager.py`)**:
+  - Ngay khi phát hiện bất kỳ lệnh `TP1_G*` nào có `accFillSz > 0` (khớp một phần hoặc khớp hết), ghi ngay `dca_locked = True` (không bao giờ đảo ngược) và khóa `be_sl_price = round_to_tick(pre_tp1_avg_px, tick_sz)`.
+  - Đặt lệnh Conditional Stop Market `reduceOnly=True` (`BE_SL`, `slOrdPx="-1"`, `slTriggerPxType=config.sl_trigger_px_type`) trực tiếp trên OKX cho toàn bộ `pos` còn lại (không bị chặn bởi `kill_switch`).
+  - Nếu giá thị trường đã xuyên qua `be_sl_price` (`BUY`: `bid <= sl_px`, `SELL`: `ask >= sl_px`) hoặc sàn trả mã lỗi trigger vượt ngưỡng (`51006`/`51277`/`51279`/`51280`) -> gửi ngay Market `reduceOnly=True` (`BE_SL_EMERGENCY`) để đóng bảo vệ vị thế.
 
-- **`[R6]` Đối soát Khởi động, Định kỳ & Phát hiện Vị thế/Lệnh Ngoại lai (`execution/manager.py`)**:
-  - `reconcile_on_startup()` lấy `account/config` và đồng bộ toàn bộ `CANCEL_PENDING`, `SUBMITTING`, `ORDER_UNKNOWN`, `OPEN_ORDER`, `PARTIALLY_FILLED`, `FILLED` với OKX trước khi cho phép mở lệnh mới.
-  - Với `SUBMITTING`/`ORDER_UNKNOWN`/`OPEN_ORDER`/`PARTIALLY_FILLED`: cập nhật trạng thái thật từ `get_order`; nếu `51603` trên `SUBMITTING`/`ORDER_UNKNOWN` -> `REJECTED_EXCHANGE` (`ORDER_NOT_FOUND_ON_EXCHANGE`), trên `OPEN_ORDER`/`PARTIALLY_FILLED` -> kiểm tra positions (`FILLED` nếu `pos > 0`, `CLOSED_EXCHANGE` nếu `0`).
-  - Với `FILLED`: đối chiếu `get_positions` + `get_pending_orders` (chỉ chuyển `CLOSED_EXCHANGE` khi cả vị thế `0` và không còn pending order cùng `cl_ord_id`, và chỉ khi cả 2 API sync thành công).
-  - Kiểm tra **Untracked Exchange Drift**: nếu phát hiện vị thế khác `0` hoặc pending order thuộc `EXECUTION_ASSETS` trên OKX không nằm trong `execution_orders` đang active -> đưa asset đó vào `_reconcile_halted_assets`, chặn mở mới (`REJECTED_EXCHANGE_DRIFT`) và log `ERROR`; tự động gỡ khóa khi sai lệch trên sàn hết. `on_shadow_track_closed` hoàn toàn không tác động khi `mode == TESTNET`.
+- **`[R6]` Thực thi DCA có Trần, Kiểm tra Số dư & Chống Race (`execution/position_manager.py`)**:
+  - Tại mỗi nến đóng ở `TESTNET` (chỉ khi `not kill_switch`, `not dca_locked`, `dca_count < max_dca_per_position`, không có lệnh DCA đang pending/unknown, `last_dca_candle_ts != candle_ts`, và thỏa hysteresis `dca_trigger_reset`):
+  - Khi giá chạm ngưỡng lỗ margin `>= 80%` (`16%` tại `5x`): bắt buộc query lại `TP1_G{gen}` qua `get_order` trước khi gửi DCA (nếu `TP1` đã khớp hoặc query chưa xác minh thì hủy bỏ DCA); kiểm tra số dư `USDT` qua `get_balance("USDT")`; Commit-Before-Submit `DCA_{k}` (`market`, `reduceOnly=False`); sau khi `DCA_{k}` khớp -> tăng `dca_count` & `tp_generation`, hủy TP cũ và đặt lại bộ 3 TP mới theo `avgPx` & `pos` mới trên OKX.
 
-- **`[R7]` Kill-Switch & Tích hợp Tối thiểu vào `engine.py`**:
-  - `EXECUTION_KILL_SWITCH=True` chặn mọi intent `TESTNET` mới ngay từ pre-flight (`REJECTED_PREFLIGHT`, `REJECTED_KILL_SWITCH`) nhưng **không bao giờ chặn** `on_closed_candle`, `reconcile_on_startup` hay `reconcile_and_process_cancellations` hủy lệnh `CANCEL_PENDING` và đồng bộ trạng thái.
-  - Nối gọn trong `engine.py`: chạy `await self.execution_manager.reconcile_on_startup()` lúc khởi động `run()` và chạy tác vụ nền `_execution_reconcile_loop` **chỉ khi** `mode == TESTNET`; gọi `await self.execution_manager.reconcile_and_process_cancellations()` ngay trước khi flush batch tín hiệu mới trên mỗi `ts_step` trong `_process_portfolio_close` (và sau vòng tail/late Yahoo) để slot vừa hủy ở nến `T` được giải phóng kịp thời trước tín hiệu mới ở nến `T`.
+- **`[R7]` Dọn Lệnh Con, Drift Guard Mở rộng & Kiểm thử (`execution/manager.py` + `test_execution_phase2.py` + `test_execution_phase3.py`)**:
+  - Khi `pos == 0` trên OKX (do khớp TP3, dính `BE_SL`, thanh lý, hoặc đóng ngoài): hủy toàn bộ lệnh `TP*` và `BE_SL` algo còn treo và xác nhận tất cả đã terminal trước khi chuyển `CLOSED_EXCHANGE` và giải phóng slot.
+  - Mở rộng Drift Guard đọc cả `get_pending_algo_orders(ord_type="conditional", inst_type="SWAP")`, đối chiếu `algoClOrdId` hợp lệ và tính vị thế ròng giải thích được từ `sum(ENTRY+DCA) - sum(TP+BE_SL_EMERGENCY)`.
+  - Cập nhật simulator trong `test_execution_phase2.py` hỗ trợ route Algo/Balance mà giữ nguyên 100% assertion Phase 2; tạo `test_execution_phase3.py` kiểm thử offline/deterministic toàn diện `[R1]`..`[R7]` qua đủ 6 mã OKX SWAP.
 
 ---
 
 ## Ngoài phạm vi (Non-Goals)
-- Không đặt/quản lý 3 lệnh TP `reduceOnly`, DCA, hay Breakeven SL trên sàn OKX (thuộc **Phase 3**).
 - Không kích hoạt `EXECUTION_MODE=LIVE` (thuộc **Phase 4**).
-- Không dùng WebSocket private channel (Phase 2 dùng REST polling + reconcile định kỳ).
-- Không thay đổi Dashboard Web, format thông báo Discord, schema `signal_tracks`/`tracker_meta`, hay toán học `X5DCASimulator`.
+- Không dùng WebSocket private stream.
+- Không thay đổi giao diện Dashboard Web, format cảnh báo Discord, schema `signal_tracks`/`tracker_meta`, hay toán học `X5DCASimulator`.
 
 ---
 
 ## Tiêu chí hoàn thành (Acceptance Matrix / Definition of Done)
-- [ ] `[R1]` Hỗ trợ `TESTNET` với `OKX_DEMO_*` cách ly hoàn toàn và che secret; `LIVE`/`INVALID` fail-closed.
-- [ ] `[R2]` `execution/okx_private.py` ký HMAC-SHA256 chuẩn OKX V5, ép cứng `x-simulated-trading: 1`, hỗ trợ DI test offline.
-- [ ] `[R3]` Migration SQLite `schema_version = 2`, bảng `execution_orders`, deterministic `cl_ord_id`, Commit-Before-Submit nguyên tử.
-- [ ] `[R4]` `posMode` + `set_leverage(isolated, 5)` + đặt lệnh `market`/`limit` + xử lý `REJECTED_EXCHANGE` vs `ORDER_UNKNOWN`.
-- [ ] `[R5]` Hủy 5 nến / `INVALIDATED` qua `CANCEL_PENDING`, xử lý chuẩn `51400`/`51401`/`51603`, timeout retry, `filled`, và `partially_filled + canceled -> FILLED` giữ slot.
-- [ ] `[R6]` `reconcile_on_startup()` + periodic reconciliation + `CLOSED_EXCHANGE` + Untracked Exchange Drift Guard (`REJECTED_EXCHANGE_DRIFT`).
-- [ ] `[R7]` `EXECUTION_KILL_SWITCH` và hook tối thiểu trong `engine.py` (`OFF`/`SHADOW` bảo toàn nguyên vẹn).
-- [ ] Tạo `test_execution_phase2.py` bao phủ đầy đủ `[R1]`..`[R7]` (100% offline/deterministic) + cập nhật `test_execution_phase1.py:203` thu hẹp fail-closed Phase 1 sang `("LIVE", "UNKNOWN_MODE")`.
-- [ ] Toàn bộ test (`258` nền tảng + `27` Phase 1 + toàn bộ test Phase 2) pass 100%, không `TODO`/placeholder, `git diff --check` thoát mã `0`, báo cáo trung thực trong `handoff/REPORT.md`.
+- [ ] `[R1]` `EXECUTION_MAX_DCA_PER_POSITION` + `EXECUTION_SL_TRIGGER_PX_TYPE` + 5 API OKX V5 Demo Algo/Balance (`x-simulated-trading: 1`, HTTPS, no-redirect, secret redaction).
+- [ ] `[R2]` Migration SQLite `schema_version = '3'` (`position_state_json`), `upsert_child_order` & helpers giữ nguyên dữ liệu v1/v2.
+- [ ] `[R3]` `build_tp_ladder_for_position` (kèm fallback 3->2->1 chân, zero dust) & `compute_dca_order_qty` thuần `Decimal` cho đủ 6 mã OKX SWAP.
+- [ ] `[R4]` Tự đặt 3 TP `reduceOnly` theo `avgPx` & `pos` thực tế + tự phục hồi chân TP lỗi mạng + rollover `G{k}` sau DCA.
+- [ ] `[R5]` Khớp TP1 khóa DCA vĩnh viễn + đặt `BE_SL` conditional market `reduceOnly` tại `mark` price + `BE_SL_EMERGENCY` fallback khi giá vượt ngưỡng.
+- [ ] `[R6]` DCA có trần (`max_dca_per_position=2`), hysteresis, check số dư `USDT`, chặn race TP1-vs-DCA, kill-switch chặn DCA nhưng không chặn TP/BE_SL/cleanup.
+- [ ] `[R7]` Hủy sạch lệnh con trước `CLOSED_EXCHANGE`, Drift Guard nhận diện Algo + vị thế ròng, `test_execution_phase3.py` pass 100% offline/deterministic.
+- [ ] Toàn bộ test cũ + Phase 1 + Phase 2 + Phase 3 pass 100%, không `TODO`/placeholder, `git diff --check` thoát mã `0`, báo cáo trung thực trong `handoff/REPORT.md`.
 
 ---
 
