@@ -10608,6 +10608,11 @@ class IndicatorOrchestrator:
                             continue
                         if self.outcome_tracker and f"{a}_{tf}" in self.outcome_tracker._active_tracks:
                             tracker_entries[(a, tf)] = (a, tf, uc, False)
+                        elif self.execution_manager and self.execution_manager.get_pending_intent(a, tf) is not None:
+                            self._sync_execution_after_closed_candle(
+                                a, tf, ts_step, None, None,
+                                candle_ohlc=(float(uc.open), float(uc.high), float(uc.low), float(uc.close)),
+                            )
 
                     ordered_tracker_items = sorted(
                         tracker_entries.values(),
@@ -10862,6 +10867,7 @@ class IndicatorOrchestrator:
             if spec is not None:
                 self._replay_synced_and_backfill_portfolio([spec])
             self._flush_deferred_capital_entries()
+        await self._reconcile_execution_if_testnet()
 
     async def _init_buffers(self) -> None:
         logger.info("Pre-filling circular buffers with historical data...")
@@ -13106,13 +13112,15 @@ class IndicatorOrchestrator:
         self._dashboard = DashboardServer(self, CONFIG["web_host"], CONFIG["web_port"])
         await self._dashboard.start()
 
-        await self._init_buffers()
         if (
             self.execution_manager is not None
             and self.execution_manager.is_enabled
             and self.execution_manager.config.mode == ExecutionMode.TESTNET
         ):
             await self.execution_manager.reconcile_on_startup()
+
+        await self._init_buffers()
+        await self._reconcile_execution_if_testnet()
         if (
             self._notifier.is_enabled
             and (

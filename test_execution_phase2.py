@@ -1085,3 +1085,257 @@ class TestExecutionPhase2Testnet(unittest.IsolatedAsyncioTestCase):
         mgr_restart.on_closed_candle("BTC", "4h", t1 + 14400, "INVALIDATED")
         await mgr_restart.reconcile_and_process_cancellations()
         self.assertEqual(mgr_restart.store.get_intent_by_signal_key(lim_btc2.signal_key).status, IntentStatus.CANCELLED_INVALIDATED.value)
+
+    async def test_round3_audit_malformed_pos_capped_fill_startup_order_and_secret_redaction(self) -> None:
+        """Regression suite covering Majors 1..4 from Phase 2 Round 2 Audit."""
+        from execution.manager import _find_matching_position_sz
+
+        # --- Major 1: Empty / malformed `pos` MUST NOT resolve as 0 (keeps FILLED & CANCEL_PENDING held) ---
+        self.assertIsNone(
+            _find_matching_position_sz(
+                [{"instId": "BTC-USDT-SWAP", "posSide": "net", "pos": "", "mgnMode": "isolated"}],
+                "BTC-USDT-SWAP",
+                "buy",
+                None,
+                td_mode="isolated",
+            )
+        )
+        mgr, exchange, _ = self._build_manager(mode="TESTNET", equity_usdt="1000.0")
+        self.assertTrue(await mgr.reconcile_on_startup())
+        assert mgr.store is not None
+        t0 = 1_700_003_600
+
+        btc_filled = await mgr.on_signal_intent(
+            SignalIntentRequest("BTC", "4h", "BUY", "now", t0, Decimal("44642.3"))
+        )
+        assert btc_filled is not None and btc_filled.status == IntentStatus.FILLED.value
+
+        # Corrupt `pos=""` in positions payload -> get_positions rejects envelope, FILLED NOT closed!
+        exchange.queue_fault(
+            "GET:/api/v5/account/positions",
+            (200, {"code": "0", "msg": "", "data": [{"instId": "BTC-USDT-SWAP", "posSide": "net", "pos": "", "mgnMode": "isolated"}]}),
+        )
+        rec_bad_pos = await mgr.reconcile_and_process_cancellations()
+        self.assertFalse(rec_bad_pos["reconciled"])
+        self.assertEqual(mgr.store.get_intent_by_signal_key(btc_filled.signal_key).status, IntentStatus.FILLED.value)
+
+        # Also check 51603 cancel path with corrupt `pos=""` keeps CANCEL_PENDING
+        eth_lim = await mgr.on_signal_intent(
+            SignalIntentRequest("ETH", "1h", "BUY", "wait_pullback", t0, Decimal("1413.60"))
+        )
+        assert eth_lim is not None and eth_lim.status == IntentStatus.OPEN_ORDER.value
+        eth_ord = mgr.store.get_entry_order(eth_lim.signal_key)
+        assert eth_ord is not None
+        exchange.orders.pop(eth_ord.cl_ord_id, None)
+        mgr.on_closed_candle("ETH", "1h", t0 + 3600, "INVALIDATED")
+        exchange.queue_fault(
+            "GET:/api/v5/account/positions",
+            (200, {"code": "0", "msg": "", "data": [{"instId": "ETH-USDT-SWAP", "posSide": "net", "pos": "", "mgnMode": "isolated"}]}),
+        )
+        rec_51603_bad = await mgr.reconcile_and_process_cancellations()
+        self.assertFalse(rec_51603_bad["reconciled"])
+        self.assertEqual(mgr.store.get_intent_by_signal_key(eth_lim.signal_key).status, IntentStatus.CANCEL_PENDING.value)
+        # Clear ETH cancel once valid 0 pos returns
+        await mgr.reconcile_and_process_cancellations()
+        self.assertEqual(mgr.store.get_intent_by_signal_key(eth_lim.signal_key).status, IntentStatus.CANCELLED_INVALIDATED.value)
+
+        # Close BTC normally on exchange so we have a clean slate for Major 2
+        exchange.set_position("BTC-USDT-SWAP", "0", "net")
+        await mgr.reconcile_and_process_cancellations()
+        self.assertEqual(mgr.store.get_intent_by_signal_key(btc_filled.signal_key).status, IntentStatus.CLOSED_EXCHANGE.value)
+
+        # --- Major 2: 51603 fill attribution MUST be capped at order.sz so excess pos triggers drift halt ---
+        # Case A: OPEN_ORDER reconcile 51603 with order.sz=1.68 and exchange pos=3.36
+        t1 = t0 + 7200
+        self.clock.now = float(t1 + 10)
+        btc_lim = await mgr.on_signal_intent(
+            SignalIntentRequest("BTC", "1h", "BUY", "wait_pullback", t1, Decimal("44642.0"))
+        )
+        assert btc_lim is not None and btc_lim.status == IntentStatus.OPEN_ORDER.value
+        btc_lim_ord = mgr.store.get_entry_order(btc_lim.signal_key)
+        assert btc_lim_ord is not None
+        self.assertEqual(btc_lim_ord.sz, "1.68")
+        exchange.orders.pop(btc_lim_ord.cl_ord_id, None)
+        exchange.set_position("BTC-USDT-SWAP", "3.36", "net")
+        with self.assertLogs("IndicatorEngine.Execution.Manager", level="ERROR"):
+            rec_cap_a = await mgr.reconcile_and_process_cancellations()
+        self.assertEqual(mgr.store.get_intent_by_signal_key(btc_lim.signal_key).status, IntentStatus.FILLED.value)
+        self.assertEqual(mgr.store.get_entry_order(btc_lim.signal_key).filled_sz, "1.68")
+        self.assertIn("BTC", rec_cap_a["halted_assets"])
+
+        # Clear Case A cleanly before testing Case B (CANCEL_PENDING 51603)
+        exchange.set_position("BTC-USDT-SWAP", "0", "net")
+        await mgr.reconcile_and_process_cancellations()
+        self.assertEqual(mgr.store.get_intent_by_signal_key(btc_lim.signal_key).status, IntentStatus.CLOSED_EXCHANGE.value)
+
+        t2 = t1 + 3600
+        self.clock.now = float(t2 + 10)
+        btc_canc = await mgr.on_signal_intent(
+            SignalIntentRequest("BTC", "4h", "BUY", "wait_pullback", t2, Decimal("44642.0"))
+        )
+        assert btc_canc is not None
+        btc_canc_ord = mgr.store.get_entry_order(btc_canc.signal_key)
+        assert btc_canc_ord is not None
+        self.assertEqual(btc_canc_ord.sz, "1.68")
+        mgr.on_closed_candle("BTC", "4h", t2 + 14400, "INVALIDATED")
+        exchange.orders.pop(btc_canc_ord.cl_ord_id, None)
+        exchange.set_position("BTC-USDT-SWAP", "3.36", "net")
+        with self.assertLogs("IndicatorEngine.Execution.Manager", level="ERROR"):
+            rec_cap_b = await mgr.reconcile_and_process_cancellations()
+        self.assertEqual(mgr.store.get_intent_by_signal_key(btc_canc.signal_key).status, IntentStatus.FILLED.value)
+        self.assertEqual(mgr.store.get_entry_order(btc_canc.signal_key).filled_sz, "1.68")
+        self.assertIn("BTC", rec_cap_b["halted_assets"])
+        exchange.set_position("BTC-USDT-SWAP", "0", "net")
+        await mgr.reconcile_and_process_cancellations()
+
+        # --- Major 4: Secrets & signatures reflected in OKX error msg/sMsg are scrubbed in logs & SQLite ---
+        sig_probe_seen: list[str] = []
+
+        def _echo_secret_in_cfg(method: str, path: str, params: Mapping[str, str], body: Mapping[str, Any]) -> Any:
+            last_hdrs = exchange.requests[-1]["headers"]
+            sig_probe_seen.append(last_hdrs["OK-ACCESS-SIGN"])
+            return 200, {
+                "code": "50011",
+                "msg": f"key={self.creds.api_key} sec={self.creds.api_secret} pass={self.creds.passphrase} sig={last_hdrs['OK-ACCESS-SIGN']}",
+                "data": [],
+            }
+
+        mgr._startup_reconciled = False
+        exchange.queue_fault("GET:/api/v5/account/config", _echo_secret_in_cfg)
+        with self.assertLogs("IndicatorEngine.Execution.Manager", level="WARNING") as cm_cfg:
+            self.assertFalse(await mgr.reconcile_on_startup())
+        joined_cfg_log = "\n".join(cm_cfg.output)
+        self.assertNotIn(self.creds.api_secret, joined_cfg_log)
+        self.assertNotIn(self.creds.passphrase, joined_cfg_log)
+        self.assertNotIn(self.creds.api_key, joined_cfg_log)
+        if sig_probe_seen:
+            self.assertNotIn(sig_probe_seen[-1], joined_cfg_log)
+        self.assertTrue(await mgr.reconcile_on_startup())
+
+        t3 = t2 + 18000
+        self.clock.now = float(t3 + 10)
+        exchange.queue_fault(
+            "POST:/api/v5/trade/order",
+            (
+                200,
+                {
+                    "code": "0",
+                    "msg": f"outer={self.creds.api_secret}",
+                    "data": [
+                        {
+                            "sCode": "51008",
+                            "sMsg": f"reject pass={self.creds.passphrase} sec={self.creds.api_secret}",
+                        }
+                    ],
+                },
+            ),
+        )
+        eth_red = await mgr.on_signal_intent(
+            SignalIntentRequest("ETH", "1h", "BUY", "wait_pullback", t3, Decimal("1413.60"))
+        )
+        assert eth_red is not None and eth_red.status == IntentStatus.REJECTED_EXCHANGE.value
+        eth_red_ord = mgr.store.get_entry_order(eth_red.signal_key)
+        assert eth_red_ord is not None
+        self.assertNotIn(self.creds.passphrase, eth_red_ord.last_error_msg or "")
+        self.assertNotIn(self.creds.api_secret, eth_red_ord.last_error_msg or "")
+        dec_json = json.dumps([d.details for d in mgr.store.list_decisions(eth_red.signal_key)])
+        self.assertNotIn(self.creds.passphrase, dec_json)
+        self.assertNotIn(self.creds.api_secret, dec_json)
+
+        # --- Major 3: Startup reconcile runs BEFORE _init_buffers() candle replay & drains after ---
+        # Seed a clean persisted ORDER_UNKNOWN wait_pullback limit order from before restart
+        restart_db = str(Path(self._tmp.name) / "restart_major3.db")
+        t_sig = 1_700_000_000
+        clock_r = FakeClock(float(t_sig + 10))
+        pub_r1, _ = _make_offline_okx_client(clock_r)
+        ex_r = FakeOKXDemoExchange(self.creds, pos_mode="net_mode")
+        priv_r1 = OKXPrivateClient(self.creds, simulated=True, requester=ex_r, clock=clock_r)
+        mgr_r1 = ExecutionManager(
+            _make_testnet_config(restart_db, mode="TESTNET", equity_usdt="1000.0"),
+            okx_client=pub_r1,
+            clock=clock_r,
+            private_client=priv_r1,
+        )
+        self.assertTrue(await mgr_r1.reconcile_on_startup())
+        ex_r.queue_fault("POST:/api/v5/trade/order", asyncio.TimeoutError("response lost after OKX matched limit"))
+        unk_lim = await mgr_r1.on_signal_intent(
+            SignalIntentRequest("BTC", "1h", "BUY", "wait_pullback", t_sig, Decimal("44642.0"))
+        )
+        assert unk_lim is not None and unk_lim.status == IntentStatus.ORDER_UNKNOWN.value
+        unk_ord = mgr_r1.store.get_entry_order(unk_lim.signal_key)
+        assert unk_ord is not None
+        # OKX actually accepted the limit order before the response timed out
+        ex_r.orders[unk_ord.cl_ord_id] = {
+            "instId": "BTC-USDT-SWAP",
+            "clOrdId": unk_ord.cl_ord_id,
+            "ordId": "777001",
+            "side": "buy",
+            "posSide": "net",
+            "ordType": "limit",
+            "px": "44642.0",
+            "sz": unk_ord.sz,
+            "accFillSz": "0",
+            "avgPx": "",
+            "state": "live",
+        }
+
+        # Advance clock across 5 missed 1h candles and restart IndicatorOrchestrator
+        clock_r.now = float(t_sig + 5 * 3600 + 30)
+        pub_r2, _ = _make_offline_okx_client(clock_r)
+        priv_r2 = OKXPrivateClient(self.creds, simulated=True, requester=ex_r, clock=clock_r)
+        mgr_r2 = ExecutionManager(
+            _make_testnet_config(restart_db, mode="TESTNET", equity_usdt="1000.0"),
+            okx_client=pub_r2,
+            clock=clock_r,
+            private_client=priv_r2,
+        )
+        orch_r = engine.IndicatorOrchestrator(tracker_db_path=restart_db, execution_manager=mgr_r2)
+        call_order: list[str] = []
+        orig_reconcile = mgr_r2.reconcile_on_startup
+
+        async def _wrapped_reconcile() -> bool:
+            call_order.append("reconcile_on_startup")
+            return await orig_reconcile()
+
+        async def _fake_init_buffers() -> None:
+            call_order.append("init_buffers")
+            # Confirm ORDER_UNKNOWN was ALREADY promoted to OPEN_ORDER before candle replay!
+            cur = mgr_r2.store.get_intent_by_signal_key(unk_lim.signal_key)
+            assert cur is not None
+            call_order.append(f"status_before_replay:{cur.status}")
+            for bar_i in range(1, 6):
+                orch_r._sync_execution_after_closed_candle(
+                    "BTC", "1h", t_sig + bar_i * 3600, None, None, candle_close=44642.0
+                )
+
+        async def _fake_gather(*_args: Any, **_kwargs: Any) -> list[Any]:
+            return []
+
+        def _fake_create_task(coro: Any, name: Optional[str] = None) -> asyncio.Task:
+            coro.close()
+            loop = asyncio.get_running_loop()
+            fut = loop.create_future()
+            fut.set_result(None)
+            return fut  # type: ignore[return-value]
+
+        class _FakeDash2:
+            async def start(self) -> None:
+                return None
+
+            async def stop(self) -> None:
+                return None
+
+        with patch.object(mgr_r2, "reconcile_on_startup", side_effect=_wrapped_reconcile), \
+             patch.object(orch_r, "_init_session", return_value=None), \
+             patch.object(orch_r, "_init_buffers", side_effect=_fake_init_buffers), \
+             patch.object(engine, "DashboardServer", return_value=_FakeDash2()), \
+             patch.object(asyncio, "create_task", side_effect=_fake_create_task), \
+             patch.object(asyncio, "gather", side_effect=_fake_gather):
+            await orch_r.run()
+
+        self.assertEqual(call_order, ["reconcile_on_startup", "init_buffers", "status_before_replay:OPEN_ORDER"])
+        final_unk = mgr_r2.store.get_intent_by_signal_key(unk_lim.signal_key)
+        assert final_unk is not None
+        self.assertEqual(final_unk.status, IntentStatus.CANCELLED_EXPIRED.value)
+        self.assertEqual(final_unk.pending_bars_elapsed, 5)
+        self.assertEqual([], mgr_r2.store.list_slot_holding_intents())

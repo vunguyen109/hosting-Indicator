@@ -12,6 +12,7 @@ import os
 import time
 import urllib.parse
 from dataclasses import dataclass
+from decimal import Decimal, InvalidOperation
 from typing import Any, Awaitable, Callable, Mapping, Optional
 
 import aiohttp
@@ -112,6 +113,30 @@ def _invalid_envelope(http_status: int, reason: str) -> OKXApiResponse:
         transport_error=True,
         http_status=int(http_status),
     )
+
+
+def redact_okx_secrets(
+    text: str,
+    credentials: Optional[OKXCredentials],
+    signature: str = "",
+) -> str:
+    """Scrub raw or URL-encoded OKX credentials and request signatures from external messages."""
+    clean = str(text or "")
+    if not clean:
+        return ""
+    candidates: list[str] = []
+    if credentials is not None:
+        candidates.extend([credentials.api_secret, credentials.passphrase, credentials.api_key])
+    if signature:
+        candidates.append(signature)
+    for raw_val in candidates:
+        if not raw_val:
+            continue
+        clean = clean.replace(raw_val, "[REDACTED]")
+        quoted = urllib.parse.quote(raw_val, safe="")
+        if quoted and quoted != raw_val:
+            clean = clean.replace(quoted, "[REDACTED]")
+    return clean
 
 
 class OKXPrivateClient:
@@ -258,7 +283,11 @@ class OKXPrivateClient:
             logger.warning(f"[OKXPrivate] Missing/empty code in response on {method_up} {norm_path}")
             return _invalid_envelope(status_int, "MISSING_OKX_CODE")
 
-        msg = str(raw_payload.get("msg", "") or "").strip()
+        msg = redact_okx_secrets(
+            str(raw_payload.get("msg", "") or "").strip(),
+            self._credentials,
+            signature=signature,
+        )
         raw_data = raw_payload.get("data")
         if code == "0":
             if not isinstance(raw_data, list) or not all(isinstance(item, Mapping) for item in raw_data):
@@ -276,7 +305,11 @@ class OKXPrivateClient:
         s_msg = ""
         if data_rows:
             s_code = str(data_rows[0].get("sCode", "") or "").strip()
-            s_msg = str(data_rows[0].get("sMsg", "") or "").strip()
+            s_msg = redact_okx_secrets(
+                str(data_rows[0].get("sMsg", "") or "").strip(),
+                self._credentials,
+                signature=signature,
+            )
 
         is_ok = (status_int == 200) and (code == "0") and (s_code in ("", "0"))
         return OKXApiResponse(
@@ -453,5 +486,16 @@ class OKXPrivateClient:
         if resp.ok:
             for row in resp.data:
                 if not str(row.get("instId", "") or "").strip():
+                    return _invalid_envelope(resp.http_status, "INVALID_POSITIONS_DATA")
+                raw_pos = row.get("pos")
+                if raw_pos is None or isinstance(raw_pos, bool):
+                    return _invalid_envelope(resp.http_status, "INVALID_POSITIONS_DATA")
+                pos_s = str(raw_pos).strip()
+                if not pos_s:
+                    return _invalid_envelope(resp.http_status, "INVALID_POSITIONS_DATA")
+                try:
+                    if not Decimal(pos_s).is_finite():
+                        return _invalid_envelope(resp.http_status, "INVALID_POSITIONS_DATA")
+                except (InvalidOperation, ValueError, TypeError):
                     return _invalid_envelope(resp.http_status, "INVALID_POSITIONS_DATA")
         return resp

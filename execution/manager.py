@@ -20,7 +20,7 @@ from execution.models import (
     make_signal_key,
     timeframe_rank,
 )
-from execution.okx_private import OKXApiResponse, OKXCredentials, OKXPrivateClient
+from execution.okx_private import OKXApiResponse, OKXCredentials, OKXPrivateClient, redact_okx_secrets
 from execution.okx_specs import OKXPublicClient
 from execution.sizing import build_order_plan
 from execution.store import ExecutionStore
@@ -131,8 +131,12 @@ def _find_matching_position_sz(
     side: str,
     pos_side: Optional[str],
     td_mode: str = "isolated",
-) -> Decimal:
-    """Return absolute open position size matching an order's instrument, direction, and margin mode."""
+) -> Optional[Decimal]:
+    """
+    Return absolute open position size matching an order's instrument, direction, and margin mode.
+    Returns None if any position row for `inst_id` has missing/unparseable `pos` so callers
+    never confuse malformed data with a confirmed zero position.
+    """
     side_norm = str(side or "").strip().lower()
     exp_ps = str(pos_side or "").strip().lower() or None
     exp_mgn = str(td_mode or "isolated").strip().lower()
@@ -141,7 +145,9 @@ def _find_matching_position_sz(
         if str(row.get("instId", "") or "").strip() != inst_id:
             continue
         pos_dec = _parse_finite_decimal(row.get("pos"))
-        if pos_dec is None or abs(pos_dec) <= Decimal("0"):
+        if pos_dec is None:
+            return None
+        if abs(pos_dec) <= Decimal("0"):
             continue
         row_mgn = str(row.get("mgnMode", "") or "").strip().lower()
         if row_mgn != exp_mgn:
@@ -155,6 +161,14 @@ def _find_matching_position_sz(
                 if (side_norm == "buy" and pos_dec > 0) or (side_norm == "sell" and pos_dec < 0):
                     matched += abs(pos_dec)
     return matched
+
+
+def _attribute_position_fill_sz(pos_sz: Decimal, order_sz_raw: Any) -> Decimal:
+    """Cap exchange position attribution to the tracked order's placed `sz`."""
+    order_sz = _parse_non_negative_decimal(order_sz_raw)
+    if order_sz is not None and order_sz > Decimal("0"):
+        return min(pos_sz, order_sz)
+    return pos_sz
 
 
 class ExecutionManager:
@@ -223,6 +237,10 @@ class ExecutionManager:
             self._async_lock = asyncio.Lock()
         return self._async_lock
 
+    def _safe_error_msg(self, msg: Any) -> str:
+        creds = getattr(self.private_client, "_credentials", None) if self.private_client is not None else None
+        return redact_okx_secrets(str(msg or ""), creds)
+
     def attach_session(self, session: Any) -> None:
         if self.okx_client is not None and session is not None:
             self.okx_client.attach_session(session)
@@ -287,7 +305,7 @@ class ExecutionManager:
         if not cfg_resp.ok or not cfg_resp.data:
             self._startup_reconciled = False
             logger.warning(
-                f"[Execution.TESTNET] Failed to load OKX account config: code={cfg_resp.code} msg={cfg_resp.msg}"
+                f"[Execution.TESTNET] Failed to load OKX account config: code={cfg_resp.code} msg={self._safe_error_msg(cfg_resp.msg)}"
             )
             return False
 
@@ -362,6 +380,9 @@ class ExecutionManager:
                 order.pos_side,
                 td_mode=order.td_mode,
             )
+            if pos_sz is None:
+                all_verified = False
+                continue
             still_pending = order.cl_ord_id in pending_cl_ids
             if pos_sz <= Decimal("0") and not still_pending:
                 self.store.transition_intent_and_order(
@@ -497,17 +518,20 @@ class ExecutionManager:
                 order.pos_side,
                 td_mode=order.td_mode,
             )
+            if pos_sz is None:
+                return _RECON_UNVERIFIED
             if pos_sz > Decimal("0"):
+                attributed_sz = _attribute_position_fill_sz(pos_sz, order.sz)
                 self.store.transition_intent_and_order(
                     signal_key=intent.signal_key,
                     new_status=IntentStatus.FILLED.value,
                     reason_code="FILLED_BEFORE_CANCEL",
                     event_type="CANCEL_RACE_FILLED",
                     now_ts=now_ts,
-                    details={"inst_id": order.inst_id, "pos_sz": str(pos_sz), "cancel_code": cancel_resp.s_code or cancel_resp.code},
+                    details={"inst_id": order.inst_id, "pos_sz": str(pos_sz), "attributed_sz": str(attributed_sz), "cancel_code": cancel_resp.s_code or cancel_resp.code},
                     order_updates={
                         "exchange_state": "filled",
-                        "filled_sz": str(pos_sz),
+                        "filled_sz": str(attributed_sz),
                         "last_error_code": None,
                         "last_error_msg": None,
                     },
@@ -625,7 +649,7 @@ class ExecutionManager:
                     order_updates={
                         "exchange_state": "not_found",
                         "last_error_code": "51603",
-                        "last_error_msg": q_resp.s_msg or q_resp.msg,
+                        "last_error_msg": self._safe_error_msg(q_resp.s_msg or q_resp.msg),
                     },
                     allowed_from_statuses=(IntentStatus.SUBMITTING.value, IntentStatus.ORDER_UNKNOWN.value),
                 )
@@ -641,15 +665,18 @@ class ExecutionManager:
                 order.pos_side,
                 td_mode=order.td_mode,
             )
+            if pos_sz is None:
+                return _RECON_UNVERIFIED
             if pos_sz > Decimal("0"):
+                attributed_sz = _attribute_position_fill_sz(pos_sz, order.sz)
                 self.store.transition_intent_and_order(
                     signal_key=intent.signal_key,
                     new_status=IntentStatus.FILLED.value,
                     reason_code=None,
                     event_type="RECONCILE_ORDER_FILLED",
                     now_ts=now_ts,
-                    details={"via": "51603_with_position", "pos_sz": str(pos_sz)},
-                    order_updates={"exchange_state": "filled", "filled_sz": str(pos_sz)},
+                    details={"via": "51603_with_position", "pos_sz": str(pos_sz), "attributed_sz": str(attributed_sz)},
+                    order_updates={"exchange_state": "filled", "filled_sz": str(attributed_sz)},
                     allowed_from_statuses=(IntentStatus.OPEN_ORDER.value, IntentStatus.PARTIALLY_FILLED.value),
                 )
             else:
@@ -1037,6 +1064,7 @@ class ExecutionManager:
             lev_now_ts = int(self._clock())
             if not lev_resp.ok:
                 err_code = lev_resp.s_code or lev_resp.code or "HTTP_ERROR"
+                safe_lev_msg = self._safe_error_msg(lev_resp.s_msg or lev_resp.msg)
                 intent, _ = self.store.record_intent_with_slot_check(
                     request=request,
                     proposed_status=IntentStatus.REJECTED_EXCHANGE.value,
@@ -1047,7 +1075,7 @@ class ExecutionManager:
                         "inst_id": plan.inst_id,
                         "pos_side": pos_side,
                         "okx_code": err_code,
-                        "okx_msg": lev_resp.s_msg or lev_resp.msg,
+                        "okx_msg": safe_lev_msg,
                     },
                     max_active_positions=self.config.max_active_positions,
                     now_ts=lev_now_ts,
@@ -1126,34 +1154,36 @@ class ExecutionManager:
 
         if _is_ambiguous_place_error(place_resp):
             err_code = place_resp.s_code or place_resp.code or "TRANSPORT"
+            safe_msg = self._safe_error_msg(place_resp.s_msg or place_resp.msg)
             updated = self.store.transition_intent_and_order(
                 signal_key=signal_key,
                 new_status=IntentStatus.ORDER_UNKNOWN.value,
                 reason_code="EXCHANGE_ORDER_UNKNOWN",
                 event_type="ORDER_SUBMIT_UNKNOWN",
                 now_ts=after_ts,
-                details={"cl_ord_id": cl_ord_id, "err_code": err_code, "msg": place_resp.s_msg or place_resp.msg},
+                details={"cl_ord_id": cl_ord_id, "err_code": err_code, "msg": safe_msg},
                 order_updates={
                     "exchange_state": "unknown",
                     "last_error_code": err_code,
-                    "last_error_msg": place_resp.s_msg or place_resp.msg,
+                    "last_error_msg": safe_msg,
                 },
             )
             return updated or intent
 
         if not place_resp.ok:
             raw_code = place_resp.s_code or place_resp.code or "REJECTED"
+            safe_msg = self._safe_error_msg(place_resp.s_msg or place_resp.msg)
             updated = self.store.transition_intent_and_order(
                 signal_key=signal_key,
                 new_status=IntentStatus.REJECTED_EXCHANGE.value,
                 reason_code=f"OKX_{raw_code}",
                 event_type="ORDER_REJECTED_EXCHANGE",
                 now_ts=after_ts,
-                details={"cl_ord_id": cl_ord_id, "okx_code": raw_code, "okx_msg": place_resp.s_msg or place_resp.msg},
+                details={"cl_ord_id": cl_ord_id, "okx_code": raw_code, "okx_msg": safe_msg},
                 order_updates={
                     "exchange_state": "rejected",
                     "last_error_code": raw_code,
-                    "last_error_msg": place_resp.s_msg or place_resp.msg,
+                    "last_error_msg": safe_msg,
                 },
             )
             return updated or intent
@@ -1183,6 +1213,7 @@ class ExecutionManager:
         snap = _extract_order_snapshot(q_resp.data[0]) if (q_resp.ok and q_resp.data) else None
         if _is_timeout_or_transport(q_resp) or not q_resp.ok or snap is None:
             err_code = q_resp.s_code or q_resp.code or "QUERY_ERROR"
+            safe_q_msg = self._safe_error_msg(q_resp.s_msg or q_resp.msg)
             updated = self.store.transition_intent_and_order(
                 signal_key=signal_key,
                 new_status=IntentStatus.ORDER_UNKNOWN.value,
@@ -1194,7 +1225,7 @@ class ExecutionManager:
                     "ord_id": ord_id_val,
                     "exchange_state": "unknown",
                     "last_error_code": err_code,
-                    "last_error_msg": q_resp.s_msg or q_resp.msg,
+                    "last_error_msg": safe_q_msg,
                 },
             )
             return updated or intent
