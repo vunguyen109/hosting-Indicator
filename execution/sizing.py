@@ -264,11 +264,10 @@ def build_tp_ladder_for_position(
     if pos_sz < spec.min_sz or not _is_exact_step_multiple(pos_sz, spec.lot_sz):
         return []
 
-    avg_rounded = round_to_tick(avg_dec, spec.tick_sz)
     tp_mults = [(_ONE + tier) if dir_norm == "BUY" else (_ONE - tier) for tier in tp_tiers]
     if any(m <= _ZERO for m in tp_mults):
         return []
-    tp_prices = [round_to_tick(avg_rounded * m, spec.tick_sz) for m in tp_mults]
+    tp_prices = [round_to_tick(avg_dec * m, spec.tick_sz) for m in tp_mults]
     if any(p <= _ZERO for p in tp_prices):
         return []
 

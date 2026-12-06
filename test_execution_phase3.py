@@ -812,3 +812,368 @@ class TestExecutionPhase3Lifecycle(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(mgr2.store.get_order_by_role(eth.signal_key, "DCA_1").exchange_state, "filled")
         self.assertEqual(mgr2.store.get_order_by_role(eth.signal_key, "TP1_G0").exchange_state, "canceled")
         self.assertEqual(mgr2.store.get_order_by_role(eth.signal_key, "TP1_G1").exchange_state, "live")
+
+    async def test_round2_majors_1_4_5_9_10_tp1_balance_race_dca_retry_fifo_rounding_and_gen_avgpx(self) -> None:
+        from execution.position_manager import _collect_pending_candles
+
+        mgr, exchange, _ = self._build_manager(mode="TESTNET", equity_usdt="1000.0", max_active=4)
+        self.assertTrue(await mgr.reconcile_on_startup())
+        assert mgr.store is not None
+
+        # --- Major 9: Single rounding on TP ladder ---
+        btc_spec = await mgr.okx_client.get_spec("BTC")
+        assert btc_spec is not None
+        legs_single = build_tp_ladder_for_position(btc_spec, "BUY", Decimal("44642.03"), Decimal("1.68"))
+        self.assertEqual(legs_single[0][1], Decimal("45088.5"))  # 44642.03 * 1.01 = 45088.4503 -> 45088.5 (not 45088.4)
+
+        # --- Major 1: TP1 fills DURING get_balance("USDT") wait -> final TP1 gate aborts DCA & places BE_SL immediately ---
+        t0 = int(self.clock.now) - 10
+        btc = await mgr.on_signal_intent(SignalIntentRequest("BTC", "4h", "BUY", "now", t0, Decimal("44642.3")))
+        assert btc is not None
+        btc_tp1 = mgr.store.get_order_by_role(btc.signal_key, "TP1_G0")
+        assert btc_tp1 is not None
+        self.clock.now += 14400
+        mgr.on_closed_candle("BTC", "4h", t0 + 14400, candle_ohlc=(44000.0, 44100.0, 37000.0, 37200.0))
+
+        def _fill_tp1_during_balance(method: str, path: str, params: dict, body: dict):
+            row = dict(exchange.orders[btc_tp1.cl_ord_id])
+            row["accFillSz"] = btc_tp1.sz
+            row["state"] = "filled"
+            exchange.orders[btc_tp1.cl_ord_id] = row
+            cur_sz = exchange.positions[("BTC-USDT-SWAP", "net")]
+            exchange.set_position("BTC-USDT-SWAP", str(cur_sz - Decimal(btc_tp1.sz)), "net", avg_px="44642.5")
+            return None
+
+        exchange.queue_fault("GET:/api/v5/account/balance", _fill_tp1_during_balance)
+        with patch.object(
+            mgr.okx_client,
+            "get_ticker",
+            return_value=TickerSnapshot("BTC-USDT-SWAP", Decimal("45090.0"), Decimal("45092.0"), Decimal("45091.0"), self.clock.now),
+        ):
+            await mgr.reconcile_and_process_cancellations()
+        self.assertIsNone(mgr.store.get_order_by_role(btc.signal_key, "DCA_1"))
+        btc_ps = mgr.store.get_intent_by_signal_key(btc.signal_key).position_state
+        assert btc_ps is not None
+        self.assertTrue(btc_ps["dca_locked"])
+        self.assertTrue(btc_ps["be_sl_active"])
+        self.assertIsNotNone(mgr.store.get_order_by_role(btc.signal_key, "BE_SL"))
+
+        # Missing TP1_G0 or 51603 on TP1 query MUST defer DCA (never fire blindly)
+        t_eth = int(self.clock.now) - 10
+        eth = await mgr.on_signal_intent(SignalIntentRequest("ETH", "4h", "BUY", "now", t_eth, Decimal("1413.70")))
+        assert eth is not None
+        eth_tp1 = mgr.store.get_order_by_role(eth.signal_key, "TP1_G0")
+        assert eth_tp1 is not None
+        self.clock.now += 14400
+        mgr.on_closed_candle("ETH", "4h", t_eth + 14400, candle_ohlc=(1400.0, 1405.0, 1150.0, 1160.0))
+
+        def _eth_tp1_51603_on_second_check(method: str, path: str, params: dict, body: dict):
+            if params.get("clOrdId") == eth_tp1.cl_ord_id:
+                seen = getattr(_eth_tp1_51603_on_second_check, "seen", 0)
+                _eth_tp1_51603_on_second_check.seen = seen + 1
+                if seen >= 1:
+                    return 200, {"code": "51603", "msg": "Order does not exist", "data": []}
+            return None
+
+        for _ in range(10):
+            exchange.queue_fault("GET:/api/v5/trade/order", _eth_tp1_51603_on_second_check)
+        res_defer = await mgr.reconcile_and_process_cancellations()
+        self.assertFalse(res_defer["reconciled"])
+        self.assertIsNone(mgr.store.get_order_by_role(eth.signal_key, "DCA_1"))
+        exchange.faults.get("GET:/api/v5/trade/order", []).clear()
+        # Drain ETH's deferred DCA cleanly before testing XAU isolation
+        await mgr.reconcile_and_process_cancellations()
+
+        # --- Major 4 & Major 5: DCA_1 timeout -> not_found -> retry on next bar + FIFO multi-candle & concurrent append ---
+        t_xau = int(self.clock.now) - 10
+        xau = await mgr.on_signal_intent(SignalIntentRequest("XAU", "4h", "BUY", "now", t_xau, Decimal("3795.9")))
+        assert xau is not None
+
+        # Queue two closed candles before poll + concurrent candle arrival DURING balance HTTP await
+        self.clock.now += 14400
+        mgr.on_closed_candle("XAU", "4h", t_xau + 14400, candle_ohlc=(3750.0, 3760.0, 3100.0, 3150.0))
+        # Queue a timeout on DCA_1 market submit (call order: balance ok -> TP1 ok -> DCA_1 Timeout!)
+        exchange.queue_fault("POST:/api/v5/trade/order", asyncio.TimeoutError("dca drop before match"))
+
+        def _append_concurrent_candle(method: str, path: str, params: dict, body: dict):
+            mgr.on_closed_candle("XAU", "4h", t_xau + 28800, candle_ohlc=(3200.0, 3600.0, 3190.0, 3550.0))
+            return None
+
+        # Reset ETH pending candle first or only trigger XAU; let ETH queue drain alongside safely
+        exchange.queue_fault("GET:/api/v5/account/balance", _append_concurrent_candle)
+        await mgr.reconcile_and_process_cancellations()
+        dca_unk = mgr.store.get_order_by_role(xau.signal_key, "DCA_1")
+        assert dca_unk is not None and dca_unk.exchange_state == "unknown"
+        # Concurrent rebound candle (t_xau + 28800) MUST NOT be overwritten by reconcile updates!
+        xau_ps_mid = mgr.store.get_intent_by_signal_key(xau.signal_key).position_state or {}
+        self.assertIn(t_xau + 28800, [int(c["ts"]) for c in _collect_pending_candles(xau_ps_mid)])
+
+        # Next reconcile resolves unknown DCA_1 -> 51603 (not_found), and processes concurrent rebound candle -> resets hysteresis
+        await mgr.reconcile_and_process_cancellations()
+        self.assertEqual(mgr.store.get_order_by_role(xau.signal_key, "DCA_1").exchange_state, "not_found")
+        self.assertTrue(mgr.store.get_intent_by_signal_key(xau.signal_key).position_state["dca_trigger_reset"])
+
+        # Subsequent dropped candle re-arms DCA_1 (not_found -> submitting -> filled)!
+        self.clock.now += 14400
+        mgr.on_closed_candle("XAU", "4h", t_xau + 43200, candle_ohlc=(3500.0, 3510.0, 3100.0, 3150.0))
+        await mgr.reconcile_and_process_cancellations()
+        self.assertEqual(mgr.store.get_order_by_role(xau.signal_key, "DCA_1").exchange_state, "filled")
+
+        # --- Major 10: Concurrent DCA shifts pos avgPx right as G0 TP1 fills -> BE uses G0 avgPx, not post-DCA ---
+        xag = await mgr.on_signal_intent(
+            SignalIntentRequest("XAG", "4h", "BUY", "now", int(self.clock.now) - 10, Decimal("46.32"))
+        )
+        assert xag is not None
+        self.assertEqual(mgr.store.get_intent_by_signal_key(xag.signal_key).position_state["tp_gen_avg_px"]["0"], "46.32")
+        xag_tp1 = mgr.store.get_order_by_role(xag.signal_key, "TP1_G0")
+        assert xag_tp1 is not None
+        exchange.orders[xag_tp1.cl_ord_id]["accFillSz"] = xag_tp1.sz
+        exchange.orders[xag_tp1.cl_ord_id]["state"] = "filled"
+        # Simulate exchange position snapshot carrying lower avgPx (as if concurrent DCA averaged it down to 41.00)
+        exchange.set_position("XAG-USDT-SWAP", "12", "net", avg_px="41.00")
+        with patch.object(
+            mgr.okx_client,
+            "get_ticker",
+            return_value=TickerSnapshot("XAG-USDT-SWAP", Decimal("47.0"), Decimal("47.1"), Decimal("47.05"), self.clock.now),
+        ):
+            await mgr.reconcile_and_process_cancellations()
+        self.assertEqual(mgr.store.get_intent_by_signal_key(xag.signal_key).position_state["be_sl_price"], "46.32")
+
+    async def test_round2_majors_2_3_7_8_14_emergency_retry_tp_recovery_dca_partial_avgpx_and_be_recovery(self) -> None:
+        mgr, exchange, _ = self._build_manager(mode="TESTNET", equity_usdt="1000.0", max_active=4)
+        self.assertTrue(await mgr.reconcile_on_startup())
+        assert mgr.store is not None
+        t0 = int(self.clock.now) - 10
+
+        # --- Major 8: Missing avgPx on exchange position blocks TP placement (no stale planned_entry fallback) ---
+        def _strip_avg_px_once(method: str, path: str, params: dict, body: dict):
+            rows = []
+            for (inst_id, pos_side), pos_sz in exchange.positions.items():
+                if pos_sz == Decimal("0"):
+                    continue
+                rows.append({"instId": inst_id, "posSide": pos_side, "pos": str(pos_sz), "mgnMode": "isolated"})
+            return 200, {"code": "0", "msg": "", "data": rows}
+
+        # Strip avgPx on post-fill immediate TP check
+        exchange.queue_fault("GET:/api/v5/account/positions", _strip_avg_px_once)
+        btc = await mgr.on_signal_intent(SignalIntentRequest("BTC", "4h", "BUY", "now", t0, Decimal("44642.3")))
+        assert btc is not None
+        self.assertIsNone(mgr.store.get_order_by_role(btc.signal_key, "TP1_G0"))
+        # Also verify reconcile with missing avgPx returns reconciled=False and waits cleanly
+        exchange.queue_fault("GET:/api/v5/account/positions", _strip_avg_px_once)
+        res_no_avg = await mgr.reconcile_and_process_cancellations()
+        self.assertFalse(res_no_avg["reconciled"])
+        self.assertIsNone(mgr.store.get_order_by_role(btc.signal_key, "TP1_G0"))
+
+        # --- Major 3: TP2 timeout -> TP1 partial fill -> TP2 recovers using remaining uncovered qty ---
+        exchange.queue_fault("POST:/api/v5/trade/order", None)  # TP1 ok
+        exchange.queue_fault("POST:/api/v5/trade/order", asyncio.TimeoutError("tp2 dropped"))
+        await mgr.reconcile_and_process_cancellations()
+        tp1 = mgr.store.get_order_by_role(btc.signal_key, "TP1_G0")
+        tp2 = mgr.store.get_order_by_role(btc.signal_key, "TP2_G0")
+        tp3 = mgr.store.get_order_by_role(btc.signal_key, "TP3_G0")
+        assert tp1 is not None and tp2 is not None and tp3 is not None
+        self.assertEqual(tp2.exchange_state, "unknown")
+
+        # Partial fill TP1 (e.g. 0.30 of 0.67) + price above BE
+        exchange.simulate_order_fill(tp1.cl_ord_id, fill_sz="0.30")
+        pub2, _ = _make_offline_okx_client(self.clock)
+        priv2 = OKXPrivateClient(self.creds, simulated=True, requester=exchange, clock=self.clock)
+        mgr2 = ExecutionManager(
+            _make_phase3_config(self.db_path, mode="TESTNET", equity_usdt="1000.0", max_active=4),
+            okx_client=pub2,
+            clock=self.clock,
+            private_client=priv2,
+        )
+        with patch.object(
+            mgr2.okx_client,
+            "get_ticker",
+            return_value=TickerSnapshot("BTC-USDT-SWAP", Decimal("45090.0"), Decimal("45092.0"), Decimal("45091.0"), self.clock.now),
+        ):
+            self.assertTrue(await mgr2.reconcile_on_startup())
+        tp2_healed = mgr2.store.get_order_by_role(btc.signal_key, "TP2_G0")
+        assert tp2_healed is not None and tp2_healed.exchange_state == "live"
+        # Remaining uncovered qty = (1.68 - 0.30 = 1.38) - ((0.67 - 0.30 = 0.37) + 0.43 = 0.80) = 0.58!
+        self.assertEqual(Decimal(tp2_healed.sz), Decimal("0.58"))
+
+        # --- Major 14: BE_SL becomes `order_failed` while pos > 0 -> detects & places fresh BE_SL retry ---
+        be_row1 = mgr2.store.get_order_by_role(btc.signal_key, "BE_SL")
+        assert be_row1 is not None
+        exchange.algo_orders[be_row1.cl_ord_id]["state"] = "order_failed"
+        with patch.object(
+            mgr2.okx_client,
+            "get_ticker",
+            return_value=TickerSnapshot("BTC-USDT-SWAP", Decimal("45090.0"), Decimal("45092.0"), Decimal("45091.0"), self.clock.now),
+        ):
+            await mgr2.reconcile_and_process_cancellations()
+        be_row2 = mgr2.store.get_order_by_role(btc.signal_key, "BE_SL")
+        assert be_row2 is not None
+        self.assertNotEqual(be_row2.cl_ord_id, be_row1.cl_ord_id)
+        self.assertEqual(be_row2.exchange_state, "live")
+
+        # --- Major 2: BE_SL_EMERGENCY timeout -> resolved 51603 (`not_found`) while pos > 0 -> retries & closes ---
+        exchange.algo_orders[be_row2.cl_ord_id]["state"] = "canceled"
+        exchange.queue_fault("POST:/api/v5/trade/order", asyncio.TimeoutError("emergency timeout"))
+        with patch.object(
+            mgr2.okx_client,
+            "get_ticker",
+            return_value=TickerSnapshot("BTC-USDT-SWAP", Decimal("44500.0"), Decimal("44501.0"), Decimal("44500.5"), self.clock.now),
+        ):
+            r_em1 = await mgr2.reconcile_and_process_cancellations()
+            self.assertFalse(r_em1["reconciled"])
+            self.assertEqual(mgr2.store.get_order_by_role(btc.signal_key, "BE_SL_EMERGENCY").exchange_state, "unknown")
+            # Next reconcile resolves 51603 (`not_found`) AND immediately retries BE_SL_EMERGENCY cleanly!
+            r_em2 = await mgr2.reconcile_and_process_cancellations()
+            self.assertTrue(r_em2["reconciled"])
+        self.assertEqual(mgr2.store.get_order_by_role(btc.signal_key, "BE_SL_EMERGENCY").exchange_state, "filled")
+        await mgr2.reconcile_and_process_cancellations()
+        self.assertEqual(mgr2.store.get_intent_by_signal_key(btc.signal_key).status, IntentStatus.CLOSED_EXCHANGE.value)
+
+        # --- Major 7: Partial DCA fill (G0 -> G1), then remainder DCA fill -> rolls G1 -> G2 without bumping dca_count ---
+        eth = await mgr2.on_signal_intent(
+            SignalIntentRequest("ETH", "4h", "BUY", "now", int(self.clock.now) - 10, Decimal("1413.70"))
+        )
+        assert eth is not None
+        dca1_cl = make_client_order_id(eth.signal_key, "DCA_1")
+        mgr2.store.upsert_child_order(
+            intent_id=eth.intent_id or 0,
+            signal_key=eth.signal_key,
+            role="DCA_1",
+            order_data={
+                "inst_id": "ETH-USDT-SWAP",
+                "cl_ord_id": dca1_cl,
+                "side": "buy",
+                "pos_side": "net",
+                "ord_type": "limit",
+                "td_mode": "isolated",
+                "px": "1180.00",
+                "sz": "2.00",
+                "exchange_state": "live",
+            },
+            now_ts=int(self.clock.now),
+        )
+        exchange.orders[dca1_cl] = {
+            "instId": "ETH-USDT-SWAP",
+            "clOrdId": dca1_cl,
+            "ordId": "666001",
+            "side": "buy",
+            "posSide": "net",
+            "ordType": "limit",
+            "px": "1180.00",
+            "sz": "2.00",
+            "accFillSz": "0.50",
+            "avgPx": "1180.00",
+            "reduceOnly": False,
+            "state": "partially_filled",
+        }
+        base_eth = exchange.positions[("ETH-USDT-SWAP", "net")]
+        exchange.set_position("ETH-USDT-SWAP", str(base_eth + Decimal("0.50")), "net", avg_px="1360.0")
+        await mgr2.reconcile_and_process_cancellations()
+        st_part = mgr2.store.get_intent_by_signal_key(eth.signal_key).position_state
+        assert st_part is not None
+        self.assertEqual(st_part["dca_count"], 1)
+        self.assertEqual(st_part["tp_generation"], 1)
+        self.assertEqual(mgr2.store.get_order_by_role(eth.signal_key, "TP1_G1").exchange_state, "live")
+
+        # Remainder 1.50 fills on DCA_1 -> tp_generation MUST advance G1 -> G2 while keeping dca_count == 1
+        exchange.simulate_order_fill(dca1_cl, fill_sz="1.50", fill_px="1180.00")
+        await mgr2.reconcile_and_process_cancellations()
+        st_full = mgr2.store.get_intent_by_signal_key(eth.signal_key).position_state
+        assert st_full is not None
+        self.assertEqual(st_full["dca_count"], 1)
+        self.assertEqual(st_full["tp_generation"], 2)
+        self.assertEqual(mgr2.store.get_order_by_role(eth.signal_key, "TP1_G1").exchange_state, "canceled")
+        tp1_g2 = mgr2.store.get_order_by_role(eth.signal_key, "TP1_G2")
+        assert tp1_g2 is not None and tp1_g2.exchange_state == "live"
+        self.assertEqual(
+            sum(Decimal(mgr2.store.get_order_by_role(eth.signal_key, f"{p}_G2").sz) for p in ("TP1", "TP2", "TP3")),
+            base_eth + Decimal("2.00"),
+        )
+
+    async def test_round2_majors_6_11_12_13_engine_tail_cleanup_conflict_unverified_and_pagination(self) -> None:
+        from execution.position_manager import RECON_UNVERIFIED
+
+        # --- Major 13: Pagination fails closed on missing IDs or duplicate non-advancing cursor ---
+        exchange = FakeOKXDemoExchange(self.creds, pos_mode="net_mode")
+        client = OKXPrivateClient(self.creds, simulated=True, requester=exchange, clock=self.clock)
+        exchange.queue_fault(
+            "GET:/api/v5/trade/orders-algo-pending",
+            (200, {"code": "0", "msg": "", "data": [{"instId": "BTC-USDT-SWAP", "state": "live"}, {"instId": "BTC-USDT-SWAP", "state": "live"}]}),
+        )
+        res_missing_id = await client.get_pending_algo_orders(ord_type="conditional", inst_type="SWAP", page_limit=2)
+        self.assertFalse(res_missing_id.ok)
+
+        dup_page = (
+            200,
+            {
+                "code": "0",
+                "msg": "",
+                "data": [
+                    {"instId": "BTC-USDT-SWAP", "algoId": "101", "algoClOrdId": "a1", "state": "live"},
+                    {"instId": "BTC-USDT-SWAP", "algoId": "102", "algoClOrdId": "a2", "state": "live"},
+                ],
+            },
+        )
+        exchange.queue_fault("GET:/api/v5/trade/orders-algo-pending", dup_page)
+        exchange.queue_fault("GET:/api/v5/trade/orders-algo-pending", dup_page)
+        res_dup_cursor = await client.get_pending_algo_orders(ord_type="conditional", inst_type="SWAP", page_limit=2)
+        self.assertFalse(res_dup_cursor.ok)
+
+        # --- Major 11 & Major 12: Cleanup 51603 conflict while TP1 pending + RECON_UNVERIFIED never masked ---
+        mgr, exchange, _ = self._build_manager(mode="TESTNET", equity_usdt="1000.0", max_active=1)
+        self.assertTrue(await mgr.reconcile_on_startup())
+        assert mgr.store is not None
+        t0 = int(self.clock.now) - 10
+        btc = await mgr.on_signal_intent(SignalIntentRequest("BTC", "4h", "BUY", "now", t0, Decimal("44642.3")))
+        assert btc is not None
+        tp1 = mgr.store.get_order_by_role(btc.signal_key, "TP1_G0")
+        tp2 = mgr.store.get_order_by_role(btc.signal_key, "TP2_G0")
+        assert tp1 is not None and tp2 is not None
+
+        # Major 12: TP1 fills (any_updated=True) while TP2 query fails (all_verified=False) -> MUST return RECON_UNVERIFIED!
+        exchange.simulate_order_fill(tp1.cl_ord_id, fill_sz="0.10")
+        exchange.queue_fault("GET:/api/v5/trade/order", None)  # TP1 ok -> updated!
+        exchange.queue_fault("GET:/api/v5/trade/order", asyncio.TimeoutError("tp2 query timeout"))
+        with patch.object(
+            mgr.okx_client,
+            "get_ticker",
+            return_value=TickerSnapshot("BTC-USDT-SWAP", Decimal("45090.0"), Decimal("45092.0"), Decimal("45091.0"), self.clock.now),
+        ):
+            outcome, _, _ = await mgr.position_manager.sync_and_manage_filled_intent(
+                btc,
+                (await mgr.private_client.get_positions(inst_type="SWAP")).data,
+                {tp1.cl_ord_id, tp2.cl_ord_id},
+                set(),
+            )
+            self.assertEqual(outcome, RECON_UNVERIFIED)
+
+        # Major 11: pos==0 while TP1 still in pending, cancel_order times out & get_order falsely reports 51603 -> stay FILLED!
+        exchange.set_position("BTC-USDT-SWAP", "0", "net")
+        exchange.queue_fault("POST:/api/v5/trade/cancel-order", asyncio.TimeoutError("cancel timeout"))
+        exchange.queue_fault("GET:/api/v5/trade/order", (200, {"code": "51603", "msg": "transient", "data": []}))
+        r_conflict = await mgr.reconcile_and_process_cancellations()
+        self.assertFalse(r_conflict["reconciled"])
+        still_open = mgr.store.get_intent_by_signal_key(btc.signal_key)
+        assert still_open is not None
+        self.assertEqual(still_open.status, IntentStatus.FILLED.value)
+        self.assertTrue(still_open.position_state["cleanup_pending"])
+        self.assertEqual(exchange.orders[tp1.cl_ord_id]["state"], "partially_filled")
+
+        # Restore normal cancel -> clean close
+        r_clean = await mgr.reconcile_and_process_cancellations()
+        self.assertTrue(r_clean["reconciled"])
+        self.assertEqual(mgr.store.get_intent_by_signal_key(btc.signal_key).status, IntentStatus.CLOSED_EXCHANGE.value)
+
+        # --- Major 6: engine.py active candle forwarding for FILLED when paper track closed ---
+        t1 = int(self.clock.now) - 10
+        eth = await mgr.on_signal_intent(SignalIntentRequest("ETH", "4h", "BUY", "now", t1, Decimal("1413.70")))
+        assert eth is not None
+        self.assertIsNone(mgr.get_pending_intent("ETH", "4h"))
+        active_filled = mgr.get_active_candle_intent("ETH", "4h")
+        assert active_filled is not None and active_filled.signal_key == eth.signal_key
+
+        # Call on_closed_candle directly via _TESTNET_CANDLE_WITH_FILLED_STATUSES and confirm pending_dca_candles populated
+        self.clock.now += 14400
+        mgr.on_closed_candle("ETH", "4h", t1 + 14400, candle_ohlc=(1400.0, 1410.0, 1150.0, 1160.0))
+        eth_q = mgr.store.get_intent_by_signal_key(eth.signal_key).position_state.get("pending_dca_candles", [])
+        self.assertEqual([int(c["ts"]) for c in eth_q], [t1 + 14400])

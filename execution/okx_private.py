@@ -455,19 +455,24 @@ class OKXPrivateClient:
             page_rows = resp.data
             if not page_rows:
                 break
-            added = 0
+            new_unique = 0
             last_id = ""
+            page_missing_id = False
             for row in page_rows:
                 item_id = str(row.get(id_field, "") or "").strip()
-                if item_id:
+                if not item_id:
+                    page_missing_id = True
+                else:
                     last_id = item_id
                     if item_id in seen_ids:
                         continue
                     seen_ids.add(item_id)
+                    new_unique += 1
                 all_rows.append(row)
-                added += 1
-            if len(page_rows) < limit_val or not last_id or added == 0:
+            if len(page_rows) < limit_val:
                 break
+            if page_missing_id or not last_id or new_unique == 0:
+                return _invalid_envelope(last_resp.http_status, "INVALID_PAGINATION_CURSOR")
             after = last_id
 
         assert last_resp is not None

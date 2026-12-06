@@ -1299,5 +1299,17 @@ class ExecutionManager:
             return None
         return self.store.get_pending_intent(asset, timeframe, allowed_statuses=allowed)
 
+    def get_active_candle_intent(self, asset: str, timeframe: str) -> Optional[ExecutionIntent]:
+        """Return active intent needing closed-candle OHLC updates (includes `FILLED` `now` intents in TESTNET)."""
+        if not self.is_enabled or self.store is None:
+            return None
+        if self.config.mode == ExecutionMode.SHADOW:
+            allowed: Optional[tuple[str, ...]] = _SHADOW_CANDLE_STATUSES
+        elif self.config.mode == ExecutionMode.TESTNET:
+            allowed = _TESTNET_CANDLE_WITH_FILLED_STATUSES
+        else:
+            return None
+        return self.store.get_pending_intent(asset, timeframe, allowed_statuses=allowed, entry_type_filter=None)
+
     def build_signal_key(self, asset: str, timeframe: str, signal_candle_ts: int, direction: str) -> str:
         return make_signal_key(asset, timeframe, signal_candle_ts, direction)

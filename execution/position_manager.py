@@ -14,7 +14,7 @@ from execution.models import (
 )
 from execution.okx_private import OKXApiResponse, OKXPrivateClient, redact_okx_secrets
 from execution.okx_specs import OKXPublicClient
-from execution.sizing import build_tp_ladder_for_position, compute_dca_order_qty, round_to_tick
+from execution.sizing import build_tp_ladder_for_position, compute_dca_order_qty, floor_to_step, round_to_tick
 from execution.store import ExecutionStore
 
 logger = logging.getLogger("IndicatorEngine.Execution.Position")
@@ -27,6 +27,7 @@ TERMINAL_REGULAR_ORDER_STATES = frozenset({"filled", "canceled", "rejected", "no
 TERMINAL_ALGO_ORDER_STATES = frozenset({"effective", "canceled", "order_failed", "rejected", "not_found"})
 VALID_OKX_ORDER_STATES = frozenset({"live", "partially_filled", "filled", "canceled", "mmp_canceled"})
 VALID_OKX_ALGO_STATES = frozenset({"live", "pause", "effective", "canceled", "order_failed", "partially_effective"})
+ACTIVE_ALGO_ORDER_STATES = frozenset({"live", "pause", "partially_effective"})
 IMMEDIATE_SL_BREACH_CODES = frozenset({"51006", "51277", "51279", "51280"})
 
 
@@ -108,33 +109,29 @@ def find_matching_position_sz(
     pos_side: Optional[str],
     td_mode: str = "isolated",
 ) -> Optional[Decimal]:
-    """
-    Return absolute open position size matching an order's instrument, direction, and margin mode.
-    Returns None if any position row for `inst_id` has missing/unparseable `pos`.
-    """
+    """Sum matching exchange position contract sizes for (instId, side/posSide, tdMode)."""
     side_norm = str(side or "").strip().lower()
     exp_ps = str(pos_side or "").strip().lower() or None
     exp_mgn = str(td_mode or "isolated").strip().lower()
-    matched = Decimal("0")
+    total = Decimal("0")
     for row in positions:
         if str(row.get("instId", "") or "").strip() != inst_id:
             continue
         pos_dec = parse_finite_decimal(row.get("pos"))
         if pos_dec is None:
             return None
-        if abs(pos_dec) <= Decimal("0"):
+        if abs(pos_dec) == Decimal("0"):
             continue
-        row_mgn = str(row.get("mgnMode", "") or "").strip().lower()
-        if row_mgn != exp_mgn:
+        if str(row.get("mgnMode", "") or "").strip().lower() != exp_mgn:
             continue
         row_ps = str(row.get("posSide", "") or "").strip().lower()
         if exp_ps in ("long", "short"):
             if row_ps == exp_ps:
-                matched += abs(pos_dec)
+                total += abs(pos_dec)
         elif row_ps in ("", "net"):
             if (side_norm == "buy" and pos_dec > 0) or (side_norm == "sell" and pos_dec < 0):
-                matched += abs(pos_dec)
-    return matched
+                total += abs(pos_dec)
+    return total
 
 
 def find_matching_position_avg_px(
@@ -178,6 +175,18 @@ def _parse_tp_generation_from_role(role: str) -> Optional[int]:
         return None
 
 
+def _collect_pending_candles(pos_state: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """Read normalized chronological queue of pending closed candles from `position_state`."""
+    candles: dict[int, dict[str, Any]] = {}
+    legacy = pos_state.get("pending_dca_candle")
+    if isinstance(legacy, Mapping) and int(legacy.get("ts", 0) or 0) > 0:
+        candles[int(legacy["ts"])] = dict(legacy)
+    for item in (pos_state.get("pending_dca_candles") or []):
+        if isinstance(item, Mapping) and int(item.get("ts", 0) or 0) > 0:
+            candles[int(item["ts"])] = dict(item)
+    return [candles[ts] for ts in sorted(candles)]
+
+
 class PositionLifecycleManager:
     """Handles post-fill X5-DCA lifecycle (3 TP reduceOnly, capped DCA, TP1->BE SL lock, cleanup)."""
 
@@ -199,29 +208,32 @@ class PositionLifecycleManager:
         creds = getattr(self.private_client, "_credentials", None)
         return redact_okx_secrets(str(raw or ""), creds)
 
-    async def _reopen_or_upsert_order(
+    async def _prepare_retryable_child_order(
         self,
         intent: ExecutionIntent,
         role: str,
         order_data: Mapping[str, Any],
         now_ts: int,
+        allow_new_suffix_states: tuple[str, ...] = (),
         event_type: str = "",
         details: Optional[dict[str, Any]] = None,
     ) -> tuple[ExecutionOrder, bool]:
         """
-        Commit-Before-Submit helper for child orders.
-        If a prior record with same `cl_ord_id` had state `'not_found'` (confirmed 51603 absent on OKX),
-        safely re-arms it back to `'submitting'` inside SQLite before retrying.
+        Single Commit-Before-Submit helper for regular & algo child orders:
+        - If absent: insert row with deterministic `make_client_order_id(signal_key, role)`.
+        - If `not_found`/`rejected`: atomically re-arm existing `cl_ord_id` back to `'submitting'`.
+        - If `allow_new_suffix_states` matches (e.g. `canceled`/`order_failed` on `BE_SL`/`BE_SL_EMERGENCY`/`TP`):
+          generate a deterministic retry suffix `role:R{n}` so OKX receives a fresh `clOrdId`/`algoClOrdId`.
         """
         assert intent.intent_id is not None
-        cl_id = str(order_data["cl_ord_id"])
-        existing = self.store.get_order_by_cl_ord_id(cl_id)
+        existing = self.store.get_order_by_role(intent.signal_key, role)
         if existing is not None:
-            if existing.exchange_state in ("not_found", "rejected") and role == "BE_SL":
+            if existing.exchange_state in ("not_found", "rejected"):
                 updated = self.store.update_order_by_cl_ord_id(
-                    cl_id,
+                    existing.cl_ord_id,
                     now_ts=now_ts,
                     order_updates={
+                        "ord_id": None,
                         "sz": str(order_data["sz"]),
                         "px": order_data.get("px"),
                         "exchange_state": "submitting",
@@ -232,19 +244,37 @@ class PositionLifecycleManager:
                     details=details,
                 )
                 return updated or existing, True
+            if existing.exchange_state in allow_new_suffix_states:
+                prior_attempts = len([o for o in self.store.list_orders(intent.signal_key) if o.role == role])
+                retry_cl_id = make_client_order_id(intent.signal_key, f"{role}:R{prior_attempts}")
+                new_payload = dict(order_data)
+                new_payload["cl_ord_id"] = retry_cl_id
+                return self.store.upsert_child_order(
+                    intent_id=intent.intent_id,
+                    signal_key=intent.signal_key,
+                    role=role,
+                    order_data=new_payload,
+                    now_ts=now_ts,
+                    event_type=event_type,
+                    details=details,
+                )
             return existing, False
+
+        fresh_payload = dict(order_data)
+        if not fresh_payload.get("cl_ord_id"):
+            fresh_payload["cl_ord_id"] = make_client_order_id(intent.signal_key, role)
         return self.store.upsert_child_order(
             intent_id=intent.intent_id,
             signal_key=intent.signal_key,
             role=role,
-            order_data=order_data,
+            order_data=fresh_payload,
             now_ts=now_ts,
             event_type=event_type,
             details=details,
         )
 
     async def _sync_regular_child_order(self, order: ExecutionOrder, inst_id: str) -> tuple[ExecutionOrder, bool, bool]:
-        """Query OKX for one non-terminal regular child order. Returns (order, updated, verified)."""
+        """Query OKX for one regular child order. Returns (order, updated, verified)."""
         now_ts = int(self._clock())
         q_resp = await self.private_client.get_order(
             inst_id=inst_id,
@@ -335,12 +365,15 @@ class PositionLifecycleManager:
 
     async def _cancel_and_verify_regular_order(self, order: ExecutionOrder) -> tuple[ExecutionOrder, bool]:
         """Cancel a regular limit/market child order and verify terminal exchange state."""
-        await self.private_client.cancel_order(
+        c_resp = await self.private_client.cancel_order(
             inst_id=order.inst_id,
             cl_ord_id=order.cl_ord_id,
             ord_id=order.ord_id,
         )
+        cancel_confirmed = c_resp.ok or c_resp.s_code in ("51400", "51603") or c_resp.code == "51603"
         synced, _, verified = await self._sync_regular_child_order(order, order.inst_id)
+        if synced.exchange_state == "not_found" and not cancel_confirmed:
+            return synced, False
         return synced, verified and (synced.exchange_state in TERMINAL_REGULAR_ORDER_STATES)
 
     async def _cancel_and_verify_algo_order(self, order: ExecutionOrder) -> tuple[ExecutionOrder, bool]:
@@ -348,8 +381,11 @@ class PositionLifecycleManager:
         item: dict[str, str] = {"instId": order.inst_id, "algoClOrdId": order.cl_ord_id}
         if order.ord_id:
             item["algoId"] = order.ord_id
-        await self.private_client.cancel_algo_orders([item])
+        c_resp = await self.private_client.cancel_algo_orders([item])
+        cancel_confirmed = c_resp.ok or c_resp.s_code in ("51400", "51603") or c_resp.code == "51603"
         synced, _, verified = await self._sync_algo_order(order)
+        if synced.exchange_state == "not_found" and not cancel_confirmed:
+            return synced, False
         return synced, verified and (synced.exchange_state in TERMINAL_ALGO_ORDER_STATES)
 
     async def _trigger_be_sl_emergency(
@@ -357,19 +393,16 @@ class PositionLifecycleManager:
         intent: ExecutionIntent,
         entry_order: ExecutionOrder,
         pos_sz: Decimal,
-        pos_state: dict[str, Any],
         reason: str,
     ) -> bool:
-        """Close remaining position immediately via market reduceOnly when breakeven is already breached."""
+        """Close remaining position immediately via market reduceOnly when breakeven is breached."""
         now_ts = int(self._clock())
         close_side = "sell" if entry_order.side.lower() == "buy" else "buy"
-        cl_id = make_client_order_id(intent.signal_key, "BE_SL_EMERGENCY")
-        em_order, created = await self._reopen_or_upsert_order(
+        em_order, created = await self._prepare_retryable_child_order(
             intent,
             "BE_SL_EMERGENCY",
             {
                 "inst_id": entry_order.inst_id,
-                "cl_ord_id": cl_id,
                 "side": close_side,
                 "pos_side": entry_order.pos_side,
                 "ord_type": "market",
@@ -379,21 +412,21 @@ class PositionLifecycleManager:
                 "exchange_state": "submitting",
             },
             now_ts=now_ts,
+            allow_new_suffix_states=("canceled", "filled"),
             event_type="BE_SL_EMERGENCY_SUBMITTING",
             details={"reason": reason, "sz": str(pos_sz)},
         )
-        pos_state["be_sl_active"] = True
-        pos_state["be_sl_emergency"] = True
-        self.store.update_position_state(
+        cl_id = em_order.cl_ord_id
+        self.store.merge_position_state(
             intent.signal_key,
-            pos_state,
+            updates={"be_sl_active": True, "be_sl_emergency": True},
             now_ts=now_ts,
             event_type="BE_SL_EMERGENCY_TRIGGERED",
             reason_code=reason,
             details={"cl_ord_id": cl_id, "sz": str(pos_sz)},
         )
-        if not created and em_order.exchange_state not in ("submitting", "not_found"):
-            return True
+        if not created:
+            return em_order.exchange_state not in ("submitting", "unknown")
 
         p_resp = await self.private_client.place_order(
             inst_id=entry_order.inst_id,
@@ -435,24 +468,165 @@ class PositionLifecycleManager:
             now_ts=after_ts,
             order_updates={"ord_id": ord_id, "exchange_state": "live"},
         )
-        await self._sync_regular_child_order(
+        _, _, ver = await self._sync_regular_child_order(
             self.store.get_order_by_cl_ord_id(cl_id) or em_order,
             entry_order.inst_id,
         )
-        return True
+        return ver
+
+    async def _ensure_be_protection(
+        self,
+        intent: ExecutionIntent,
+        entry_order: ExecutionOrder,
+        spec: Any,
+        pos_sz: Decimal,
+        pos_avg_px: Optional[Decimal],
+        pos_state: dict[str, Any],
+    ) -> tuple[bool, bool, bool]:
+        """
+        Ensure active breakeven protection when `dca_locked` is True and `pos_sz > 0`.
+        Verifies live state of `BE_SL` / `BE_SL_EMERGENCY` every cycle (recovers `order_failed`,
+        `not_found`, and timed-out emergency closes instead of trusting stale booleans).
+        Returns `(any_updated, all_verified, pos_mutated)`.
+        """
+        any_updated = False
+        all_verified = True
+        pos_mutated = False
+
+        em_ord = self.store.get_order_by_role(intent.signal_key, "BE_SL_EMERGENCY")
+        if em_ord is not None and em_ord.exchange_state in ("submitting", "unknown"):
+            return False, False, False
+
+        if pos_state.get("be_sl_emergency"):
+            ok_em = await self._trigger_be_sl_emergency(intent, entry_order, pos_sz, "BE_SL_EMERGENCY_RETRY")
+            return True, ok_em, True
+
+        be_existing = self.store.get_order_by_role(intent.signal_key, "BE_SL")
+        if be_existing is not None and be_existing.exchange_state in ("submitting", "unknown"):
+            return False, False, False
+        if be_existing is not None and be_existing.exchange_state in ACTIVE_ALGO_ORDER_STATES:
+            if not pos_state.get("be_sl_active"):
+                self.store.merge_position_state(intent.signal_key, updates={"be_sl_active": True}, now_ts=int(self._clock()))
+                any_updated = True
+            return any_updated, True, False
+
+        # BE_SL is missing, rejected, order_failed, canceled, not_found, or effective while pos_sz > 0
+        raw_be = parse_non_negative_decimal(pos_state.get("be_sl_price")) or pos_avg_px
+        if raw_be is None or raw_be <= Decimal("0") or spec is None:
+            return any_updated, False, False
+        sl_px = round_to_tick(raw_be, spec.tick_sz)
+
+        ticker = await self.okx_public.get_ticker(intent.asset)
+        already_breached = False
+        if ticker is not None:
+            if intent.direction == "BUY" and ticker.bid <= sl_px:
+                already_breached = True
+            elif intent.direction == "SELL" and ticker.ask >= sl_px:
+                already_breached = True
+
+        if already_breached:
+            ok_em = await self._trigger_be_sl_emergency(intent, entry_order, pos_sz, "BE_SL_PRICE_ALREADY_BREACHED")
+            return True, ok_em, True
+
+        close_side = "sell" if entry_order.side.lower() == "buy" else "buy"
+        be_row, _ = await self._prepare_retryable_child_order(
+            intent,
+            "BE_SL",
+            {
+                "inst_id": entry_order.inst_id,
+                "side": close_side,
+                "pos_side": entry_order.pos_side,
+                "ord_type": "conditional",
+                "td_mode": entry_order.td_mode,
+                "px": str(sl_px),
+                "sz": str(pos_sz),
+                "exchange_state": "submitting",
+            },
+            now_ts=int(self._clock()),
+            allow_new_suffix_states=("canceled", "order_failed", "effective"),
+        )
+        algo_cl_id = be_row.cl_ord_id
+        sl_resp = await self.private_client.place_algo_order(
+            inst_id=entry_order.inst_id,
+            td_mode=entry_order.td_mode,
+            side=close_side,
+            sz=str(pos_sz),
+            sl_trigger_px=str(sl_px),
+            algo_cl_ord_id=algo_cl_id,
+            sl_ord_px="-1",
+            sl_trigger_px_type=self.config.sl_trigger_px_type,
+            reduce_only=True,
+            pos_side=entry_order.pos_side,
+        )
+        after_sl_ts = int(self._clock())
+        any_updated = True
+        pos_mutated = True
+        err_code = sl_resp.s_code or sl_resp.code
+        if sl_resp.ok:
+            algo_id = str(sl_resp.data[0].get("algoId", "") or "").strip() or None
+            self.store.update_order_by_cl_ord_id(
+                algo_cl_id,
+                now_ts=after_sl_ts,
+                order_updates={"ord_id": algo_id, "exchange_state": "live"},
+                event_type="BE_SL_PLACED",
+                details={"algo_cl_ord_id": algo_cl_id, "algo_id": algo_id, "sl_px": str(sl_px), "sz": str(pos_sz)},
+            )
+            self.store.merge_position_state(
+                intent.signal_key,
+                updates={"be_sl_active": True, "be_sl_price": str(sl_px)},
+                now_ts=after_sl_ts,
+            )
+        elif err_code in IMMEDIATE_SL_BREACH_CODES:
+            self.store.update_order_by_cl_ord_id(
+                algo_cl_id,
+                now_ts=after_sl_ts,
+                order_updates={
+                    "exchange_state": "rejected",
+                    "last_error_code": err_code,
+                    "last_error_msg": self._safe_err(sl_resp.s_msg or sl_resp.msg),
+                },
+            )
+            ok_em = await self._trigger_be_sl_emergency(intent, entry_order, pos_sz, f"BE_SL_REJECT_{err_code}")
+            return True, ok_em, True
+        elif is_timeout_or_transport(sl_resp):
+            self.store.update_order_by_cl_ord_id(
+                algo_cl_id,
+                now_ts=after_sl_ts,
+                order_updates={
+                    "exchange_state": "unknown",
+                    "last_error_code": err_code or "TRANSPORT",
+                    "last_error_msg": self._safe_err(sl_resp.s_msg or sl_resp.msg),
+                },
+            )
+            self.store.merge_position_state(intent.signal_key, updates={"be_sl_active": False}, now_ts=after_sl_ts)
+            all_verified = False
+        else:
+            self.store.update_order_by_cl_ord_id(
+                algo_cl_id,
+                now_ts=after_sl_ts,
+                order_updates={
+                    "exchange_state": "rejected",
+                    "last_error_code": err_code or "REJECTED",
+                    "last_error_msg": self._safe_err(sl_resp.s_msg or sl_resp.msg),
+                },
+            )
+            self.store.merge_position_state(intent.signal_key, updates={"be_sl_active": False}, now_ts=after_sl_ts)
+            all_verified = False
+
+        return any_updated, all_verified, pos_mutated
 
     async def _ensure_tp_ladder(
         self,
         intent: ExecutionIntent,
         entry_order: ExecutionOrder,
         spec: Any,
-        avg_px: Decimal,
+        avg_px: Optional[Decimal],
         pos_sz: Decimal,
         tp_gen: int,
     ) -> tuple[bool, bool]:
         """
         Cancel any prior-generation TPs and place/heal missing TP legs for `G{tp_gen}`.
-        Returns `(any_updated, all_verified)`.
+        Requires valid exchange `avg_px > 0`. Returns `(any_updated, all_verified)`.
         """
         orders = self.store.list_orders(intent.signal_key)
         any_updated = False
@@ -464,7 +638,7 @@ class PositionLifecycleManager:
         for o in orders:
             gen = _parse_tp_generation_from_role(o.role)
             if gen is not None and gen < tp_gen and o.exchange_state not in TERMINAL_REGULAR_ORDER_STATES:
-                synced, terminated = await self._cancel_and_verify_regular_order(o)
+                _, terminated = await self._cancel_and_verify_regular_order(o)
                 any_updated = True
                 if not terminated:
                     old_tp_pending = True
@@ -472,7 +646,11 @@ class PositionLifecycleManager:
         if old_tp_pending:
             return any_updated, False
 
-        # 2. Inspect current-generation TPs already created
+        # [R4 / Major 8] Require valid live exchange avgPx before creating/recalibrating TPs
+        if spec is None or avg_px is None or avg_px <= Decimal("0"):
+            return any_updated, False
+
+        # 2. Inspect current-generation TPs using latest row per prefix
         cur_gen_by_prefix: dict[str, ExecutionOrder] = {}
         any_cur_gen_filled = False
         for o in self.store.list_orders(intent.signal_key):
@@ -484,8 +662,8 @@ class PositionLifecycleManager:
                 if filled_d > Decimal("0") or o.exchange_state == "filled":
                     any_cur_gen_filled = True
 
-        # If a leg in this generation is unknown/submitting, do not place duplicates before Step A syncs it
-        for prefix, existing in cur_gen_by_prefix.items():
+        # Do not place duplicates while any leg in this generation is submitting or unknown
+        for existing in cur_gen_by_prefix.values():
             if existing.exchange_state in ("submitting", "unknown"):
                 return any_updated, False
 
@@ -500,25 +678,35 @@ class PositionLifecycleManager:
         if not ladder:
             return any_updated, False
 
-        # If some TPs in G{tp_gen} already filled (e.g. TP1 partial/full on crash recovery), size only unplaced legs over remaining pos_sz
+        # Record the exact avgPx governing this generation (`G{tp_gen}`) for accurate BE_SL locking
+        self.store.merge_position_state(
+            intent.signal_key,
+            tp_gen_avg_px_entry=(str(tp_gen), str(avg_px)),
+            now_ts=int(self._clock()),
+        )
+
+        # If any leg in G{tp_gen} already filled (e.g. TP1 partial/full on crash recovery), cover only uncovered qty
         if any_cur_gen_filled:
-            missing_legs = [leg for leg in ladder if leg[0] not in cur_gen_by_prefix]
+            missing_legs = [
+                leg
+                for leg in ladder
+                if leg[0] not in cur_gen_by_prefix
+                or cur_gen_by_prefix[leg[0]].exchange_state in ("not_found", "rejected", "canceled")
+            ]
             if not missing_legs:
                 return any_updated, all_verified
-            # Rebalance remaining pos_sz proportionally across missing legs using first missing leg as TP1/etc.
-            live_covered_sz = sum(
-                parse_non_negative_decimal(o.sz) or Decimal("0")
-                for o in cur_gen_by_prefix.values()
-                if o.exchange_state in ("live", "partially_filled")
-            )
+            live_covered_sz = Decimal("0")
+            for o in cur_gen_by_prefix.values():
+                if o.exchange_state in ("live", "partially_filled"):
+                    o_sz = parse_non_negative_decimal(o.sz) or Decimal("0")
+                    o_fill = parse_non_negative_decimal(o.filled_sz) or Decimal("0")
+                    live_covered_sz += max(Decimal("0"), o_sz - o_fill)
             uncovered_sz = pos_sz - live_covered_sz
             if uncovered_sz < spec.min_sz:
                 return any_updated, all_verified
             if len(missing_legs) == 1:
                 legs_to_place = [(missing_legs[0][0], missing_legs[0][1], uncovered_sz)]
             else:
-                # 2 remaining legs: TP2 + TP3
-                from execution.sizing import floor_to_step
                 rem_first = floor_to_step(uncovered_sz * Decimal("0.58"), spec.lot_sz)
                 rem_last = (uncovered_sz - rem_first).normalize()
                 if rem_first >= spec.min_sz and rem_last >= spec.min_sz and (rem_first + rem_last) == uncovered_sz:
@@ -536,44 +724,26 @@ class PositionLifecycleManager:
             if existing is not None and existing.exchange_state in ("live", "partially_filled", "filled"):
                 continue
             role = f"{prefix}_G{tp_gen}"
-            # Keep deterministic clOrdId on initial placement; only suffix if rejected/canceled before fill
-            if existing is None or existing.exchange_state == "not_found":
-                cl_id = existing.cl_ord_id if existing is not None else make_client_order_id(intent.signal_key, role)
-            else:
+            tp_row, created_or_rearmed = await self._prepare_retryable_child_order(
+                intent,
+                role,
+                {
+                    "inst_id": entry_order.inst_id,
+                    "side": close_side,
+                    "pos_side": entry_order.pos_side,
+                    "ord_type": "limit",
+                    "td_mode": entry_order.td_mode,
+                    "px": str(tp_px),
+                    "sz": str(tp_sz),
+                    "exchange_state": "submitting",
+                },
+                now_ts=int(self._clock()),
+                allow_new_suffix_states=("canceled",),
+            )
+            if not created_or_rearmed and tp_row.exchange_state != "submitting":
                 continue
 
-            now_ts = int(self._clock())
-            if existing is None:
-                row_ord, _ = self.store.upsert_child_order(
-                    intent_id=intent.intent_id or 0,
-                    signal_key=intent.signal_key,
-                    role=role,
-                    order_data={
-                        "inst_id": entry_order.inst_id,
-                        "cl_ord_id": cl_id,
-                        "side": close_side,
-                        "pos_side": entry_order.pos_side,
-                        "ord_type": "limit",
-                        "td_mode": entry_order.td_mode,
-                        "px": str(tp_px),
-                        "sz": str(tp_sz),
-                        "exchange_state": "submitting",
-                    },
-                    now_ts=now_ts,
-                )
-            else:
-                row_ord = self.store.update_order_by_cl_ord_id(
-                    cl_id,
-                    now_ts=now_ts,
-                    order_updates={
-                        "px": str(tp_px),
-                        "sz": str(tp_sz),
-                        "exchange_state": "submitting",
-                        "last_error_code": None,
-                        "last_error_msg": None,
-                    },
-                ) or existing
-
+            cl_id = tp_row.cl_ord_id
             p_resp = await self.private_client.place_order(
                 inst_id=entry_order.inst_id,
                 td_mode=entry_order.td_mode,
@@ -619,7 +789,6 @@ class PositionLifecycleManager:
                 event_type="TP_ORDER_PLACED",
                 details={"role": role, "px": str(tp_px), "sz": str(tp_sz), "ord_id": ord_id},
             )
-            _ = row_ord
 
         return any_updated, all_verified
 
@@ -668,9 +837,9 @@ class PositionLifecycleManager:
         if pos_sz is None:
             return RECON_UNVERIFIED, False, False
 
-        # Step B: Initialize/update position state & detect TP1 fill lock
-        pos_state: dict[str, Any] = dict(intent.position_state or {})
-        spec = await self.okx_public.get_spec(intent.asset)
+        latest_intent = self.store.get_intent_by_signal_key(intent.signal_key) or intent
+        pos_state: dict[str, Any] = dict(latest_intent.position_state or {})
+        spec = await self.okx_public.get_spec(latest_intent.asset)
         pos_avg_px = find_matching_position_avg_px(
             positions_data,
             entry_order.inst_id,
@@ -679,95 +848,131 @@ class PositionLifecycleManager:
             td_mode=entry_order.td_mode,
         )
         entry_avg_px = parse_non_negative_decimal(entry_order.avg_px)
-        planned_px = parse_non_negative_decimal(intent.planned_entry)
         prev_known_avg = parse_non_negative_decimal(pos_state.get("last_known_avg_px"))
-        active_avg_px = (
-            pos_avg_px
-            or prev_known_avg
-            or (entry_avg_px if (entry_avg_px is not None and entry_avg_px > Decimal("0")) else None)
-            or planned_px
-            or Decimal("0")
-        )
+        fallback_avg = pos_avg_px or prev_known_avg or (entry_avg_px if (entry_avg_px and entry_avg_px > 0) else None)
 
+        state_updates: dict[str, Any] = {}
         entry_filled_dec = parse_non_negative_decimal(entry_order.filled_sz) or parse_non_negative_decimal(entry_order.sz) or Decimal("0")
-        if "initial_entry_avg_px" not in pos_state and active_avg_px > Decimal("0"):
-            pos_state["initial_entry_avg_px"] = str(active_avg_px)
-        if "initial_entry_notional" not in pos_state and spec is not None and active_avg_px > Decimal("0") and entry_filled_dec > Decimal("0"):
-            pos_state["initial_entry_notional"] = str((active_avg_px * entry_filled_dec * spec.ct_val).normalize())
-        pos_state.setdefault("tp_generation", 0)
-        pos_state.setdefault("dca_count", 0)
-        pos_state.setdefault("dca_locked", False)
-        pos_state.setdefault("be_sl_active", False)
-        pos_state.setdefault("dca_trigger_reset", True)
-        pos_state.setdefault("last_dca_candle_ts", 0)
-        if active_avg_px > Decimal("0"):
-            pos_state["last_known_avg_px"] = str(active_avg_px)
+        if "initial_entry_avg_px" not in pos_state and fallback_avg is not None and fallback_avg > Decimal("0"):
+            state_updates["initial_entry_avg_px"] = str(fallback_avg)
+        if (
+            "initial_entry_notional" not in pos_state
+            and spec is not None
+            and fallback_avg is not None
+            and fallback_avg > Decimal("0")
+            and entry_filled_dec > Decimal("0")
+        ):
+            state_updates["initial_entry_notional"] = str((fallback_avg * entry_filled_dec * spec.ct_val).normalize())
+        if pos_avg_px is not None and pos_avg_px > Decimal("0"):
+            state_updates["last_known_avg_px"] = str(pos_avg_px)
 
-        # Self-heal dca_count & tp_generation if a DCA order filled right before a restart
-        filled_dca_nums: list[int] = []
-        for o in refreshed_orders:
-            if o.role.startswith("DCA_"):
-                d_fill = parse_non_negative_decimal(o.filled_sz) or Decimal("0")
-                if o.exchange_state == "filled" or d_fill > Decimal("0"):
-                    try:
-                        filled_dca_nums.append(int(o.role.split("_", 1)[1]))
-                    except (ValueError, IndexError):
-                        pass
-        max_filled_dca = max(filled_dca_nums, default=0)
-        if max_filled_dca > int(pos_state.get("dca_count", 0)):
-            pos_state["dca_count"] = max_filled_dca
-            pos_state["tp_generation"] = max(int(pos_state.get("tp_generation", 0)), max_filled_dca)
-            pos_state["dca_trigger_reset"] = False
-            any_updated = True
+        cur_tp_gen = int(pos_state.get("tp_generation", 0))
+        cur_dca_count = int(pos_state.get("dca_count", 0))
+        if "tp_generation" not in pos_state:
+            state_updates["tp_generation"] = cur_tp_gen
+        if "dca_count" not in pos_state:
+            state_updates["dca_count"] = cur_dca_count
+        if "dca_locked" not in pos_state:
+            state_updates["dca_locked"] = False
+        if "be_sl_active" not in pos_state:
+            state_updates["be_sl_active"] = False
+        if "dca_trigger_reset" not in pos_state:
+            state_updates["dca_trigger_reset"] = True
+        if "last_dca_candle_ts" not in pos_state:
+            state_updates["last_dca_candle_ts"] = 0
 
-        tp1_filled_seen = any(
-            o.role.startswith("TP1_")
-            and (
-                o.exchange_state == "filled"
-                or (parse_non_negative_decimal(o.filled_sz) or Decimal("0")) > Decimal("0")
-            )
-            for o in refreshed_orders
+        # [R4 / R6 / Major 7] Track cumulative DCA fills so partial -> full DCA fills bump tp_generation
+        dca_filled_map = dict(pos_state.get("dca_filled_sz_by_role") or {})
+        dca_orders_sorted = sorted(
+            [o for o in refreshed_orders if o.role.startswith("DCA_")],
+            key=lambda x: x.order_row_id or 0,
         )
-        if tp1_filled_seen and not pos_state.get("dca_locked"):
-            pos_state["dca_locked"] = True
-            be_raw = pos_avg_px or prev_known_avg or active_avg_px
-            if spec is not None and be_raw > Decimal("0"):
-                pos_state["be_sl_price"] = str(round_to_tick(be_raw, spec.tick_sz))
-            elif be_raw > Decimal("0"):
-                pos_state["be_sl_price"] = str(be_raw)
-            self.store.update_position_state(
-                intent.signal_key,
-                pos_state,
-                now_ts=int(self._clock()),
-                event_type="TP1_DCA_LOCKED",
-                details={"be_sl_price": pos_state.get("be_sl_price")},
+        for o in dca_orders_sorted:
+            d_fill = parse_non_negative_decimal(o.filled_sz) or Decimal("0")
+            if d_fill <= Decimal("0") and o.exchange_state != "filled":
+                continue
+            try:
+                d_idx = int(o.role.split("_", 1)[1])
+            except (ValueError, IndexError):
+                d_idx = 0
+            cur_dca_count = max(cur_dca_count, d_idx)
+            prev_rec = parse_non_negative_decimal(dca_filled_map.get(o.role)) or Decimal("0")
+            if d_fill > prev_rec:
+                dca_filled_map[o.role] = str(d_fill)
+                cur_tp_gen = max(cur_tp_gen + 1, d_idx)
+                state_updates["dca_count"] = cur_dca_count
+                state_updates["tp_generation"] = cur_tp_gen
+                state_updates["dca_trigger_reset"] = False
+                any_updated = True
+        state_updates["dca_filled_sz_by_role"] = dca_filled_map
+
+        # [R5 / Major 10] Detect earliest filled TP1 generation and lock BE using that generation's avgPx
+        tp1_filled_gens: list[int] = []
+        for o in refreshed_orders:
+            if o.role.startswith("TP1_") and (
+                o.exchange_state == "filled" or (parse_non_negative_decimal(o.filled_sz) or Decimal("0")) > Decimal("0")
+            ):
+                g_num = _parse_tp_generation_from_role(o.role)
+                if g_num is not None:
+                    tp1_filled_gens.append(g_num)
+        if tp1_filled_gens and not pos_state.get("dca_locked"):
+            earliest_gen = min(tp1_filled_gens)
+            gen_avg_map = pos_state.get("tp_gen_avg_px") or {}
+            be_raw = (
+                parse_non_negative_decimal(gen_avg_map.get(str(earliest_gen)))
+                or pos_avg_px
+                or prev_known_avg
             )
+            state_updates["dca_locked"] = True
+            if spec is not None and be_raw is not None and be_raw > Decimal("0"):
+                state_updates["be_sl_price"] = str(round_to_tick(be_raw, spec.tick_sz))
+            elif be_raw is not None and be_raw > Decimal("0"):
+                state_updates["be_sl_price"] = str(be_raw)
             any_updated = True
+
+        merged_intent = self.store.merge_position_state(
+            latest_intent.signal_key,
+            updates=state_updates,
+            now_ts=int(self._clock()),
+            event_type="TP1_DCA_LOCKED" if state_updates.get("dca_locked") else "",
+            details={"be_sl_price": state_updates.get("be_sl_price")} if state_updates.get("dca_locked") else None,
+        )
+        if merged_intent is not None and merged_intent.position_state is not None:
+            pos_state = dict(merged_intent.position_state)
+        else:
+            pos_state.update(state_updates)
 
         # Step C: Position Closed (pos_sz == 0) -> Mandatory Child-Order Cleanup before CLOSED_EXCHANGE
         if pos_sz <= Decimal("0"):
             if entry_order.cl_ord_id in pending_cl_ids:
-                return (RECON_UPDATED if any_updated else RECON_VERIFIED if all_verified else RECON_UNVERIFIED), False, False
+                return RECON_UNVERIFIED, False, False
 
             rem_pending_cl = set(pending_cl_ids)
             rem_pending_algo = set(pending_algo_cl_ids)
+            cleanup_conflict = False
             for o in refreshed_orders:
                 if o.role == "ENTRY":
                     continue
                 if o.ord_type == "conditional":
                     if o.exchange_state not in TERMINAL_ALGO_ORDER_STATES or o.cl_ord_id in rem_pending_algo:
-                        _, terminated = await self._cancel_and_verify_algo_order(o)
+                        synced, terminated = await self._cancel_and_verify_algo_order(o)
                         any_updated = True
-                        if terminated:
+                        if synced.exchange_state == "not_found" and o.cl_ord_id in pending_algo_cl_ids:
+                            cleanup_conflict = True
+                            all_verified = False
+                        elif terminated:
                             rem_pending_algo.discard(o.cl_ord_id)
                             pos_mutated = True
                         else:
                             all_verified = False
                 else:
                     if o.exchange_state not in TERMINAL_REGULAR_ORDER_STATES or o.cl_ord_id in rem_pending_cl:
-                        _, terminated = await self._cancel_and_verify_regular_order(o)
+                        synced, terminated = await self._cancel_and_verify_regular_order(o)
                         any_updated = True
-                        if terminated:
+                        if synced.exchange_state == "not_found" and o.cl_ord_id in pending_cl_ids:
+                            cleanup_conflict = True
+                            all_verified = False
+                        elif terminated:
                             rem_pending_cl.discard(o.cl_ord_id)
                             pos_mutated = True
                         else:
@@ -784,401 +989,406 @@ class PositionLifecycleManager:
                 )
                 for o in latest_orders
             )
-            if has_open_child or not all_verified:
-                pos_state["cleanup_pending"] = True
-                self.store.update_position_state(intent.signal_key, pos_state, now_ts=int(self._clock()))
-                return (RECON_UNVERIFIED if not all_verified else RECON_UPDATED if any_updated else RECON_VERIFIED), False, pos_mutated
+            if has_open_child or not all_verified or cleanup_conflict:
+                self.store.merge_position_state(intent.signal_key, updates={"cleanup_pending": True}, now_ts=int(self._clock()))
+                return RECON_UNVERIFIED, False, pos_mutated
 
-            # Determine close reason cleanly
-            be_sl_hit = any(
-                (o.role == "BE_SL" and o.exchange_state == "effective")
-                or (o.role == "BE_SL_EMERGENCY" and (parse_non_negative_decimal(o.filled_sz) or Decimal("0")) > Decimal("0"))
-                for o in latest_orders
-            )
-            tp3_hit = any(o.role.startswith("TP3_") and o.exchange_state == "filled" for o in latest_orders)
-            close_reason = "CLOSED_BE_SL" if be_sl_hit else ("CLOSED_TP3" if tp3_hit else "POSITION_CLOSED_ON_EXCHANGE")
+            # Authoritative fresh exchange snapshot re-read before committing CLOSED_EXCHANGE [R7 / Major 11]
+            f_pos = await self.private_client.get_positions(inst_type="SWAP", inst_id=entry_order.inst_id)
+            f_pend = await self.private_client.get_pending_orders(inst_type="SWAP", inst_id=entry_order.inst_id)
+            f_algo = await self.private_client.get_pending_algo_orders(ord_type="conditional", inst_type="SWAP", inst_id=entry_order.inst_id)
+            if not f_pos.ok or not f_pend.ok or not f_algo.ok:
+                self.store.merge_position_state(intent.signal_key, updates={"cleanup_pending": True}, now_ts=int(self._clock()))
+                return RECON_UNVERIFIED, False, pos_mutated
 
-            pos_state["cleanup_pending"] = False
-            self.store.update_position_state(intent.signal_key, pos_state, now_ts=int(self._clock()))
-            self.store.transition_intent_and_order(
-                signal_key=intent.signal_key,
-                new_status="CLOSED_EXCHANGE",
-                reason_code=close_reason,
-                event_type="EXCHANGE_POSITION_CLOSED",
-                now_ts=int(self._clock()),
-                details={"inst_id": entry_order.inst_id, "close_reason": close_reason},
-                allowed_from_statuses=("FILLED",),
+            f_pos_sz = find_matching_position_sz(
+                f_pos.data, entry_order.inst_id, entry_order.side, entry_order.pos_side, td_mode=entry_order.td_mode
             )
-            return RECON_UPDATED, True, True
+            if f_pos_sz is None:
+                self.store.merge_position_state(intent.signal_key, updates={"cleanup_pending": True}, now_ts=int(self._clock()))
+                return RECON_UNVERIFIED, False, pos_mutated
+            if f_pos_sz > Decimal("0"):
+                self.store.merge_position_state(intent.signal_key, updates={"cleanup_pending": False}, now_ts=int(self._clock()))
+                pos_sz = f_pos_sz
+                pos_avg_px = find_matching_position_avg_px(
+                    f_pos.data, entry_order.inst_id, entry_order.side, entry_order.pos_side, td_mode=entry_order.td_mode
+                )
+                pos_mutated = True
+                any_updated = True
+            else:
+                f_pend_ids = {str(r.get("clOrdId", "") or "").strip() for r in f_pend.data if str(r.get("clOrdId", "") or "").strip()}
+                f_algo_ids = {str(r.get("algoClOrdId", "") or "").strip() for r in f_algo.data if str(r.get("algoClOrdId", "") or "").strip()}
+                child_still_live = any(
+                    (o.role != "ENTRY")
+                    and (
+                        (o.ord_type == "conditional" and o.cl_ord_id in f_algo_ids)
+                        or (o.ord_type != "conditional" and o.cl_ord_id in f_pend_ids)
+                    )
+                    for o in latest_orders
+                )
+                if child_still_live:
+                    self.store.merge_position_state(intent.signal_key, updates={"cleanup_pending": True}, now_ts=int(self._clock()))
+                    return RECON_UNVERIFIED, False, pos_mutated
+
+                be_sl_hit = any(
+                    (o.role == "BE_SL" and o.exchange_state == "effective")
+                    or (o.role == "BE_SL_EMERGENCY" and (parse_non_negative_decimal(o.filled_sz) or Decimal("0")) > Decimal("0"))
+                    for o in latest_orders
+                )
+                tp3_hit = any(o.role.startswith("TP3_") and o.exchange_state == "filled" for o in latest_orders)
+                close_reason = "CLOSED_BE_SL" if be_sl_hit else ("CLOSED_TP3" if tp3_hit else "POSITION_CLOSED_ON_EXCHANGE")
+
+                self.store.merge_position_state(intent.signal_key, updates={"cleanup_pending": False}, now_ts=int(self._clock()))
+                self.store.transition_intent_and_order(
+                    signal_key=intent.signal_key,
+                    new_status="CLOSED_EXCHANGE",
+                    reason_code=close_reason,
+                    event_type="EXCHANGE_POSITION_CLOSED",
+                    now_ts=int(self._clock()),
+                    details={"inst_id": entry_order.inst_id, "close_reason": close_reason},
+                    allowed_from_statuses=("FILLED",),
+                )
+                return RECON_UPDATED, True, True
 
         # Step D: Position Open (pos_sz > 0)
-        if spec is None or active_avg_px <= Decimal("0"):
+        if spec is None:
             return RECON_UNVERIFIED, False, False
 
-        self.store.update_position_state(intent.signal_key, pos_state, now_ts=int(self._clock()))
-
-        # Check emergency closure state first
-        if pos_state.get("be_sl_emergency"):
-            return (RECON_UPDATED if any_updated else RECON_VERIFIED if all_verified else RECON_UNVERIFIED), False, pos_mutated
-
-        # 1) On-exchange Breakeven SL placement (when TP1 has filled, NEVER blocked by kill-switch)
-        if pos_state.get("dca_locked") and not pos_state.get("be_sl_active"):
-            be_existing = self.store.get_order_by_role(intent.signal_key, "BE_SL")
-            if be_existing is not None and be_existing.exchange_state in ("live", "effective"):
-                pos_state["be_sl_active"] = True
-                self.store.update_position_state(intent.signal_key, pos_state, now_ts=int(self._clock()))
-                any_updated = True
-            elif be_existing is None or be_existing.exchange_state in ("not_found", "rejected"):
-                sl_px = round_to_tick(Decimal(str(pos_state.get("be_sl_price") or active_avg_px)), spec.tick_sz)
-                ticker = await self.okx_public.get_ticker(intent.asset)
-                already_breached = False
-                if ticker is not None:
-                    if intent.direction == "BUY" and ticker.bid <= sl_px:
-                        already_breached = True
-                    elif intent.direction == "SELL" and ticker.ask >= sl_px:
-                        already_breached = True
-
-                if already_breached:
-                    await self._trigger_be_sl_emergency(intent, entry_order, pos_sz, pos_state, "BE_SL_PRICE_ALREADY_BREACHED")
-                    return RECON_UPDATED, False, True
-
-                close_side = "sell" if entry_order.side.lower() == "buy" else "buy"
-                algo_cl_id = make_client_order_id(intent.signal_key, "BE_SL")
-                await self._reopen_or_upsert_order(
-                    intent,
-                    "BE_SL",
-                    {
-                        "inst_id": entry_order.inst_id,
-                        "cl_ord_id": algo_cl_id,
-                        "side": close_side,
-                        "pos_side": entry_order.pos_side,
-                        "ord_type": "conditional",
-                        "td_mode": entry_order.td_mode,
-                        "px": str(sl_px),
-                        "sz": str(pos_sz),
-                        "exchange_state": "submitting",
-                    },
-                    now_ts=int(self._clock()),
-                )
-                sl_resp = await self.private_client.place_algo_order(
-                    inst_id=entry_order.inst_id,
-                    td_mode=entry_order.td_mode,
-                    side=close_side,
-                    sz=str(pos_sz),
-                    sl_trigger_px=str(sl_px),
-                    algo_cl_ord_id=algo_cl_id,
-                    sl_ord_px="-1",
-                    sl_trigger_px_type=self.config.sl_trigger_px_type,
-                    reduce_only=True,
-                    pos_side=entry_order.pos_side,
-                )
-                after_sl_ts = int(self._clock())
-                any_updated = True
-                pos_mutated = True
-                err_code = sl_resp.s_code or sl_resp.code
-                if sl_resp.ok:
-                    algo_id = str(sl_resp.data[0].get("algoId", "") or "").strip() or None
-                    self.store.update_order_by_cl_ord_id(
-                        algo_cl_id,
-                        now_ts=after_sl_ts,
-                        order_updates={"ord_id": algo_id, "exchange_state": "live"},
-                        event_type="BE_SL_PLACED",
-                        details={"algo_cl_ord_id": algo_cl_id, "algo_id": algo_id, "sl_px": str(sl_px), "sz": str(pos_sz)},
-                    )
-                    pos_state["be_sl_active"] = True
-                    self.store.update_position_state(intent.signal_key, pos_state, now_ts=after_sl_ts)
-                elif err_code in IMMEDIATE_SL_BREACH_CODES:
-                    self.store.update_order_by_cl_ord_id(
-                        algo_cl_id,
-                        now_ts=after_sl_ts,
-                        order_updates={
-                            "exchange_state": "rejected",
-                            "last_error_code": err_code,
-                            "last_error_msg": self._safe_err(sl_resp.s_msg or sl_resp.msg),
-                        },
-                    )
-                    await self._trigger_be_sl_emergency(intent, entry_order, pos_sz, pos_state, f"BE_SL_REJECT_{err_code}")
-                    return RECON_UPDATED, False, True
-                elif is_timeout_or_transport(sl_resp):
-                    self.store.update_order_by_cl_ord_id(
-                        algo_cl_id,
-                        now_ts=after_sl_ts,
-                        order_updates={
-                            "exchange_state": "unknown",
-                            "last_error_code": err_code or "TRANSPORT",
-                            "last_error_msg": self._safe_err(sl_resp.s_msg or sl_resp.msg),
-                        },
-                    )
-                    all_verified = False
-                else:
-                    self.store.update_order_by_cl_ord_id(
-                        algo_cl_id,
-                        now_ts=after_sl_ts,
-                        order_updates={
-                            "exchange_state": "rejected",
-                            "last_error_code": err_code or "REJECTED",
-                            "last_error_msg": self._safe_err(sl_resp.s_msg or sl_resp.msg),
-                        },
-                    )
-                    all_verified = False
-            else:
-                all_verified = False
+        # 1) Live Breakeven SL / Emergency protection (NEVER blocked by kill-switch)
+        if pos_state.get("dca_locked"):
+            be_upd, be_ver, be_mut = await self._ensure_be_protection(
+                latest_intent, entry_order, spec, pos_sz, pos_avg_px, pos_state
+            )
+            any_updated = any_updated or be_upd
+            all_verified = all_verified and be_ver
+            pos_mutated = pos_mutated or be_mut
+            refreshed_ps = (self.store.get_intent_by_signal_key(intent.signal_key) or latest_intent).position_state or {}
+            if pos_state.get("be_sl_emergency") or refreshed_ps.get("be_sl_emergency"):
+                outcome = RECON_UNVERIFIED if not all_verified else (RECON_UPDATED if any_updated else RECON_VERIFIED)
+                return outcome, False, pos_mutated
 
         # 2) Ensure 3 TP reduceOnly ladder for current tp_generation (NEVER blocked by kill-switch)
         tp_gen = int(pos_state.get("tp_generation", 0))
-        tp_upd, tp_ver = await self._ensure_tp_ladder(intent, entry_order, spec, active_avg_px, pos_sz, tp_gen)
+        tp_upd, tp_ver = await self._ensure_tp_ladder(latest_intent, entry_order, spec, pos_avg_px, pos_sz, tp_gen)
         any_updated = any_updated or tp_upd
         all_verified = all_verified and tp_ver
         pos_mutated = pos_mutated or tp_upd
 
-        # 3) Capped DCA evaluation (only on fresh closed candle when eligible & kill-switch OFF)
-        pending_candle = pos_state.get("pending_dca_candle")
-        if isinstance(pending_candle, Mapping):
-            dca_mut, dca_upd, dca_ver = await self._evaluate_dca_on_candle(
-                intent=intent,
+        # 3) Capped DCA evaluation over pending closed-candle FIFO queue
+        candles_q = _collect_pending_candles(
+            (self.store.get_intent_by_signal_key(intent.signal_key) or latest_intent).position_state or {}
+        )
+        if candles_q:
+            dca_mut, dca_upd, dca_ver = await self._evaluate_dca_queue(
+                intent=latest_intent,
                 entry_order=entry_order,
                 spec=spec,
-                active_avg_px=active_avg_px,
-                pos_state=pos_state,
-                candle=pending_candle,
+                pos_avg_px=pos_avg_px,
+                fallback_avg=fallback_avg,
+                candles_q=candles_q,
             )
             any_updated = any_updated or dca_upd
             all_verified = all_verified and dca_ver
             pos_mutated = pos_mutated or dca_mut
 
-        outcome = RECON_UPDATED if any_updated else (RECON_VERIFIED if all_verified else RECON_UNVERIFIED)
+        outcome = RECON_UNVERIFIED if not all_verified else (RECON_UPDATED if any_updated else RECON_VERIFIED)
         return outcome, False, pos_mutated
 
-    async def _evaluate_dca_on_candle(
+    async def _evaluate_dca_queue(
         self,
         intent: ExecutionIntent,
         entry_order: ExecutionOrder,
         spec: Any,
-        active_avg_px: Decimal,
-        pos_state: dict[str, Any],
-        candle: Mapping[str, Any],
+        pos_avg_px: Optional[Decimal],
+        fallback_avg: Optional[Decimal],
+        candles_q: list[dict[str, Any]],
     ) -> tuple[bool, bool, bool]:
-        """Evaluate closed candle OHLC for DCA trigger + hysteresis, returning (pos_mutated, any_updated, verified)."""
-        c_ts = int(candle.get("ts", 0))
-        c_open = parse_finite_decimal(candle.get("open"))
-        c_high = parse_finite_decimal(candle.get("high"))
-        c_low = parse_finite_decimal(candle.get("low"))
-        c_close = parse_finite_decimal(candle.get("close"))
-        if c_ts <= 0 or c_open is None or c_high is None or c_low is None or c_close is None:
-            pos_state.pop("pending_dca_candle", None)
-            self.store.update_position_state(intent.signal_key, pos_state, now_ts=int(self._clock()))
-            return False, True, True
+        """Process queued closed candles chronologically for DCA / hysteresis. Returns (pos_mutated, any_updated, all_verified)."""
+        any_updated = False
+        all_verified = True
+        pos_mutated = False
+        cur_avg = pos_avg_px or fallback_avg
 
-        def _finish_candle(reset_source_avg: Decimal, did_update: bool = True, verified: bool = True, mutated: bool = False) -> tuple[bool, bool, bool]:
-            # Update hysteresis against current avg entry at close of bar
+        for candle in candles_q:
+            fresh_intent = self.store.get_intent_by_signal_key(intent.signal_key) or intent
+            pos_state = dict(fresh_intent.position_state or {})
+            c_ts = int(candle.get("ts", 0))
+            c_open = parse_finite_decimal(candle.get("open"))
+            c_high = parse_finite_decimal(candle.get("high"))
+            c_low = parse_finite_decimal(candle.get("low"))
+            c_close = parse_finite_decimal(candle.get("close"))
+
+            if (
+                c_ts <= 0
+                or c_open is None
+                or c_high is None
+                or c_low is None
+                or c_close is None
+                or cur_avg is None
+                or cur_avg <= Decimal("0")
+            ):
+                self.store.merge_position_state(intent.signal_key, remove_candle_ts=c_ts, now_ts=int(self._clock()))
+                any_updated = True
+                continue
+
+            def _finish_bar(reset_ref_avg: Decimal, reset_override: Optional[bool] = None) -> None:
+                upd: dict[str, Any] = {}
+                if reset_override is not None:
+                    upd["dca_trigger_reset"] = reset_override
+                else:
+                    mv = self.config.dca_margin_loss_trigger / self.config.leverage
+                    if intent.direction == "BUY":
+                        if c_close > reset_ref_avg * (Decimal("1") - mv):
+                            upd["dca_trigger_reset"] = True
+                    elif c_close < reset_ref_avg * (Decimal("1") + mv):
+                        upd["dca_trigger_reset"] = True
+                self.store.merge_position_state(
+                    intent.signal_key,
+                    updates=upd,
+                    remove_candle_ts=c_ts,
+                    now_ts=int(self._clock()),
+                )
+
+            dca_count = int(pos_state.get("dca_count", 0))
+            orders_now = self.store.list_orders(intent.signal_key)
+            has_inflight_dca = any(
+                o.role.startswith("DCA_") and o.exchange_state in ("submitting", "unknown", "live", "partially_filled")
+                for o in orders_now
+            )
+            if (
+                self.config.kill_switch
+                or pos_state.get("dca_locked")
+                or dca_count >= int(self.config.max_dca_per_position)
+                or has_inflight_dca
+                or int(pos_state.get("last_dca_candle_ts", 0)) == c_ts
+                or not bool(pos_state.get("dca_trigger_reset", True))
+            ):
+                _finish_bar(cur_avg)
+                any_updated = True
+                continue
+
             move_pct = self.config.dca_margin_loss_trigger / self.config.leverage
             if intent.direction == "BUY":
-                trig_close = reset_source_avg * (Decimal("1") - move_pct)
-                if c_close > trig_close:
-                    pos_state["dca_trigger_reset"] = True
+                trig_px = round_to_tick(cur_avg * (Decimal("1") - move_pct), spec.tick_sz)
+                gap_hit = c_open <= trig_px
+                hit = gap_hit or (c_low <= trig_px)
+                exec_ref_px = c_open if gap_hit else trig_px
             else:
-                trig_close = reset_source_avg * (Decimal("1") + move_pct)
-                if c_close < trig_close:
-                    pos_state["dca_trigger_reset"] = True
-            pos_state.pop("pending_dca_candle", None)
-            self.store.update_position_state(intent.signal_key, pos_state, now_ts=int(self._clock()))
-            return mutated, did_update, verified
+                trig_px = round_to_tick(cur_avg * (Decimal("1") + move_pct), spec.tick_sz)
+                gap_hit = c_open >= trig_px
+                hit = gap_hit or (c_high >= trig_px)
+                exec_ref_px = c_open if gap_hit else trig_px
 
-        dca_count = int(pos_state.get("dca_count", 0))
-        has_inflight_dca = any(
-            o.role.startswith("DCA_") and o.exchange_state not in TERMINAL_REGULAR_ORDER_STATES
-            for o in self.store.list_orders(intent.signal_key)
-        )
-        if (
-            self.config.kill_switch
-            or pos_state.get("dca_locked")
-            or dca_count >= int(self.config.max_dca_per_position)
-            or has_inflight_dca
-            or int(pos_state.get("last_dca_candle_ts", 0)) == c_ts
-            or not bool(pos_state.get("dca_trigger_reset", True))
-        ):
-            return _finish_candle(active_avg_px)
+            if not hit:
+                _finish_bar(cur_avg)
+                any_updated = True
+                continue
 
-        move_pct = self.config.dca_margin_loss_trigger / self.config.leverage
-        if intent.direction == "BUY":
-            trig_px = round_to_tick(active_avg_px * (Decimal("1") - move_pct), spec.tick_sz)
-            gap_hit = c_open <= trig_px
-            low_hit = c_low <= trig_px
-            hit = gap_hit or low_hit
-            exec_ref_px = c_open if gap_hit else trig_px
-        else:
-            trig_px = round_to_tick(active_avg_px * (Decimal("1") + move_pct), spec.tick_sz)
-            gap_hit = c_open >= trig_px
-            high_hit = c_high >= trig_px
-            hit = gap_hit or high_hit
-            exec_ref_px = c_open if gap_hit else trig_px
+            init_notional = parse_non_negative_decimal(pos_state.get("initial_entry_notional"))
+            if init_notional is None or init_notional <= Decimal("0"):
+                _finish_bar(cur_avg)
+                any_updated = True
+                continue
 
-        if not hit:
-            return _finish_candle(active_avg_px)
+            dca_qty = compute_dca_order_qty(spec, init_notional, self.config.dca_notional_pct, exec_ref_px)
+            if dca_qty is None:
+                _finish_bar(cur_avg)
+                any_updated = True
+                continue
 
-        # Invariant [R6]: Mandatory pre-DCA live TP1 check to eliminate TP1-vs-DCA race!
-        tp_gen = int(pos_state.get("tp_generation", 0))
-        tp1_order = self.store.get_order_by_role(intent.signal_key, f"TP1_G{tp_gen}")
-        if tp1_order is not None:
+            # 1) Fetch USDT balance BEFORE final live TP1 gate [Major 1]
+            bal_resp = await self.private_client.get_balance("USDT")
+            if not bal_resp.ok or not bal_resp.data:
+                all_verified = False
+                break
+            avail_usdt = Decimal("0")
+            for item in bal_resp.data[0].get("details", []):
+                if str(item.get("ccy", "") or "").strip().upper() == "USDT":
+                    avail_usdt = parse_non_negative_decimal(item.get("availBal")) or Decimal("0")
+                    break
+            req_margin = ((dca_qty * exec_ref_px * spec.ct_val) / self.config.leverage) * Decimal("1.05")
+            if avail_usdt < req_margin:
+                self.store.merge_position_state(
+                    intent.signal_key,
+                    updates={"dca_trigger_reset": False},
+                    remove_candle_ts=c_ts,
+                    now_ts=int(self._clock()),
+                    event_type="DCA_REJECTED_INSUFFICIENT_FUNDS",
+                    details={"avail_usdt": str(avail_usdt), "required_usdt": str(req_margin)},
+                )
+                any_updated = True
+                continue
+
+            # 2) FINAL GATE: Live OKX verification of current-generation TP1 immediately before DCA submit [Major 1]
+            tp_gen = int((self.store.get_intent_by_signal_key(intent.signal_key) or fresh_intent).position_state.get("tp_generation", 0))
+            tp1_order = self.store.get_order_by_role(intent.signal_key, f"TP1_G{tp_gen}")
+            if tp1_order is None:
+                all_verified = False
+                break
             synced_tp1, _, tp1_ver = await self._sync_regular_child_order(tp1_order, entry_order.inst_id)
-            if not tp1_ver:
-                return False, False, False
+            if not tp1_ver or synced_tp1.exchange_state in ("not_found", "unknown", "submitting"):
+                all_verified = False
+                break
             tp1_fill = parse_non_negative_decimal(synced_tp1.filled_sz) or Decimal("0")
             if synced_tp1.exchange_state == "filled" or tp1_fill > Decimal("0"):
-                pos_state["dca_locked"] = True
-                if "be_sl_price" not in pos_state:
-                    pos_state["be_sl_price"] = str(round_to_tick(active_avg_px, spec.tick_sz))
-                pos_state.pop("pending_dca_candle", None)
-                self.store.update_position_state(
+                latest_state = (self.store.get_intent_by_signal_key(intent.signal_key) or fresh_intent).position_state or {}
+                gen_avg_map = latest_state.get("tp_gen_avg_px") or {}
+                be_ref = parse_non_negative_decimal(gen_avg_map.get(str(tp_gen))) or cur_avg
+                be_px_str = str(round_to_tick(be_ref, spec.tick_sz))
+                self.store.merge_position_state(
                     intent.signal_key,
-                    pos_state,
+                    updates={"dca_locked": True, "be_sl_price": be_px_str},
+                    remove_candle_ts=c_ts,
                     now_ts=int(self._clock()),
                     event_type="DCA_ABORTED_TP1_FILLED",
                 )
-                return False, True, True
-
-        init_notional = parse_non_negative_decimal(pos_state.get("initial_entry_notional"))
-        if init_notional is None or init_notional <= Decimal("0"):
-            return _finish_candle(active_avg_px)
-
-        dca_qty = compute_dca_order_qty(spec, init_notional, self.config.dca_notional_pct, exec_ref_px)
-        if dca_qty is None:
-            return _finish_candle(active_avg_px)
-
-        # Available USDT balance check before submitting DCA
-        bal_resp = await self.private_client.get_balance("USDT")
-        if not bal_resp.ok or not bal_resp.data:
-            return False, False, False
-        avail_usdt = Decimal("0")
-        for item in bal_resp.data[0].get("details", []):
-            if str(item.get("ccy", "") or "").strip().upper() == "USDT":
-                avail_usdt = parse_non_negative_decimal(item.get("availBal")) or Decimal("0")
+                # Trigger breakeven SL protection immediately in this same cycle
+                cur_p = await self.private_client.get_positions(inst_type="SWAP", inst_id=entry_order.inst_id)
+                cur_p_sz = (
+                    find_matching_position_sz(
+                        cur_p.data, entry_order.inst_id, entry_order.side, entry_order.pos_side, td_mode=entry_order.td_mode
+                    )
+                    if cur_p.ok
+                    else None
+                )
+                if cur_p_sz is not None and cur_p_sz > Decimal("0"):
+                    ref_avg = find_matching_position_avg_px(
+                        cur_p.data, entry_order.inst_id, entry_order.side, entry_order.pos_side, td_mode=entry_order.td_mode
+                    )
+                    be_upd, be_ver, be_mut = await self._ensure_be_protection(
+                        intent,
+                        entry_order,
+                        spec,
+                        cur_p_sz,
+                        ref_avg,
+                        (self.store.get_intent_by_signal_key(intent.signal_key) or fresh_intent).position_state or {},
+                    )
+                    any_updated = any_updated or be_upd
+                    all_verified = all_verified and be_ver
+                    pos_mutated = pos_mutated or be_mut
+                any_updated = True
                 break
-        dca_notional = dca_qty * exec_ref_px * spec.ct_val
-        req_margin = (dca_notional / self.config.leverage) * Decimal("1.05")
-        if avail_usdt < req_margin:
-            pos_state["dca_trigger_reset"] = False
-            self.store.update_position_state(
+
+            # 3) Commit-Before-Submit DCA_{next_k} (re-arms confirmed `not_found`/`rejected` retries [Major 4])
+            next_k = dca_count + 1
+            dca_role = f"DCA_{next_k}"
+            now_ts = int(self._clock())
+            dca_order, can_submit = await self._prepare_retryable_child_order(
+                intent,
+                dca_role,
+                {
+                    "inst_id": entry_order.inst_id,
+                    "side": entry_order.side,
+                    "pos_side": entry_order.pos_side,
+                    "ord_type": "market",
+                    "td_mode": entry_order.td_mode,
+                    "px": None,
+                    "sz": str(dca_qty),
+                    "exchange_state": "submitting",
+                },
+                now_ts=now_ts,
+                event_type="DCA_SUBMITTING",
+                details={"dca_index": next_k, "sz": str(dca_qty), "trigger_px": str(exec_ref_px), "candle_ts": c_ts},
+            )
+            if not can_submit:
+                _finish_bar(cur_avg)
+                any_updated = True
+                continue
+
+            dca_cl_id = dca_order.cl_ord_id
+            p_resp = await self.private_client.place_order(
+                inst_id=entry_order.inst_id,
+                td_mode=entry_order.td_mode,
+                side=entry_order.side,
+                ord_type="market",
+                sz=str(dca_qty),
+                cl_ord_id=dca_cl_id,
+                px=None,
+                pos_side=entry_order.pos_side,
+                reduce_only=False,
+            )
+            after_ts = int(self._clock())
+            if is_ambiguous_place_error(p_resp):
+                self.store.update_order_by_cl_ord_id(
+                    dca_cl_id,
+                    now_ts=after_ts,
+                    order_updates={
+                        "exchange_state": "unknown",
+                        "last_error_code": p_resp.s_code or p_resp.code or "TRANSPORT",
+                        "last_error_msg": self._safe_err(p_resp.s_msg or p_resp.msg),
+                    },
+                )
+                self.store.merge_position_state(intent.signal_key, remove_candle_ts=c_ts, now_ts=after_ts)
+                return pos_mutated, True, False
+            if not p_resp.ok:
+                self.store.update_order_by_cl_ord_id(
+                    dca_cl_id,
+                    now_ts=after_ts,
+                    order_updates={
+                        "exchange_state": "rejected",
+                        "last_error_code": p_resp.s_code or p_resp.code or "REJECTED",
+                        "last_error_msg": self._safe_err(p_resp.s_msg or p_resp.msg),
+                    },
+                )
+                _finish_bar(cur_avg)
+                any_updated = True
+                continue
+
+            ord_id = str(p_resp.data[0].get("ordId", "") or "").strip() or None
+            self.store.update_order_by_cl_ord_id(
+                dca_cl_id,
+                now_ts=after_ts,
+                order_updates={"ord_id": ord_id, "exchange_state": "live"},
+            )
+            synced_dca, _, ver = await self._sync_regular_child_order(
+                self.store.get_order_by_cl_ord_id(dca_cl_id) or dca_order,
+                entry_order.inst_id,
+            )
+            if not ver:
+                self.store.merge_position_state(intent.signal_key, remove_candle_ts=c_ts, now_ts=int(self._clock()))
+                return True, True, False
+
+            dca_fill_sz = parse_non_negative_decimal(synced_dca.filled_sz) or Decimal("0")
+            if dca_fill_sz <= Decimal("0"):
+                _finish_bar(cur_avg)
+                any_updated = True
+                continue
+
+            new_tp_gen = max(tp_gen + 1, next_k)
+            pos_refresh = await self.private_client.get_positions(inst_type="SWAP", inst_id=entry_order.inst_id)
+            refreshed_avg: Optional[Decimal] = None
+            new_pos_sz: Optional[Decimal] = None
+            if pos_refresh.ok:
+                new_pos_sz = find_matching_position_sz(
+                    pos_refresh.data, entry_order.inst_id, entry_order.side, entry_order.pos_side, td_mode=entry_order.td_mode
+                )
+                refreshed_avg = find_matching_position_avg_px(
+                    pos_refresh.data, entry_order.inst_id, entry_order.side, entry_order.pos_side, td_mode=entry_order.td_mode
+                )
+            dca_updates: dict[str, Any] = {
+                "dca_count": next_k,
+                "last_dca_candle_ts": c_ts,
+                "dca_trigger_reset": False,
+                "tp_generation": new_tp_gen,
+            }
+            if refreshed_avg is not None and refreshed_avg > Decimal("0"):
+                cur_avg = refreshed_avg
+                dca_updates["last_known_avg_px"] = str(refreshed_avg)
+
+            self.store.merge_position_state(
                 intent.signal_key,
-                pos_state,
+                updates=dca_updates,
+                dca_filled_sz_entry=(dca_role, str(dca_fill_sz)),
+                remove_candle_ts=c_ts,
                 now_ts=int(self._clock()),
-                event_type="DCA_REJECTED_INSUFFICIENT_FUNDS",
-                details={"avail_usdt": str(avail_usdt), "required_usdt": str(req_margin)},
             )
-            return _finish_candle(active_avg_px)
+            pos_mutated = True
+            any_updated = True
+            if new_pos_sz is not None and new_pos_sz > Decimal("0") and refreshed_avg is not None and refreshed_avg > Decimal("0"):
+                _, tp_ver = await self._ensure_tp_ladder(intent, entry_order, spec, refreshed_avg, new_pos_sz, new_tp_gen)
+                if not tp_ver:
+                    all_verified = False
+            else:
+                all_verified = False
 
-        # Commit-Before-Submit DCA_{k}
-        next_k = dca_count + 1
-        dca_role = f"DCA_{next_k}"
-        dca_cl_id = make_client_order_id(intent.signal_key, dca_role)
-        now_ts = int(self._clock())
-        dca_order, created = self.store.upsert_child_order(
-            intent_id=intent.intent_id or 0,
-            signal_key=intent.signal_key,
-            role=dca_role,
-            order_data={
-                "inst_id": entry_order.inst_id,
-                "cl_ord_id": dca_cl_id,
-                "side": entry_order.side,
-                "pos_side": entry_order.pos_side,
-                "ord_type": "market",
-                "td_mode": entry_order.td_mode,
-                "px": None,
-                "sz": str(dca_qty),
-                "exchange_state": "submitting",
-            },
-            now_ts=now_ts,
-            event_type="DCA_SUBMITTING",
-            details={"dca_index": next_k, "sz": str(dca_qty), "trigger_px": str(exec_ref_px)},
-        )
-        if not created:
-            return _finish_candle(active_avg_px)
-
-        p_resp = await self.private_client.place_order(
-            inst_id=entry_order.inst_id,
-            td_mode=entry_order.td_mode,
-            side=entry_order.side,
-            ord_type="market",
-            sz=str(dca_qty),
-            cl_ord_id=dca_cl_id,
-            px=None,
-            pos_side=entry_order.pos_side,
-            reduce_only=False,
-        )
-        after_ts = int(self._clock())
-        if is_ambiguous_place_error(p_resp):
-            self.store.update_order_by_cl_ord_id(
-                dca_cl_id,
-                now_ts=after_ts,
-                order_updates={
-                    "exchange_state": "unknown",
-                    "last_error_code": p_resp.s_code or p_resp.code or "TRANSPORT",
-                    "last_error_msg": self._safe_err(p_resp.s_msg or p_resp.msg),
-                },
-            )
-            pos_state.pop("pending_dca_candle", None)
-            self.store.update_position_state(intent.signal_key, pos_state, now_ts=after_ts)
-            return False, True, False
-        if not p_resp.ok:
-            self.store.update_order_by_cl_ord_id(
-                dca_cl_id,
-                now_ts=after_ts,
-                order_updates={
-                    "exchange_state": "rejected",
-                    "last_error_code": p_resp.s_code or p_resp.code or "REJECTED",
-                    "last_error_msg": self._safe_err(p_resp.s_msg or p_resp.msg),
-                },
-            )
-            return _finish_candle(active_avg_px)
-
-        ord_id = str(p_resp.data[0].get("ordId", "") or "").strip() or None
-        self.store.update_order_by_cl_ord_id(
-            dca_cl_id,
-            now_ts=after_ts,
-            order_updates={"ord_id": ord_id, "exchange_state": "live"},
-        )
-        synced_dca, _, ver = await self._sync_regular_child_order(
-            self.store.get_order_by_cl_ord_id(dca_cl_id) or dca_order,
-            entry_order.inst_id,
-        )
-        if not ver:
-            pos_state.pop("pending_dca_candle", None)
-            self.store.update_position_state(intent.signal_key, pos_state, now_ts=int(self._clock()))
-            return True, True, False
-
-        dca_fill_sz = parse_non_negative_decimal(synced_dca.filled_sz) or Decimal("0")
-        if dca_fill_sz <= Decimal("0"):
-            return _finish_candle(active_avg_px)
-
-        # Confirmed DCA fill: update counters, refresh exchange pos/avgPx, roll over TP generation
-        pos_state["dca_count"] = next_k
-        pos_state["last_dca_candle_ts"] = c_ts
-        pos_state["dca_trigger_reset"] = False
-        pos_state["tp_generation"] = next_k
-
-        pos_refresh = await self.private_client.get_positions(inst_type="SWAP", inst_id=entry_order.inst_id)
-        new_avg_px = active_avg_px
-        new_pos_sz: Optional[Decimal] = None
-        if pos_refresh.ok:
-            new_pos_sz = find_matching_position_sz(
-                pos_refresh.data,
-                entry_order.inst_id,
-                entry_order.side,
-                entry_order.pos_side,
-                td_mode=entry_order.td_mode,
-            )
-            refreshed_avg = find_matching_position_avg_px(
-                pos_refresh.data,
-                entry_order.inst_id,
-                entry_order.side,
-                entry_order.pos_side,
-                td_mode=entry_order.td_mode,
-            )
-            if refreshed_avg is not None:
-                new_avg_px = refreshed_avg
-                pos_state["last_known_avg_px"] = str(new_avg_px)
-
-        _finish_candle(new_avg_px, mutated=True)
-        if new_pos_sz is not None and new_pos_sz > Decimal("0"):
-            await self._ensure_tp_ladder(intent, entry_order, spec, new_avg_px, new_pos_sz, next_k)
-        return True, True, True
+        return pos_mutated, any_updated, all_verified

@@ -10611,7 +10611,7 @@ class IndicatorOrchestrator:
                         elif (
                             self.execution_manager is not None
                             and self.execution_manager.is_testnet
-                            and self.execution_manager.get_pending_intent(a, tf) is not None
+                            and self.execution_manager.get_active_candle_intent(a, tf) is not None
                         ):
                             self._sync_execution_after_closed_candle(
                                 a, tf, ts_step, None, None,
@@ -10687,6 +10687,16 @@ class IndicatorOrchestrator:
                                         cp_val = int(ts_step)
                                         if cp_val > pending_cps_by_asset[a].get(tf, 0):
                                             pending_cps_by_asset[a][tf] = cp_val
+                                if (
+                                    (a, tf) not in processed_open
+                                    and self.execution_manager is not None
+                                    and self.execution_manager.is_testnet
+                                    and self.execution_manager.get_active_candle_intent(a, tf) is not None
+                                ):
+                                    self._sync_execution_after_closed_candle(
+                                        a, tf, ts_step, None, None,
+                                        candle_ohlc=(float(bar_c.open), float(bar_c.high), float(bar_c.low), float(bar_c.close)),
+                                    )
                                 continue
                             if (a, tf) not in processed_open:
                                 if is_sync:
@@ -12781,6 +12791,16 @@ class IndicatorOrchestrator:
                                 q_list = self._deferred_capital_entries_by_ts.setdefault(ts_step, [])
                                 if not any(qa == a and qtf == tf for qa, qtf, _, _ in q_list):
                                     q_list.append((a, tf, next_c, adv_next))
+                                if (
+                                    (a, tf) not in processed_open_live
+                                    and self.execution_manager is not None
+                                    and self.execution_manager.is_testnet
+                                    and self.execution_manager.get_active_candle_intent(a, tf) is not None
+                                ):
+                                    self._sync_execution_after_closed_candle(
+                                        a, tf, ts_step, None, None,
+                                        candle_ohlc=(float(next_c.open), float(next_c.high), float(next_c.low), float(next_c.close)),
+                                    )
                             elif not self._execute_pass3b_entry(
                                 a, tf, next_c, adv_next, ts_step,
                                 halt_set=halted_tfs_by_asset[a], db_halt_set=db_halted_tfs_by_asset[a],
@@ -12824,6 +12844,19 @@ class IndicatorOrchestrator:
                                 if (a, tf, int(uc.ts)) in deferred_pairs:
                                     continue
                                 unsynced_live.append((int(uc.ts), asset_rank_map.get(a, 0), _tracker_tf_rank(tf), a, tf, uc))
+                        elif (
+                            self.execution_manager is not None
+                            and self.execution_manager.is_testnet
+                            and self.execution_manager.get_active_candle_intent(a, tf) is not None
+                            and raw_to_push_by_asset_tf.get((a, tf))
+                        ):
+                            for uc in raw_to_push_by_asset_tf[(a, tf)]:
+                                if (a, tf, int(uc.ts)) in deferred_pairs:
+                                    continue
+                                self._sync_execution_after_closed_candle(
+                                    a, tf, int(uc.ts), None, None,
+                                    candle_ohlc=(float(uc.open), float(uc.high), float(uc.low), float(uc.close)),
+                                )
                 deferred_live_streams: set[tuple[str, str]] = set()
                 for _, _, _, ua, utf, uc in sorted(unsynced_live, key=lambda x: (x[0], x[1], x[2])):
                     if utf in db_halted_tfs_by_asset[ua]:

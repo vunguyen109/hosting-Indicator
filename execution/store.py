@@ -295,8 +295,9 @@ class ExecutionStore:
         asset: str,
         timeframe: str,
         allowed_statuses: Optional[Sequence[str]] = None,
+        entry_type_filter: Optional[str] = "wait_pullback",
     ) -> Optional[ExecutionIntent]:
-        """Return active pending wait_pullback intent for (asset, timeframe), optionally mode-filtered."""
+        """Return active intent for (asset, timeframe), optionally filtered by entry_type and status."""
         self.ensure_initialized()
         asset_norm = str(asset).strip().upper()
         tf_norm = str(timeframe).strip().lower()
@@ -312,16 +313,21 @@ class ExecutionStore:
         if not pending_statuses:
             return None
         placeholders = ",".join("?" for _ in pending_statuses)
+        entry_clause = " AND entry_type = ?" if entry_type_filter else ""
+        sql_params: list[Any] = [asset_norm, tf_norm]
+        if entry_type_filter:
+            sql_params.append(str(entry_type_filter))
+        sql_params.extend(pending_statuses)
         with self._lock:
             conn = self._connect()
             try:
                 row = conn.execute(
                     f"""
                     SELECT * FROM execution_intents
-                    WHERE asset = ? AND timeframe = ? AND entry_type = 'wait_pullback' AND status IN ({placeholders})
+                    WHERE asset = ? AND timeframe = ?{entry_clause} AND status IN ({placeholders})
                     ORDER BY id ASC LIMIT 1;
                     """,
-                    (asset_norm, tf_norm, *pending_statuses),
+                    tuple(sql_params),
                 ).fetchone()
                 return _row_to_intent(row) if row is not None else None
             finally:
@@ -341,7 +347,7 @@ class ExecutionStore:
                     """
                     SELECT * FROM execution_orders
                     WHERE signal_key = ? AND role = ?
-                    ORDER BY id ASC LIMIT 1;
+                    ORDER BY id DESC LIMIT 1;
                     """,
                     (signal_key, str(role)),
                 ).fetchone()
@@ -503,6 +509,107 @@ class ExecutionStore:
                 ).fetchone()
                 conn.execute("COMMIT;")
                 return _row_to_order(refreshed) if refreshed is not None else None
+            except Exception:
+                try:
+                    conn.execute("ROLLBACK;")
+                except Exception:
+                    pass
+                raise
+            finally:
+                conn.close()
+
+    def merge_position_state(
+        self,
+        signal_key: str,
+        updates: Optional[Mapping[str, Any]] = None,
+        now_ts: int = 0,
+        remove_candle_ts: Optional[int] = None,
+        tp_gen_avg_px_entry: Optional[tuple[str, str]] = None,
+        dca_filled_sz_entry: Optional[tuple[str, str]] = None,
+        event_type: str = "",
+        reason_code: Optional[str] = None,
+        details: Optional[dict[str, Any]] = None,
+    ) -> Optional[ExecutionIntent]:
+        """
+        Atomically read-modify-write `position_state_json` inside SQLite `BEGIN IMMEDIATE`,
+        preserving concurrently appended `pending_dca_candles`.
+        """
+        self.ensure_initialized()
+        ts_int = int(now_ts)
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE;")
+                row = conn.execute(
+                    "SELECT * FROM execution_intents WHERE signal_key = ? LIMIT 1;",
+                    (signal_key,),
+                ).fetchone()
+                if row is None:
+                    conn.execute("COMMIT;")
+                    return None
+                intent_id = int(row["id"])
+                cur_state = _safe_json_dict(row["position_state_json"]) or {}
+                legacy_c = cur_state.pop("pending_dca_candle", None)
+                candles: list[dict[str, Any]] = [
+                    dict(c) for c in (cur_state.get("pending_dca_candles") or []) if isinstance(c, dict)
+                ]
+                if isinstance(legacy_c, dict) and not any(int(x.get("ts", 0)) == int(legacy_c.get("ts", 0)) for x in candles):
+                    candles.append(dict(legacy_c))
+                if updates:
+                    for k, v in updates.items():
+                        if k in ("pending_dca_candle", "pending_dca_candles"):
+                            continue
+                        cur_state[k] = v
+                if tp_gen_avg_px_entry is not None:
+                    gen_k, avg_v = tp_gen_avg_px_entry
+                    gen_map = dict(cur_state.get("tp_gen_avg_px") or {})
+                    if str(gen_k) not in gen_map:
+                        gen_map[str(gen_k)] = str(avg_v)
+                    cur_state["tp_gen_avg_px"] = gen_map
+                if dca_filled_sz_entry is not None:
+                    dca_role, sz_v = dca_filled_sz_entry
+                    dca_map = dict(cur_state.get("dca_filled_sz_by_role") or {})
+                    dca_map[str(dca_role)] = str(sz_v)
+                    cur_state["dca_filled_sz_by_role"] = dca_map
+                if remove_candle_ts is not None:
+                    rm_ts = int(remove_candle_ts)
+                    candles = [c for c in candles if int(c.get("ts", 0)) != rm_ts]
+                if candles:
+                    cur_state["pending_dca_candles"] = sorted(candles, key=lambda x: int(x.get("ts", 0)))[-24:]
+                else:
+                    cur_state.pop("pending_dca_candles", None)
+
+                conn.execute(
+                    """
+                    UPDATE execution_intents
+                    SET position_state_json = ?, updated_at_ts = ?
+                    WHERE id = ?;
+                    """,
+                    (json.dumps(cur_state, sort_keys=True), ts_int, intent_id),
+                )
+                if event_type:
+                    conn.execute(
+                        """
+                        INSERT INTO execution_decisions (
+                            intent_id, signal_key, event_type, status, reason_code, details_json, ts
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?);
+                        """,
+                        (
+                            intent_id,
+                            signal_key,
+                            str(event_type),
+                            str(row["status"]),
+                            reason_code,
+                            json.dumps(details, sort_keys=True) if details else None,
+                            ts_int,
+                        ),
+                    )
+                refreshed = conn.execute(
+                    "SELECT * FROM execution_intents WHERE id = ?;",
+                    (intent_id,),
+                ).fetchone()
+                conn.execute("COMMIT;")
+                return _row_to_intent(refreshed) if refreshed is not None else None
             except Exception:
                 try:
                     conn.execute("ROLLBACK;")
@@ -1042,13 +1149,23 @@ class ExecutionStore:
                         if candle_ohlc is None:
                             continue
                         pos_state = _safe_json_dict(row["position_state_json"]) or {}
-                        pos_state["pending_dca_candle"] = {
-                            "ts": c_ts,
-                            "open": float(candle_ohlc[0]),
-                            "high": float(candle_ohlc[1]),
-                            "low": float(candle_ohlc[2]),
-                            "close": float(candle_ohlc[3]),
-                        }
+                        legacy_c = pos_state.pop("pending_dca_candle", None)
+                        candles_q: list[dict[str, Any]] = [
+                            dict(c) for c in (pos_state.get("pending_dca_candles") or []) if isinstance(c, dict)
+                        ]
+                        if isinstance(legacy_c, dict) and not any(int(x.get("ts", 0)) == int(legacy_c.get("ts", 0)) for x in candles_q):
+                            candles_q.append(dict(legacy_c))
+                        if not any(int(x.get("ts", 0)) == c_ts for x in candles_q):
+                            candles_q.append(
+                                {
+                                    "ts": c_ts,
+                                    "open": float(candle_ohlc[0]),
+                                    "high": float(candle_ohlc[1]),
+                                    "low": float(candle_ohlc[2]),
+                                    "close": float(candle_ohlc[3]),
+                                }
+                            )
+                        pos_state["pending_dca_candles"] = sorted(candles_q, key=lambda x: int(x.get("ts", 0)))[-24:]
                         new_status = cur_status
                         reason_code = row["reason_code"]
                         event_type = ""
