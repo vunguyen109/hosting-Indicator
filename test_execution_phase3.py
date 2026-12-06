@@ -1515,3 +1515,63 @@ class TestExecutionPhase3Lifecycle(unittest.IsolatedAsyncioTestCase):
         self.assertNotEqual(dca1_retry.cl_ord_id, dca1_cl)
         self.assertEqual(dca1_retry.exchange_state, "filled")
         self.assertEqual(mgr.store.get_intent_by_signal_key(eth.signal_key).position_state["dca_count"], 1)
+
+    async def test_round4_blocker_two_tier_config_and_immediate_dca_tp1_cancel_lock(self) -> None:
+        from dataclasses import replace
+
+        # --- Blocker Regression: 2-tier X5DCA_TP_TIERS returns (False, False) instead of raising IndexError ---
+        mgr_bad, exchange_bad, _ = self._build_manager(mode="TESTNET", equity_usdt="1000.0")
+        self.assertTrue(await mgr_bad.reconcile_on_startup())
+        assert mgr_bad.store is not None and mgr_bad.position_manager is not None
+        t0 = int(self.clock.now) - 10
+        btc_b = await mgr_bad.on_signal_intent(SignalIntentRequest("BTC", "4h", "BUY", "now", t0, Decimal("44642.3")))
+        assert btc_b is not None
+        mgr_bad.config = replace(mgr_bad.config, tp_tiers=(Decimal("0.010"), Decimal("0.015")))
+        mgr_bad.position_manager.config = mgr_bad.config
+        res_2tier = await mgr_bad.position_manager._ensure_tp_ladder(
+            btc_b,
+            mgr_bad.store.get_entry_order(btc_b.signal_key),
+            await mgr_bad.okx_client.get_spec("BTC"),
+            Decimal("44642.5"),
+            Decimal("1.68"),
+            0,
+        )
+        self.assertEqual(res_2tier, (False, False))
+        rec_2tier = await mgr_bad.reconcile_and_process_cancellations()
+        self.assertFalse(rec_2tier["reconciled"])
+
+        # --- Round 3 Major 1 Regression: Immediate FIFO DCA fill -> TP1_G0 fills during cancel for G1 rollover ---
+        mgr, exchange, _ = self._build_manager(mode="TESTNET", equity_usdt="1000.0", max_active=2)
+        self.assertTrue(await mgr.reconcile_on_startup())
+        assert mgr.store is not None
+        t1 = int(self.clock.now) - 5
+        btc = await mgr.on_signal_intent(SignalIntentRequest("BTC", "4h", "BUY", "now", t1, Decimal("44642.3")))
+        assert btc is not None
+        btc_tp1_g0 = mgr.store.get_order_by_role(btc.signal_key, "TP1_G0")
+        assert btc_tp1_g0 is not None
+
+        bar1 = t1 + 14400
+        self.clock.now = float(bar1 + 5)
+        mgr.on_closed_candle("BTC", "4h", bar1, candle_ohlc=(44000.0, 44100.0, 37000.0, 37200.0))
+
+        def _tp1_partial_on_cancel(method: str, path: str, params: dict, body: dict):
+            if body.get("clOrdId") == btc_tp1_g0.cl_ord_id:
+                exchange.simulate_order_fill(btc_tp1_g0.cl_ord_id, fill_sz="0.10")
+                exchange.orders[btc_tp1_g0.cl_ord_id]["state"] = "canceled"
+                return 200, {"code": "0", "msg": "", "data": [{"clOrdId": btc_tp1_g0.cl_ord_id, "ordId": btc_tp1_g0.ord_id, "sCode": "0", "sMsg": ""}]}
+            return None
+
+        exchange.queue_fault("POST:/api/v5/trade/cancel-order", _tp1_partial_on_cancel)
+        with patch.object(
+            mgr.okx_client,
+            "get_ticker",
+            return_value=TickerSnapshot("BTC-USDT-SWAP", Decimal("45090.0"), Decimal("45092.0"), Decimal("45091.0"), self.clock.now),
+        ):
+            rec = await mgr.reconcile_and_process_cancellations()
+        self.assertTrue(rec["reconciled"])
+        ps = mgr.store.get_intent_by_signal_key(btc.signal_key).position_state or {}
+        self.assertEqual(ps["tp_generation"], 1)
+        self.assertTrue(ps["dca_locked"])
+        self.assertEqual(Decimal(ps["be_sl_price"]), Decimal("44642.5"))
+        be_sl = mgr.store.get_order_by_role(btc.signal_key, "BE_SL")
+        assert be_sl is not None and be_sl.exchange_state == "live"

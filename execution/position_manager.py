@@ -700,16 +700,6 @@ class PositionLifecycleManager:
             if existing.exchange_state in ("submitting", "unknown"):
                 return any_updated, False
 
-        # Compute full 3-tier price map using this generation's stored/active avgPx (so missing TP2 keeps its price [Major 4])
-        latest_state = (self.store.get_intent_by_signal_key(intent.signal_key) or intent).position_state or {}
-        gen_avg_map = latest_state.get("tp_gen_avg_px") or {}
-        price_ref_avg = parse_non_negative_decimal(gen_avg_map.get(str(tp_gen))) or avg_px
-        tier_px_map: dict[str, Decimal] = {}
-        for idx, pfx in enumerate(("TP1", "TP2", "TP3")):
-            tier = self.config.tp_tiers[idx]
-            mult = (Decimal("1") + tier) if intent.direction == "BUY" else (Decimal("1") - tier)
-            tier_px_map[pfx] = round_to_tick(price_ref_avg * mult, spec.tick_sz)
-
         ladder = build_tp_ladder_for_position(
             spec=spec,
             direction=intent.direction,
@@ -720,6 +710,16 @@ class PositionLifecycleManager:
         )
         if not ladder:
             return any_updated, False
+
+        # Compute full 3-tier price map only AFTER build_tp_ladder_for_position validated 3 tiers [Blocker fix]
+        latest_state = (self.store.get_intent_by_signal_key(intent.signal_key) or intent).position_state or {}
+        gen_avg_map = latest_state.get("tp_gen_avg_px") or {}
+        price_ref_avg = parse_non_negative_decimal(gen_avg_map.get(str(tp_gen))) or avg_px
+        tier_px_map: dict[str, Decimal] = {}
+        for idx, pfx in enumerate(("TP1", "TP2", "TP3")):
+            tier = self.config.tp_tiers[idx]
+            mult = (Decimal("1") + tier) if intent.direction == "BUY" else (Decimal("1") - tier)
+            tier_px_map[pfx] = round_to_tick(price_ref_avg * mult, spec.tick_sz)
 
         # Record the exact avgPx governing this generation (`G{tp_gen}`) for accurate BE_SL locking
         self.store.merge_position_state(
@@ -1137,69 +1137,17 @@ class PositionLifecycleManager:
                 outcome = RECON_UNVERIFIED if not all_verified else (RECON_UPDATED if any_updated else RECON_VERIFIED)
                 return outcome, False, pos_mutated
 
-        # 2) Ensure 3 TP reduceOnly ladder for current tp_generation (NEVER blocked by kill-switch)
+        # 2) Ensure 3 TP reduceOnly ladder + lock/protect immediately if prior-gen TP1 filled [R5/R6 M1]
         tp_gen = int(pos_state.get("tp_generation", 0))
-        was_dca_locked = bool(pos_state.get("dca_locked"))
-        tp_upd, tp_ver = await self._ensure_tp_ladder(latest_intent, entry_order, spec, pos_avg_px, pos_sz, tp_gen)
+        tp_upd, tp_ver, emergency_halt = await self._rollover_tp_and_lock_tp1(
+            latest_intent, entry_order, spec, pos_avg_px, pos_sz, tp_gen, fallback_avg
+        )
         any_updated = any_updated or tp_upd
         all_verified = all_verified and tp_ver
         pos_mutated = pos_mutated or tp_upd
-
-        # [Major 1] Re-check ALL TP1_* orders after cancelling prior-gen TPs; if TP1 newly filled, lock & protect immediately
-        if not was_dca_locked:
-            post_orders = self.store.list_orders(intent.signal_key)
-            post_tp1_gens = [
-                g_num
-                for o in post_orders
-                if o.role.startswith("TP1_")
-                and (o.exchange_state == "filled" or (parse_non_negative_decimal(o.filled_sz) or Decimal("0")) > Decimal("0"))
-                for g_num in [_parse_tp_generation_from_role(o.role)]
-                if g_num is not None
-            ]
-            if post_tp1_gens:
-                post_state_cur = (self.store.get_intent_by_signal_key(intent.signal_key) or latest_intent).position_state or {}
-                gen_avg_map = post_state_cur.get("tp_gen_avg_px") or {}
-                earliest_gen = min(post_tp1_gens)
-                be_ref = parse_non_negative_decimal(gen_avg_map.get(str(earliest_gen))) or pos_avg_px or fallback_avg
-                be_upd_map: dict[str, Any] = {"dca_locked": True}
-                if be_ref is not None and be_ref > Decimal("0"):
-                    be_upd_map["be_sl_price"] = str(round_to_tick(be_ref, spec.tick_sz))
-                self.store.merge_position_state(
-                    intent.signal_key,
-                    updates=be_upd_map,
-                    now_ts=int(self._clock()),
-                    event_type="TP1_DCA_LOCKED",
-                    details={"be_sl_price": be_upd_map.get("be_sl_price")},
-                )
-                any_updated = True
-                cur_p_tp1 = await self.private_client.get_positions(inst_type="SWAP", inst_id=entry_order.inst_id)
-                if not cur_p_tp1.ok:
-                    all_verified = False
-                else:
-                    cur_p_sz = find_matching_position_sz(
-                        cur_p_tp1.data, entry_order.inst_id, entry_order.side, entry_order.pos_side, td_mode=entry_order.td_mode
-                    )
-                    if cur_p_sz is None:
-                        all_verified = False
-                    elif cur_p_sz > Decimal("0"):
-                        cur_p_avg = find_matching_position_avg_px(
-                            cur_p_tp1.data, entry_order.inst_id, entry_order.side, entry_order.pos_side, td_mode=entry_order.td_mode
-                        )
-                        be_upd2, be_ver2, be_mut2 = await self._ensure_be_protection(
-                            latest_intent,
-                            entry_order,
-                            spec,
-                            cur_p_sz,
-                            cur_p_avg,
-                            (self.store.get_intent_by_signal_key(intent.signal_key) or latest_intent).position_state or {},
-                        )
-                        any_updated = any_updated or be_upd2
-                        all_verified = all_verified and be_ver2
-                        pos_mutated = pos_mutated or be_mut2
-                        refreshed_ps2 = (self.store.get_intent_by_signal_key(intent.signal_key) or latest_intent).position_state or {}
-                        if refreshed_ps2.get("be_sl_emergency"):
-                            outcome = RECON_UNVERIFIED if not all_verified else (RECON_UPDATED if any_updated else RECON_VERIFIED)
-                            return outcome, False, pos_mutated
+        if emergency_halt:
+            outcome = RECON_UNVERIFIED if not all_verified else (RECON_UPDATED if any_updated else RECON_VERIFIED)
+            return outcome, False, pos_mutated
 
         # 3) Capped DCA evaluation over pending closed-candle FIFO queue
         candles_q = _collect_pending_candles(
@@ -1544,10 +1492,91 @@ class PositionLifecycleManager:
             pos_mutated = True
             any_updated = True
             if new_pos_sz is not None and new_pos_sz > Decimal("0") and refreshed_avg is not None and refreshed_avg > Decimal("0"):
-                _, tp_ver = await self._ensure_tp_ladder(intent, entry_order, spec, refreshed_avg, new_pos_sz, new_tp_gen)
-                if not tp_ver:
+                ro_upd, ro_ver, ro_emergency = await self._rollover_tp_and_lock_tp1(
+                    intent, entry_order, spec, refreshed_avg, new_pos_sz, new_tp_gen, cur_avg
+                )
+                any_updated = any_updated or ro_upd
+                if not ro_ver:
                     all_verified = False
+                if ro_emergency or not ro_ver:
+                    break
             else:
                 all_verified = False
 
         return pos_mutated, any_updated, all_verified
+
+    async def _rollover_tp_and_lock_tp1(
+        self,
+        intent: ExecutionIntent,
+        entry_order: ExecutionOrder,
+        spec: Any,
+        avg_px: Optional[Decimal],
+        pos_sz: Decimal,
+        tp_gen: int,
+        fallback_avg: Optional[Decimal] = None,
+    ) -> tuple[bool, bool, bool]:
+        """
+        Single source of truth for TP generation rollover + post-cancel TP1 fill lock & BE protection.
+        Returns `(any_updated, all_verified, emergency_halt)`.
+        """
+        pre_state = (self.store.get_intent_by_signal_key(intent.signal_key) or intent).position_state or {}
+        was_dca_locked = bool(pre_state.get("dca_locked"))
+        any_updated, all_verified = await self._ensure_tp_ladder(intent, entry_order, spec, avg_px, pos_sz, tp_gen)
+
+        if was_dca_locked:
+            return any_updated, all_verified, False
+
+        post_orders = self.store.list_orders(intent.signal_key)
+        post_tp1_gens = [
+            g_num
+            for o in post_orders
+            if o.role.startswith("TP1_")
+            and (o.exchange_state == "filled" or (parse_non_negative_decimal(o.filled_sz) or Decimal("0")) > Decimal("0"))
+            for g_num in [_parse_tp_generation_from_role(o.role)]
+            if g_num is not None
+        ]
+        if not post_tp1_gens:
+            return any_updated, all_verified, False
+
+        post_state = (self.store.get_intent_by_signal_key(intent.signal_key) or intent).position_state or {}
+        gen_avg_map = post_state.get("tp_gen_avg_px") or {}
+        earliest_gen = min(post_tp1_gens)
+        be_ref = parse_non_negative_decimal(gen_avg_map.get(str(earliest_gen))) or avg_px or fallback_avg
+        be_upd_map: dict[str, Any] = {"dca_locked": True}
+        if be_ref is not None and be_ref > Decimal("0"):
+            be_upd_map["be_sl_price"] = str(round_to_tick(be_ref, spec.tick_sz))
+        self.store.merge_position_state(
+            intent.signal_key,
+            updates=be_upd_map,
+            now_ts=int(self._clock()),
+            event_type="TP1_DCA_LOCKED",
+            details={"be_sl_price": be_upd_map.get("be_sl_price")},
+        )
+        any_updated = True
+
+        cur_p_tp1 = await self.private_client.get_positions(inst_type="SWAP", inst_id=entry_order.inst_id)
+        if not cur_p_tp1.ok:
+            return any_updated, False, False
+        cur_p_sz = find_matching_position_sz(
+            cur_p_tp1.data, entry_order.inst_id, entry_order.side, entry_order.pos_side, td_mode=entry_order.td_mode
+        )
+        if cur_p_sz is None:
+            return any_updated, False, False
+        if cur_p_sz <= Decimal("0"):
+            return any_updated, all_verified, False
+
+        cur_p_avg = find_matching_position_avg_px(
+            cur_p_tp1.data, entry_order.inst_id, entry_order.side, entry_order.pos_side, td_mode=entry_order.td_mode
+        )
+        be_upd2, be_ver2, _ = await self._ensure_be_protection(
+            intent,
+            entry_order,
+            spec,
+            cur_p_sz,
+            cur_p_avg,
+            (self.store.get_intent_by_signal_key(intent.signal_key) or intent).position_state or {},
+        )
+        any_updated = any_updated or be_upd2
+        all_verified = all_verified and be_ver2
+        refreshed_ps = (self.store.get_intent_by_signal_key(intent.signal_key) or intent).position_state or {}
+        return any_updated, all_verified, bool(refreshed_ps.get("be_sl_emergency"))
