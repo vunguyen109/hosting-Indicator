@@ -66,6 +66,7 @@ from execution import (
     DEFAULT_EXECUTION_ASSETS,
     ExecutionConfig,
     ExecutionManager,
+    ExecutionMode,
     SignalIntentRequest,
     make_signal_key,
 )
@@ -11708,15 +11709,44 @@ class IndicatorOrchestrator:
                 return True
         return False
 
+    async def _reconcile_execution_if_testnet(self) -> None:
+        """Process pending cancellations and reconcile OKX state when running in TESTNET mode."""
+        if (
+            self.execution_manager is None
+            or not self.execution_manager.is_enabled
+            or self.execution_manager.config.mode != ExecutionMode.TESTNET
+        ):
+            return
+        await self.execution_manager.reconcile_and_process_cancellations()
+
+    async def _execution_reconcile_loop(self) -> None:
+        """Periodic reconciliation loop (active only when EXECUTION_MODE=TESTNET)."""
+        if self.execution_manager is None:
+            return
+        interval = max(1, int(self.execution_manager.config.reconcile_sec))
+        while True:
+            await asyncio.sleep(interval)
+            try:
+                await self.execution_manager.reconcile_and_process_cancellations()
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.warning(f"[Execution.TESTNET] Periodic reconcile error: {redact(exc)}")
+
     async def _flush_ready_execution_batches(self) -> None:
         """Flush parked per-timestamp execution batches once matching 4h Yahoo barriers resolve or expire."""
         if not self._deferred_exec_batches_by_ts or self.execution_manager is None or not self.execution_manager.is_enabled:
             return
         clock_now = float(self.execution_manager._clock())
         stale_sec = float(self.execution_manager.config.stale_sec)
-        for b_ts in sorted(list(self._deferred_exec_batches_by_ts.keys())):
-            if self._has_pending_4h_barrier_for_ts(b_ts, clock_now, stale_sec):
-                continue
+        ready_timestamps = [
+            b_ts
+            for b_ts in sorted(list(self._deferred_exec_batches_by_ts.keys()))
+            if not self._has_pending_4h_barrier_for_ts(b_ts, clock_now, stale_sec)
+        ]
+        if ready_timestamps:
+            await self._reconcile_execution_if_testnet()
+        for b_ts in ready_timestamps:
             batch = self._deferred_exec_batches_by_ts.pop(b_ts, [])
             if batch:
                 await self.execution_manager.process_signal_batch(batch)
@@ -12277,6 +12307,7 @@ class IndicatorOrchestrator:
         finally:
             self._pending_exec_4h_fetches.pop(asset, None)
             await self._flush_ready_execution_batches()
+            await self._reconcile_execution_if_testnet()
 
     async def _process_portfolio_close(
         self,
@@ -12810,6 +12841,8 @@ class IndicatorOrchestrator:
                 if refresh_tfs_by_asset[a]:
                     self._refresh_published_advice(a, sorted(set(self._bufs.get(a, {}).keys())))
 
+            await self._reconcile_execution_if_testnet()
+
             out: dict[str, dict[str, Optional[TradeAdvice]]] = {}
             for a in ordered_assets:
                 if target_deferred_by_asset[a]:
@@ -13075,6 +13108,12 @@ class IndicatorOrchestrator:
 
         await self._init_buffers()
         if (
+            self.execution_manager is not None
+            and self.execution_manager.is_enabled
+            and self.execution_manager.config.mode == ExecutionMode.TESTNET
+        ):
+            await self.execution_manager.reconcile_on_startup()
+        if (
             self._notifier.is_enabled
             and (
                 isinstance(self._notifier, TelegramDispatcher)
@@ -13093,6 +13132,12 @@ class IndicatorOrchestrator:
         tasks = [asyncio.create_task(self._portfolio_scheduler_loop(), name="portfolio_scheduler")]
         tasks.append(asyncio.create_task(self._notifier_retry_loop(), name="notifier_retry"))
         tasks.append(asyncio.create_task(self._flush_loop(),          name="flush"))
+        if (
+            self.execution_manager is not None
+            and self.execution_manager.is_enabled
+            and self.execution_manager.config.mode == ExecutionMode.TESTNET
+        ):
+            tasks.append(asyncio.create_task(self._execution_reconcile_loop(), name="execution_reconcile"))
         tasks.append(asyncio.create_task(
             DiskWatchdog(
                 self._notifier,

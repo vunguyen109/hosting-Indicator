@@ -17,6 +17,10 @@ _TEST_SANDBOX_DIR = tempfile.TemporaryDirectory(prefix="indicator_test_sandbox_"
 atexit.register(_TEST_SANDBOX_DIR.cleanup)
 CONFIG["TRACKER_DB_PATH"] = os.path.join(_TEST_SANDBOX_DIR.name, "test_signal_tracker.db")
 CONFIG["state_file"] = os.path.join(_TEST_SANDBOX_DIR.name, "test_state.json")
+os.environ["EXECUTION_MODE"] = "OFF"
+os.environ.pop("EXECUTION_DB_PATH", None)
+CONFIG["EXECUTION_MODE"] = "OFF"
+CONFIG.pop("EXECUTION_DB_PATH", None)
 
 
 def _seed_legacy_pending_track(

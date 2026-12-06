@@ -1,0 +1,895 @@
+"""Comprehensive offline deterministic tests for Phase 2 Execution Gateway (TESTNET · OKX V5 Demo)."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import sqlite3
+import tempfile
+import unittest
+from collections import deque
+from decimal import Decimal
+from pathlib import Path
+from typing import Any, Mapping, Optional
+from unittest.mock import patch
+from urllib.parse import parse_qs, urlparse
+
+import aiohttp
+
+import engine
+from execution import (
+    ExecutionConfig,
+    ExecutionManager,
+    ExecutionMode,
+    ExecutionStore,
+    IntentStatus,
+    OKXCredentials,
+    OKXPrivateClient,
+    OKXPublicClient,
+    SignalIntentRequest,
+    make_client_order_id,
+    make_signal_key,
+    sign_okx_request,
+)
+from test_execution_phase1 import FakeClock, _make_offline_okx_client
+
+
+def _make_testnet_config(
+    db_path: str,
+    mode: str = "TESTNET",
+    equity_usdt: str = "1000.0",
+    kill_switch: bool = False,
+    stale_sec: int = 900,
+    reconcile_sec: int = 30,
+) -> ExecutionConfig:
+    cfg = {
+        "EXECUTION_MODE": mode,
+        "EXECUTION_DB_PATH": db_path,
+        "EXECUTION_EQUITY_USDT": equity_usdt,
+        "EXECUTION_MAX_BASIS_PCT": "0.02",
+        "EXECUTION_STALE_SEC": stale_sec,
+        "EXECUTION_RECONCILE_SEC": reconcile_sec,
+        "EXECUTION_KILL_SWITCH": kill_switch,
+        "X5DCA_LEVERAGE": 5,
+        "X5DCA_INITIAL_MARGIN_PCT": 0.15,
+        "X5DCA_MAX_ACTIVE_POSITIONS": 5,
+        "X5DCA_DCA_MARGIN_LOSS_TRIGGER": 0.80,
+        "X5DCA_DCA_NOTIONAL_PCT": 0.25,
+        "TRACK_PENDING_EXPIRY_CANDLES": {"1h": 5, "4h": 5},
+    }
+    return ExecutionConfig.from_config_and_env(cfg, env={})
+
+
+def _make_demo_credentials() -> OKXCredentials:
+    creds = OKXCredentials.from_env(
+        ExecutionMode.TESTNET,
+        env={
+            "OKX_DEMO_API_KEY": "demo-key-public-id",
+            "OKX_DEMO_API_SECRET": "demo-secret-super-sensitive",
+            "OKX_DEMO_API_PASSPHRASE": "demo-pass-super-sensitive",
+        },
+    )
+    assert creds is not None
+    return creds
+
+
+class FakeOKXDemoExchange:
+    """Deterministic stateful OKX V5 Demo REST simulator with signature & simulated-header verification."""
+
+    def __init__(self, creds: OKXCredentials, pos_mode: str = "net_mode") -> None:
+        self.creds = creds
+        self.pos_mode = pos_mode
+        self.requests: list[dict[str, Any]] = []
+        self.leverage_settings: dict[tuple[str, str, str], str] = {}
+        self.orders: dict[str, dict[str, Any]] = {}
+        self.positions: dict[tuple[str, str], Decimal] = {}
+        self._ord_seq = 100000
+        self.on_before_place_hook: Any = None
+
+        # Scriptable fault queues: endpoint_key -> deque of callables or outcome tokens
+        self.faults: dict[str, deque[Any]] = {}
+
+    def queue_fault(self, key: str, fault: Any) -> None:
+        self.faults.setdefault(key, deque()).append(fault)
+
+    def _pop_fault(self, key: str) -> Any:
+        q = self.faults.get(key)
+        if q:
+            return q.popleft()
+        return None
+
+    def set_position(self, inst_id: str, signed_or_abs_sz: str, pos_side: str = "net") -> None:
+        dec = Decimal(signed_or_abs_sz)
+        if dec == Decimal("0"):
+            self.positions.pop((inst_id, pos_side), None)
+        else:
+            self.positions[(inst_id, pos_side)] = dec
+
+    async def __call__(
+        self,
+        method: str,
+        url: str,
+        headers: Mapping[str, str],
+        body_str: str,
+    ) -> tuple[int, Any]:
+        parsed = urlparse(url)
+        request_path = parsed.path + (f"?{parsed.query}" if parsed.query else "")
+        params = {k: vals[-1] for k, vals in parse_qs(parsed.query).items()}
+        body = json.loads(body_str) if body_str else {}
+
+        # Verify simulated trading header & HMAC-SHA256 signature on EVERY request
+        assert headers.get("x-simulated-trading") == "1", f"Missing simulated header on {request_path}"
+        assert headers.get("OK-ACCESS-KEY") == self.creds.api_key
+        assert headers.get("OK-ACCESS-PASSPHRASE") == self.creds.passphrase
+        expected_sig = sign_okx_request(
+            headers["OK-ACCESS-TIMESTAMP"],
+            method,
+            request_path,
+            body_str,
+            self.creds.api_secret,
+        )
+        assert headers.get("OK-ACCESS-SIGN") == expected_sig, f"Invalid HMAC signature for {method} {request_path}"
+
+        self.requests.append({"method": method, "path": parsed.path, "params": params, "body": body, "headers": dict(headers)})
+
+        route_key = f"{method}:{parsed.path}"
+        fault = self._pop_fault(route_key)
+        if callable(fault):
+            res = fault(method, parsed.path, params, body)
+            if res is not None:
+                return res
+        elif isinstance(fault, BaseException):
+            raise fault
+        elif isinstance(fault, tuple):
+            return fault
+
+        if route_key == "GET:/api/v5/account/config":
+            return 200, {"code": "0", "msg": "", "data": [{"posMode": self.pos_mode}]}
+
+        if route_key == "POST:/api/v5/account/set-leverage":
+            inst_id = str(body["instId"])
+            mgn_mode = str(body["mgnMode"])
+            ps = str(body.get("posSide") or "net")
+            self.leverage_settings[(inst_id, mgn_mode, ps)] = str(body["lever"])
+            return 200, {"code": "0", "msg": "", "data": [{"instId": inst_id, "lever": str(body["lever"]), "mgnMode": mgn_mode}]}
+
+        if route_key == "POST:/api/v5/trade/order":
+            if self.on_before_place_hook is not None:
+                self.on_before_place_hook(body)
+            self._ord_seq += 1
+            cl_ord_id = str(body["clOrdId"])
+            ord_id = str(self._ord_seq)
+            inst_id = str(body["instId"])
+            side = str(body["side"]).lower()
+            pos_side = str(body.get("posSide") or "net").lower()
+            ord_type = str(body["ordType"]).lower()
+            sz = Decimal(str(body["sz"]))
+            px = body.get("px")
+
+            if ord_type == "market":
+                fill_px = "44642.5" if inst_id.startswith("BTC") else "1413.70"
+                self.orders[cl_ord_id] = {
+                    "instId": inst_id,
+                    "clOrdId": cl_ord_id,
+                    "ordId": ord_id,
+                    "side": side,
+                    "posSide": pos_side,
+                    "ordType": ord_type,
+                    "px": px or fill_px,
+                    "sz": str(sz),
+                    "accFillSz": str(sz),
+                    "avgPx": fill_px,
+                    "state": "filled",
+                }
+                signed_delta = sz if side == "buy" else (-sz if pos_side == "net" else sz)
+                cur = self.positions.get((inst_id, pos_side), Decimal("0"))
+                self.positions[(inst_id, pos_side)] = cur + signed_delta
+            else:
+                self.orders[cl_ord_id] = {
+                    "instId": inst_id,
+                    "clOrdId": cl_ord_id,
+                    "ordId": ord_id,
+                    "side": side,
+                    "posSide": pos_side,
+                    "ordType": ord_type,
+                    "px": str(px),
+                    "sz": str(sz),
+                    "accFillSz": "0",
+                    "avgPx": "",
+                    "state": "live",
+                }
+            return 200, {"code": "0", "msg": "", "data": [{"clOrdId": cl_ord_id, "ordId": ord_id, "sCode": "0", "sMsg": ""}]}
+
+        if route_key == "GET:/api/v5/trade/order":
+            cl_ord_id = str(params.get("clOrdId") or "")
+            ord_id = str(params.get("ordId") or "")
+            found = self.orders.get(cl_ord_id)
+            if found is None and ord_id:
+                for row in self.orders.values():
+                    if row["ordId"] == ord_id:
+                        found = row
+                        break
+            if found is None:
+                return 200, {"code": "51603", "msg": "Order does not exist", "data": []}
+            return 200, {"code": "0", "msg": "", "data": [dict(found)]}
+
+        if route_key == "POST:/api/v5/trade/cancel-order":
+            cl_ord_id = str(body.get("clOrdId") or "")
+            ord_id = str(body.get("ordId") or "")
+            found = self.orders.get(cl_ord_id)
+            if found is None and ord_id:
+                for row in self.orders.values():
+                    if row["ordId"] == ord_id:
+                        found = row
+                        break
+            if found is None:
+                return 200, {"code": "0", "msg": "", "data": [{"clOrdId": cl_ord_id, "ordId": ord_id, "sCode": "51603", "sMsg": "Order does not exist"}]}
+            if found["state"] in ("filled", "canceled"):
+                return 200, {"code": "0", "msg": "", "data": [{"clOrdId": found["clOrdId"], "ordId": found["ordId"], "sCode": "51400", "sMsg": "Cancellation failed as order has already been filled or canceled"}]}
+            found["state"] = "canceled"
+            return 200, {"code": "0", "msg": "", "data": [{"clOrdId": found["clOrdId"], "ordId": found["ordId"], "sCode": "0", "sMsg": ""}]}
+
+        if route_key == "GET:/api/v5/trade/orders-pending":
+            inst_filter = params.get("instId")
+            rows = [
+                dict(o)
+                for o in self.orders.values()
+                if o["state"] in ("live", "partially_filled")
+                and (not inst_filter or o["instId"] == inst_filter)
+            ]
+            return 200, {"code": "0", "msg": "", "data": rows}
+
+        if route_key == "GET:/api/v5/account/positions":
+            inst_filter = params.get("instId")
+            rows = []
+            for (inst_id, pos_side), pos_sz in self.positions.items():
+                if inst_filter and inst_id != inst_filter:
+                    continue
+                if pos_sz == Decimal("0"):
+                    continue
+                rows.append({"instId": inst_id, "posSide": pos_side, "pos": str(pos_sz), "mgnMode": "isolated"})
+            return 200, {"code": "0", "msg": "", "data": rows}
+
+        raise AssertionError(f"Unexpected route {route_key}")
+
+
+class TestExecutionPhase2Testnet(unittest.IsolatedAsyncioTestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.db_path = str(Path(self._tmp.name) / "phase2.db")
+        self.clock = FakeClock(1_700_003_700.0)
+        self.creds = _make_demo_credentials()
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def _build_manager(
+        self,
+        mode: str = "TESTNET",
+        pos_mode: str = "net_mode",
+        kill_switch: bool = False,
+        equity_usdt: str = "1000.0",
+        credentials: Optional[OKXCredentials] = None,
+    ) -> tuple[ExecutionManager, FakeOKXDemoExchange, list]:
+        cfg = _make_testnet_config(self.db_path, mode=mode, equity_usdt=equity_usdt, kill_switch=kill_switch)
+        public_client, pub_calls = _make_offline_okx_client(self.clock)
+        exchange = FakeOKXDemoExchange(self.creds, pos_mode=pos_mode)
+        priv_client = OKXPrivateClient(
+            credentials=credentials if credentials is not None else self.creds,
+            simulated=True,
+            requester=exchange,
+            clock=self.clock,
+        )
+        mgr = ExecutionManager(
+            cfg,
+            okx_client=public_client,
+            clock=self.clock,
+            private_client=priv_client,
+        )
+        return mgr, exchange, pub_calls
+
+    async def test_r1_credentials_isolation_redaction_and_live_fail_closed(self) -> None:
+        # LIVE credentials in env must be ignored even in TESTNET; only OKX_DEMO_* are accepted
+        env_mixed = {
+            "OKX_API_KEY": "live-key-do-not-read",
+            "OKX_API_SECRET": "live-secret-do-not-read",
+            "OKX_API_PASSPHRASE": "live-pass-do-not-read",
+            "OKX_LIVE_API_KEY": "live-key-2",
+            "OKX_LIVE_API_SECRET": "live-secret-2",
+            "OKX_LIVE_API_PASSPHRASE": "live-pass-2",
+        }
+        self.assertIsNone(OKXCredentials.from_env(ExecutionMode.TESTNET, env=env_mixed))
+        self.assertIsNone(
+            OKXCredentials.from_env(
+                ExecutionMode.LIVE,
+                env={
+                    "OKX_DEMO_API_KEY": "a",
+                    "OKX_DEMO_API_SECRET": "b",
+                    "OKX_DEMO_API_PASSPHRASE": "c",
+                    **env_mixed,
+                },
+            )
+        )
+        demo_creds = OKXCredentials.from_env(
+            ExecutionMode.TESTNET,
+            env={
+                **env_mixed,
+                "OKX_DEMO_API_KEY": "demo-k",
+                "OKX_DEMO_API_SECRET": "demo-s",
+                "OKX_DEMO_API_PASSPHRASE": "demo-p",
+            },
+        )
+        assert demo_creds is not None
+        self.assertEqual(demo_creds.api_key, "demo-k")
+        self.assertNotIn("demo-s", repr(demo_creds))
+        self.assertNotIn("demo-p", str(demo_creds))
+        self.assertEqual(demo_creds.passphrase, "demo-p")
+
+        # LIVE mode stays strictly fail-closed in Phase 2
+        live_cfg = _make_testnet_config(self.db_path, mode="LIVE")
+        self.assertNotIn("demo-s", repr(live_cfg))
+        public_client, _ = _make_offline_okx_client(self.clock)
+        live_mgr = ExecutionManager(live_cfg, okx_client=public_client, clock=self.clock)
+        self.assertIsNone(live_mgr.private_client)
+        intent = await live_mgr.on_signal_intent(
+            SignalIntentRequest("BTC", "1h", "BUY", "now", 1_700_003_600, Decimal("44642.3"))
+        )
+        assert intent is not None
+        self.assertEqual(intent.status, IntentStatus.SHADOW_REJECTED.value)
+        self.assertEqual(intent.reason_code, "REJECTED_MODE_NOT_ENABLED")
+
+        # TESTNET without credentials rejects safely with REJECTED_MISSING_CREDENTIALS
+        no_cred_cfg = _make_testnet_config(str(Path(self._tmp.name) / "no_cred.db"), mode="TESTNET")
+        no_cred_mgr = ExecutionManager(no_cred_cfg, okx_client=public_client, clock=self.clock, env={})
+        self.assertFalse(await no_cred_mgr.reconcile_on_startup())
+        missing_intent = await no_cred_mgr.on_signal_intent(
+            SignalIntentRequest("BTC", "1h", "BUY", "now", 1_700_003_600, Decimal("44642.3"))
+        )
+        assert missing_intent is not None
+        self.assertEqual(missing_intent.status, IntentStatus.REJECTED_PREFLIGHT.value)
+        self.assertEqual(missing_intent.reason_code, "REJECTED_MISSING_CREDENTIALS")
+
+    async def test_r2_hmac_signing_simulated_header_and_error_classification(self) -> None:
+        with self.assertRaises(RuntimeError):
+            OKXPrivateClient(self.creds, simulated=False)
+
+        captured: list[dict[str, Any]] = []
+
+        async def _recorder(method: str, url: str, headers: Mapping[str, str], body: str) -> tuple[int, Any]:
+            captured.append({"method": method, "url": url, "headers": dict(headers), "body": body})
+            return 200, {"code": "0", "msg": "", "data": [{"posMode": "net_mode"}]}
+
+        client = OKXPrivateClient(self.creds, simulated=True, requester=_recorder, clock=self.clock)
+        resp_get = await client.get_order("BTC-USDT-SWAP", cl_ord_id="ind123")
+        self.assertTrue(resp_get.ok)
+        self.assertEqual(captured[0]["headers"]["x-simulated-trading"], "1")
+        self.assertTrue(captured[0]["headers"]["OK-ACCESS-TIMESTAMP"].endswith("Z"))
+        self.assertEqual(
+            captured[0]["headers"]["OK-ACCESS-SIGN"],
+            sign_okx_request(
+                captured[0]["headers"]["OK-ACCESS-TIMESTAMP"],
+                "GET",
+                "/api/v5/trade/order?clOrdId=ind123&instId=BTC-USDT-SWAP",
+                "",
+                self.creds.api_secret,
+            ),
+        )
+
+        # POST compact JSON signature check
+        resp_post = await client.set_leverage("BTC-USDT-SWAP", "5", mgn_mode="isolated")
+        self.assertTrue(resp_post.ok)
+        expected_body = '{"instId":"BTC-USDT-SWAP","lever":"5","mgnMode":"isolated"}'
+        self.assertEqual(captured[1]["body"], expected_body)
+        self.assertEqual(
+            captured[1]["headers"]["OK-ACCESS-SIGN"],
+            sign_okx_request(
+                captured[1]["headers"]["OK-ACCESS-TIMESTAMP"],
+                "POST",
+                "/api/v5/account/set-leverage",
+                expected_body,
+                self.creds.api_secret,
+            ),
+        )
+
+        # Transport error classification: timeout, 500, 429 vs 400 JSON business rejection
+        async def _timeout_req(*_args: Any) -> tuple[int, Any]:
+            raise asyncio.TimeoutError("boom")
+
+        t_client = OKXPrivateClient(self.creds, simulated=True, requester=_timeout_req, clock=self.clock)
+        with self.assertLogs("IndicatorEngine.Execution.OKXPrivate", level="WARNING") as cm:
+            r_to = await t_client.get_account_config()
+        self.assertFalse(r_to.ok)
+        self.assertTrue(r_to.transport_error)
+        self.assertNotIn(self.creds.api_secret, "\n".join(cm.output))
+        self.assertNotIn(self.creds.passphrase, "\n".join(cm.output))
+
+        async def _http500_req(*_args: Any) -> tuple[int, Any]:
+            return 500, "Server Error"
+
+        e500_client = OKXPrivateClient(self.creds, simulated=True, requester=_http500_req, clock=self.clock)
+        self.assertTrue((await e500_client.get_account_config()).transport_error)
+
+        async def _http400_req(*_args: Any) -> tuple[int, Any]:
+            return 400, {"code": "50111", "msg": "Invalid key", "data": []}
+
+        e400_client = OKXPrivateClient(self.creds, simulated=True, requester=_http400_req, clock=self.clock)
+        r400 = await e400_client.get_account_config()
+        self.assertFalse(r400.ok)
+        self.assertFalse(r400.transport_error)
+        self.assertEqual(r400.code, "50111")
+
+    async def test_r3_schema_v2_migration_and_commit_before_submit(self) -> None:
+        # Seed a Phase 1 schema_version=1 DB + signal_tracks + existing SHADOW_APPROVED intent
+        conn = sqlite3.connect(self.db_path)
+        conn.execute("CREATE TABLE signal_tracks (track_id TEXT PRIMARY KEY, status TEXT);")
+        conn.execute("INSERT INTO signal_tracks (track_id, status) VALUES ('trk_1', 'OPEN');")
+        conn.execute(
+            """
+            CREATE TABLE execution_meta (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL,
+                updated_at_ts INTEGER NOT NULL
+            );
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE execution_intents (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                signal_key TEXT NOT NULL UNIQUE,
+                asset TEXT NOT NULL,
+                timeframe TEXT NOT NULL,
+                direction TEXT NOT NULL,
+                entry_type TEXT NOT NULL CHECK (entry_type IN ('now', 'wait_pullback')),
+                signal_candle_ts INTEGER NOT NULL,
+                planned_entry TEXT NOT NULL,
+                status TEXT NOT NULL,
+                reason_code TEXT,
+                pending_bars_elapsed INTEGER NOT NULL DEFAULT 0,
+                pending_bar_limit INTEGER NOT NULL DEFAULT 5,
+                last_evaluated_candle_ts INTEGER NOT NULL DEFAULT 0,
+                order_plan_json TEXT,
+                shadow_pos_json TEXT,
+                created_at_ts INTEGER NOT NULL,
+                updated_at_ts INTEGER NOT NULL
+            );
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE execution_decisions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                intent_id INTEGER NOT NULL,
+                signal_key TEXT NOT NULL,
+                event_type TEXT NOT NULL,
+                status TEXT NOT NULL,
+                reason_code TEXT,
+                details_json TEXT,
+                ts INTEGER NOT NULL
+            );
+            """
+        )
+        conn.execute("INSERT INTO execution_meta VALUES ('schema_version', '1', 1700000000);")
+        conn.execute(
+            """
+            INSERT INTO execution_intents (
+                signal_key, asset, timeframe, direction, entry_type,
+                signal_candle_ts, planned_entry, status, created_at_ts, updated_at_ts
+            ) VALUES ('BTC:4h:1700000000:BUY', 'BTC', '4h', 'BUY', 'now', 1700000000, '44642.3', 'SHADOW_CLOSED', 1700000000, 1700000000);
+            """
+        )
+        conn.commit()
+        conn.close()
+
+        mgr, exchange, _ = self._build_manager(mode="TESTNET", equity_usdt="1000.0")
+        assert mgr.store is not None
+        mgr.store.ensure_initialized()
+
+        # Verify schema upgraded to '2', Phase 1 rows & signal_tracks preserved
+        conn = sqlite3.connect(self.db_path)
+        ver = conn.execute("SELECT value FROM execution_meta WHERE key = 'schema_version';").fetchone()[0]
+        self.assertEqual(ver, "2")
+        self.assertEqual(conn.execute("SELECT status FROM signal_tracks WHERE track_id='trk_1';").fetchone()[0], "OPEN")
+        self.assertEqual(
+            conn.execute("SELECT status FROM execution_intents WHERE signal_key='BTC:4h:1700000000:BUY';").fetchone()[0],
+            "SHADOW_CLOSED",
+        )
+        conn.close()
+
+        # Deterministic clOrdId check
+        sig_key = make_signal_key("BTC", "1h", 1_700_003_600, "BUY")
+        cl_id = make_client_order_id(sig_key, role="ENTRY")
+        self.assertEqual(cl_id, make_client_order_id(sig_key, role="ENTRY"))
+        self.assertLessEqual(len(cl_id), 32)
+        self.assertTrue(cl_id.isalnum() and cl_id.islower())
+
+        # Prove Commit-Before-Submit writes SUBMITTING + execution_orders BEFORE HTTP POST /trade/order runs
+        saw_committed_before_http: list[tuple[str, str]] = []
+
+        def _inspect_db_before_http(body: Mapping[str, Any]) -> None:
+            c = sqlite3.connect(self.db_path)
+            st_row = c.execute(
+                "SELECT status FROM execution_intents WHERE signal_key = ?;",
+                (sig_key,),
+            ).fetchone()
+            ord_row = c.execute(
+                "SELECT cl_ord_id, exchange_state FROM execution_orders WHERE signal_key = ? AND role = 'ENTRY';",
+                (sig_key,),
+            ).fetchone()
+            c.close()
+            if st_row and ord_row:
+                saw_committed_before_http.append((st_row[0], f"{ord_row[0]}:{ord_row[1]}"))
+
+        exchange.on_before_place_hook = _inspect_db_before_http
+        self.assertTrue(await mgr.reconcile_on_startup())
+        res = await mgr.on_signal_intent(
+            SignalIntentRequest("BTC", "1h", "BUY", "wait_pullback", 1_700_003_600, Decimal("44642.0"))
+        )
+        assert res is not None
+        self.assertEqual(saw_committed_before_http, [(IntentStatus.SUBMITTING.value, f"{cl_id}:submitting")])
+        self.assertEqual(res.status, IntentStatus.OPEN_ORDER.value)
+
+        # Same-asset 4h signal conflicts with OPEN_ORDER 1h -> rejected WITHOUT HTTP place_order
+        place_count_before = sum(1 for r in exchange.requests if r["path"] == "/api/v5/trade/order")
+        conflict = await mgr.on_signal_intent(
+            SignalIntentRequest("BTC", "4h", "SELL", "now", 1_700_003_600, Decimal("44642.0"))
+        )
+        assert conflict is not None
+        self.assertEqual(conflict.status, IntentStatus.REJECTED_PREFLIGHT.value)
+        self.assertEqual(conflict.reason_code, "REJECTED_CONCURRENT_SAME_ASSET")
+        self.assertIsNone(mgr.store.get_entry_order(conflict.signal_key))
+        place_count_after = sum(1 for r in exchange.requests if r["path"] == "/api/v5/trade/order")
+        self.assertEqual(place_count_after, place_count_before)
+
+    async def test_r4_testnet_entry_lifecycle_modes_and_unknown_handling(self) -> None:
+        # 1. net_mode: market order -> FILLED + limit order -> OPEN_ORDER
+        mgr, exchange, _ = self._build_manager(mode="TESTNET", pos_mode="net_mode", equity_usdt="1000.0")
+        self.assertTrue(await mgr.reconcile_on_startup())
+
+        btc_now = await mgr.on_signal_intent(
+            SignalIntentRequest("BTC", "4h", "BUY", "now", 1_700_003_600, Decimal("44642.3"))
+        )
+        assert btc_now is not None
+        self.assertEqual(btc_now.status, IntentStatus.FILLED.value)
+        assert mgr.store is not None
+        btc_ord = mgr.store.get_entry_order(btc_now.signal_key)
+        assert btc_ord is not None
+        self.assertEqual(btc_ord.ord_type, "market")
+        self.assertEqual(btc_ord.td_mode, "isolated")
+        self.assertIsNone(btc_ord.pos_side)
+        self.assertEqual(btc_ord.exchange_state, "filled")
+        self.assertEqual(exchange.leverage_settings.get(("BTC-USDT-SWAP", "isolated", "net")), "5")
+
+        # 2. Place-order transport timeout -> ORDER_UNKNOWN (holds slot!)
+        exchange.queue_fault("POST:/api/v5/trade/order", asyncio.TimeoutError("network timeout"))
+        eth_timeout = await mgr.on_signal_intent(
+            SignalIntentRequest("ETH", "1h", "SELL", "wait_pullback", 1_700_003_600, Decimal("1413.66"))
+        )
+        assert eth_timeout is not None
+        self.assertEqual(eth_timeout.status, IntentStatus.ORDER_UNKNOWN.value)
+        self.assertEqual(eth_timeout.reason_code, "EXCHANGE_ORDER_UNKNOWN")
+        # Another ETH signal on 4h MUST be blocked while ORDER_UNKNOWN holds the slot
+        eth_blocked = await mgr.on_signal_intent(
+            SignalIntentRequest("ETH", "4h", "BUY", "now", 1_700_003_600, Decimal("1413.66"))
+        )
+        assert eth_blocked is not None
+        self.assertEqual(eth_blocked.reason_code, "REJECTED_CONCURRENT_SAME_ASSET")
+
+        # 3. Deterministic exchange reject -> REJECTED_EXCHANGE and releases slot
+        exchange.queue_fault(
+            "POST:/api/v5/trade/order",
+            (200, {"code": "0", "msg": "", "data": [{"sCode": "51008", "sMsg": "Order failed. Insufficient USDT margin"}]}),
+        )
+        xau_rej = await mgr.on_signal_intent(
+            SignalIntentRequest("XAU", "1h", "BUY", "wait_pullback", 1_700_003_600, Decimal("3795.9"))
+        )
+        assert xau_rej is not None
+        self.assertEqual(xau_rej.status, IntentStatus.REJECTED_EXCHANGE.value)
+        self.assertEqual(xau_rej.reason_code, "OKX_51008")
+        # Slot was released so a new XAU signal can try immediately
+        xau_ok = await mgr.on_signal_intent(
+            SignalIntentRequest("XAU", "4h", "BUY", "wait_pullback", 1_700_003_600, Decimal("3795.9"))
+        )
+        assert xau_ok is not None
+        self.assertEqual(xau_ok.status, IntentStatus.OPEN_ORDER.value)
+
+        # 4. long_short_mode: sends posSide='long'/'short' on set-leverage & place-order
+        db_ls = str(Path(self._tmp.name) / "ls.db")
+        cfg_ls = _make_testnet_config(db_ls, mode="TESTNET", equity_usdt="1000.0")
+        pub_ls, _ = _make_offline_okx_client(self.clock)
+        ex_ls = FakeOKXDemoExchange(self.creds, pos_mode="long_short_mode")
+        priv_ls = OKXPrivateClient(self.creds, simulated=True, requester=ex_ls, clock=self.clock)
+        mgr_ls = ExecutionManager(cfg_ls, okx_client=pub_ls, clock=self.clock, private_client=priv_ls)
+        self.assertTrue(await mgr_ls.reconcile_on_startup())
+        ls_sell = await mgr_ls.on_signal_intent(
+            SignalIntentRequest("XAG", "1h", "SELL", "wait_pullback", 1_700_003_600, Decimal("46.32"))
+        )
+        assert ls_sell is not None
+        self.assertEqual(ls_sell.status, IntentStatus.OPEN_ORDER.value)
+        assert mgr_ls.store is not None
+        ls_ord = mgr_ls.store.get_entry_order(ls_sell.signal_key)
+        assert ls_ord is not None
+        self.assertEqual(ls_ord.pos_side, "short")
+        self.assertEqual(ex_ls.leverage_settings.get(("XAG-USDT-SWAP", "isolated", "short")), "5")
+
+    async def test_r5_expiry_invalidation_and_cancel_vs_fill_races(self) -> None:
+        mgr, exchange, _ = self._build_manager(mode="TESTNET", equity_usdt="1000.0")
+        self.assertTrue(await mgr.reconcile_on_startup())
+        assert mgr.store is not None
+
+        # A. Expiry after 5 closed bars -> CANCEL_PENDING -> CANCELLED_EXPIRED
+        sig_ts = 1_700_003_600
+        lim_btc = await mgr.on_signal_intent(
+            SignalIntentRequest("BTC", "1h", "BUY", "wait_pullback", sig_ts, Decimal("44642.0"))
+        )
+        assert lim_btc is not None and lim_btc.status == IntentStatus.OPEN_ORDER.value
+        for bar_idx in range(1, 6):
+            bar_ts = sig_ts + bar_idx * 3600
+            self.clock.now = float(bar_ts + 5)
+            # Repeat call on same bar_ts to test idempotency
+            mgr.on_closed_candle("BTC", "1h", bar_ts, "fresh")
+            mgr.on_closed_candle("BTC", "1h", bar_ts, "fresh")
+
+        after_5 = mgr.store.get_intent_by_signal_key(lim_btc.signal_key)
+        assert after_5 is not None
+        self.assertEqual(after_5.status, IntentStatus.CANCEL_PENDING.value)
+        self.assertEqual(after_5.reason_code, "CANCELLED_EXPIRED")
+        self.assertEqual(after_5.pending_bars_elapsed, 5)
+
+        # Cancel transport timeout keeps CANCEL_PENDING, retry resolves to CANCELLED_EXPIRED
+        exchange.queue_fault("POST:/api/v5/trade/cancel-order", asyncio.TimeoutError("cancel timeout"))
+        exchange.queue_fault("GET:/api/v5/trade/order", asyncio.TimeoutError("query timeout"))
+        await mgr.reconcile_and_process_cancellations()
+        still_cancelling = mgr.store.get_intent_by_signal_key(lim_btc.signal_key)
+        assert still_cancelling is not None
+        self.assertEqual(still_cancelling.status, IntentStatus.CANCEL_PENDING.value)
+
+        await mgr.reconcile_and_process_cancellations()
+        expired_final = mgr.store.get_intent_by_signal_key(lim_btc.signal_key)
+        assert expired_final is not None
+        self.assertEqual(expired_final.status, IntentStatus.CANCELLED_EXPIRED.value)
+        self.assertEqual([], mgr.store.list_slot_holding_intents())
+
+        # B. Cancel-vs-Full-Fill Race: order fills before cancel arrives (51400 on cancel) -> stays FILLED!
+        sig_ts2 = int(self.clock.now) - 60
+        eth_sig = await mgr.on_signal_intent(
+            SignalIntentRequest("ETH", "1h", "BUY", "wait_pullback", sig_ts2, Decimal("1413.60"))
+        )
+        assert eth_sig is not None
+        eth_ord = mgr.store.get_entry_order(eth_sig.signal_key)
+        assert eth_ord is not None
+        # Simulate fill on OKX right before invalidation candle
+        exchange.orders[eth_ord.cl_ord_id]["state"] = "filled"
+        exchange.orders[eth_ord.cl_ord_id]["accFillSz"] = eth_ord.sz
+        exchange.orders[eth_ord.cl_ord_id]["avgPx"] = "1413.60"
+        exchange.set_position("ETH-USDT-SWAP", eth_ord.sz, "net")
+
+        mgr.on_closed_candle("ETH", "1h", sig_ts2 + 3600, "INVALIDATED")
+        self.assertEqual(mgr.store.get_intent_by_signal_key(eth_sig.signal_key).status, IntentStatus.CANCEL_PENDING.value)
+        await mgr.reconcile_and_process_cancellations()
+        eth_resolved = mgr.store.get_intent_by_signal_key(eth_sig.signal_key)
+        assert eth_resolved is not None
+        self.assertEqual(eth_resolved.status, IntentStatus.FILLED.value)
+        self.assertEqual(eth_resolved.reason_code, "FILLED_BEFORE_CANCEL")
+        self.assertEqual([i.signal_key for i in mgr.store.list_slot_holding_intents()], [eth_sig.signal_key])
+
+        # C. Partial-Fill + Cancel Remainder -> FILLED (MUST preserve position & keep slot)
+        xau_sig = await mgr.on_signal_intent(
+            SignalIntentRequest("XAU", "1h", "SELL", "wait_pullback", sig_ts2, Decimal("3796.0"))
+        )
+        assert xau_sig is not None
+        xau_ord = mgr.store.get_entry_order(xau_sig.signal_key)
+        assert xau_ord is not None
+        exchange.orders[xau_ord.cl_ord_id]["state"] = "partially_filled"
+        exchange.orders[xau_ord.cl_ord_id]["accFillSz"] = "1"
+        exchange.orders[xau_ord.cl_ord_id]["avgPx"] = "3796.0"
+        exchange.set_position("XAU-USDT-SWAP", "-1", "net")
+
+        mgr.on_closed_candle("XAU", "1h", sig_ts2 + 3600, "INVALIDATED")
+        await mgr.reconcile_and_process_cancellations()
+        xau_resolved = mgr.store.get_intent_by_signal_key(xau_sig.signal_key)
+        assert xau_resolved is not None
+        self.assertEqual(xau_resolved.status, IntentStatus.FILLED.value)
+        self.assertEqual(xau_resolved.reason_code, "PARTIALLY_FILLED_REMAINDER_CANCELLED")
+        self.assertEqual(mgr.store.get_entry_order(xau_sig.signal_key).filled_sz, "1")
+
+        # D. Pure INVALIDATED with 0 fill -> CANCELLED_INVALIDATED
+        xag_sig = await mgr.on_signal_intent(
+            SignalIntentRequest("XAG", "1h", "BUY", "wait_pullback", sig_ts2, Decimal("46.30"))
+        )
+        assert xag_sig is not None
+        mgr.on_closed_candle("XAG", "1h", sig_ts2 + 3600, "INVALIDATED")
+        await mgr.reconcile_and_process_cancellations()
+        xag_res = mgr.store.get_intent_by_signal_key(xag_sig.signal_key)
+        assert xag_res is not None
+        self.assertEqual(xag_res.status, IntentStatus.CANCELLED_INVALIDATED.value)
+        self.assertEqual(xag_res.pending_bars_elapsed, 0)
+
+    async def test_r6_restart_reconcile_closed_sync_and_drift_guard(self) -> None:
+        mgr1, exchange, _ = self._build_manager(mode="TESTNET", equity_usdt="1000.0")
+        # Before reconcile_on_startup completes -> REJECTED_RECONCILE_REQUIRED
+        blocked = await mgr1.on_signal_intent(
+            SignalIntentRequest("BTC", "1h", "BUY", "now", 1_700_003_600, Decimal("44642.3"))
+        )
+        assert blocked is not None
+        self.assertEqual(blocked.status, IntentStatus.REJECTED_PREFLIGHT.value)
+        self.assertEqual(blocked.reason_code, "REJECTED_RECONCILE_REQUIRED")
+
+        self.assertTrue(await mgr1.reconcile_on_startup())
+        assert mgr1.store is not None
+
+        # Create 4 varied states before simulated restart:
+        # 1) BTC now -> FILLED (then closed manually on exchange -> position=0)
+        btc_filled = await mgr1.on_signal_intent(
+            SignalIntentRequest("BTC", "4h", "BUY", "now", 1_700_003_600, Decimal("44642.3"))
+        )
+        assert btc_filled is not None
+        # Confirm on_shadow_track_closed is strictly a no-op in TESTNET!
+        self.assertIsNone(mgr1.on_shadow_track_closed(btc_filled.signal_key, reason="TP3_HIT"))
+        self.assertEqual(mgr1.store.get_intent_by_signal_key(btc_filled.signal_key).status, IntentStatus.FILLED.value)
+
+        # 2) ETH timeout -> ORDER_UNKNOWN (actually live on exchange)
+        exchange.queue_fault("POST:/api/v5/trade/order", asyncio.TimeoutError("drop"))
+        eth_unk = await mgr1.on_signal_intent(
+            SignalIntentRequest("ETH", "1h", "BUY", "wait_pullback", 1_700_003_600, Decimal("1413.60"))
+        )
+        assert eth_unk is not None and eth_unk.status == IntentStatus.ORDER_UNKNOWN.value
+        eth_ord = mgr1.store.get_entry_order(eth_unk.signal_key)
+        assert eth_ord is not None
+        exchange.orders[eth_ord.cl_ord_id] = {
+            "instId": "ETH-USDT-SWAP",
+            "clOrdId": eth_ord.cl_ord_id,
+            "ordId": "999001",
+            "side": "buy",
+            "posSide": "net",
+            "ordType": "limit",
+            "px": "1413.60",
+            "sz": eth_ord.sz,
+            "accFillSz": "0",
+            "avgPx": "",
+            "state": "live",
+        }
+
+        # 3) XAU timeout -> ORDER_UNKNOWN (never reached OKX -> 51603)
+        exchange.queue_fault("POST:/api/v5/trade/order", asyncio.TimeoutError("drop before match"))
+        xau_unk = await mgr1.on_signal_intent(
+            SignalIntentRequest("XAU", "1h", "BUY", "wait_pullback", 1_700_003_600, Decimal("3795.9"))
+        )
+        assert xau_unk is not None and xau_unk.status == IntentStatus.ORDER_UNKNOWN.value
+
+        # Simulate close of BTC position on OKX & restart ExecutionManager on the same SQLite DB
+        exchange.set_position("BTC-USDT-SWAP", "0", "net")
+        public_client2, _ = _make_offline_okx_client(self.clock)
+        priv_client2 = OKXPrivateClient(self.creds, simulated=True, requester=exchange, clock=self.clock)
+        mgr2 = ExecutionManager(
+            _make_testnet_config(self.db_path, mode="TESTNET", equity_usdt="1000.0"),
+            okx_client=public_client2,
+            clock=self.clock,
+            private_client=priv_client2,
+        )
+        self.assertTrue(await mgr2.reconcile_on_startup())
+        assert mgr2.store is not None
+        self.assertEqual(mgr2.store.get_intent_by_signal_key(btc_filled.signal_key).status, IntentStatus.CLOSED_EXCHANGE.value)
+        self.assertEqual(mgr2.store.get_intent_by_signal_key(eth_unk.signal_key).status, IntentStatus.OPEN_ORDER.value)
+        self.assertEqual(mgr2.store.get_intent_by_signal_key(xau_unk.signal_key).reason_code, "ORDER_NOT_FOUND_ON_EXCHANGE")
+        self.assertEqual(mgr2.store.get_intent_by_signal_key(xau_unk.signal_key).status, IntentStatus.REJECTED_EXCHANGE.value)
+
+        # 4) Untracked Exchange Drift Guard on BTC -> blocks BTC, allows WTI, self-heals when cleared
+        exchange.set_position("BTC-USDT-SWAP", "1.5", "net")
+        with self.assertLogs("IndicatorEngine.Execution.Manager", level="ERROR"):
+            rec = await mgr2.reconcile_and_process_cancellations()
+        self.assertIn("BTC", rec["halted_assets"])
+
+        btc_drift_rej = await mgr2.on_signal_intent(
+            SignalIntentRequest("BTC", "1h", "SELL", "now", 1_700_007_200, Decimal("44642.3"))
+        )
+        assert btc_drift_rej is not None
+        self.assertEqual(btc_drift_rej.reason_code, "REJECTED_EXCHANGE_DRIFT")
+
+        wti_ok = await mgr2.on_signal_intent(
+            SignalIntentRequest("WTI", "1h", "BUY", "wait_pullback", 1_700_007_200, Decimal("83.35"))
+        )
+        assert wti_ok is not None
+        self.assertEqual(wti_ok.status, IntentStatus.OPEN_ORDER.value)
+
+        exchange.set_position("BTC-USDT-SWAP", "0", "net")
+        rec2 = await mgr2.reconcile_and_process_cancellations()
+        self.assertEqual(rec2["halted_assets"], [])
+        btc_resumed = await mgr2.on_signal_intent(
+            SignalIntentRequest("BTC", "4h", "SELL", "now", 1_700_014_400, Decimal("44642.3"))
+        )
+        assert btc_resumed is not None
+        self.assertEqual(btc_resumed.status, IntentStatus.FILLED.value)
+
+    async def test_r7_kill_switch_and_engine_testnet_integration(self) -> None:
+        mgr, exchange, _ = self._build_manager(mode="TESTNET", equity_usdt="1000.0")
+        self.assertTrue(await mgr.reconcile_on_startup())
+        assert mgr.store is not None
+
+        # Open 4 positions + 1 expiring pending limit (total 5 slots)
+        t0 = 1_700_003_600
+        for asset in ("BTC", "ETH", "XAU", "XAG"):
+            px = {"BTC": "44642.3", "ETH": "1413.66", "XAU": "3795.9", "XAG": "46.32"}[asset]
+            r = await mgr.on_signal_intent(SignalIntentRequest(asset, "4h", "BUY", "now", t0, Decimal(px)))
+            assert r is not None and r.status == IntentStatus.FILLED.value
+
+        wti_lim = await mgr.on_signal_intent(
+            SignalIntentRequest("WTI", "1h", "BUY", "wait_pullback", t0, Decimal("83.35"))
+        )
+        assert wti_lim is not None and wti_lim.status == IntentStatus.OPEN_ORDER.value
+
+        # Kill-switch blocks new BRENT signal, but MUST NOT block closing WTI cancellation
+        mgr.config = _make_testnet_config(self.db_path, mode="TESTNET", equity_usdt="1000.0", kill_switch=True)
+        brent_ks = await mgr.on_signal_intent(
+            SignalIntentRequest("BRENT", "1h", "BUY", "now", t0, Decimal("91.67"))
+        )
+        assert brent_ks is not None
+        self.assertEqual(brent_ks.status, IntentStatus.REJECTED_PREFLIGHT.value)
+        self.assertEqual(brent_ks.reason_code, "REJECTED_KILL_SWITCH")
+
+        mgr.on_closed_candle("WTI", "1h", t0 + 3600, "INVALIDATED")
+        await mgr.reconcile_and_process_cancellations()
+        self.assertEqual(
+            mgr.store.get_intent_by_signal_key(wti_lim.signal_key).status,
+            IntentStatus.CANCELLED_INVALIDATED.value,
+        )
+
+        # Engine integration check: closed candle expiry on T frees slot before batch signal on T
+        mgr.config = _make_testnet_config(self.db_path, mode="TESTNET", equity_usdt="1000.0", kill_switch=False)
+        orch = engine.IndicatorOrchestrator(
+            tracker_db_path=self.db_path,
+            execution_manager=mgr,
+        )
+        # Seed WTI again so 5 slots are full, then expire it at T_next while BRENT enters at T_next
+        t1 = t0 + 7200
+        self.clock.now = float(t1 + 10)
+        wti_lim2 = await mgr.on_signal_intent(
+            SignalIntentRequest("WTI", "1h", "BUY", "wait_pullback", t1, Decimal("83.35"))
+        )
+        assert wti_lim2 is not None and wti_lim2.status == IntentStatus.OPEN_ORDER.value
+        t_next = t1 + 5 * 3600
+        self.clock.now = float(t_next + 5)
+        for idx in range(1, 5):
+            mgr.on_closed_candle("WTI", "1h", t1 + idx * 3600, "fresh")
+        orch._sync_execution_after_closed_candle("WTI", "1h", t_next, None, None, candle_close=83.35)
+        await orch._enqueue_and_flush_execution_batch(
+            [SignalIntentRequest("BRENT", "4h", "SELL", "now", t_next, Decimal("91.67"))]
+        )
+        self.assertEqual(mgr.store.get_intent_by_signal_key(wti_lim2.signal_key).status, IntentStatus.CANCELLED_EXPIRED.value)
+        brent_ok = mgr.store.get_intent_by_signal_key(make_signal_key("BRENT", "4h", t_next, "SELL"))
+        assert brent_ok is not None
+        self.assertEqual(brent_ok.status, IntentStatus.FILLED.value)
+
+        # Verify OFF and SHADOW modes do NOT schedule _execution_reconcile_loop or call reconcile_on_startup
+        for passive_mode in ("OFF", "SHADOW"):
+            cfg_p = _make_testnet_config(str(Path(self._tmp.name) / f"{passive_mode}.db"), mode=passive_mode)
+            pub_p, _ = _make_offline_okx_client(self.clock)
+            mgr_p = ExecutionManager(cfg_p, okx_client=pub_p, clock=self.clock)
+            orch_p = engine.IndicatorOrchestrator(execution_manager=mgr_p)
+            scheduled_names: list[str] = []
+
+            async def _fake_gather(*coros: Any, **kwargs: Any) -> list[Any]:
+                return []
+
+            def _fake_create_task(coro: Any, name: Optional[str] = None) -> asyncio.Task:
+                scheduled_names.append(str(name or ""))
+                coro.close()
+                loop = asyncio.get_running_loop()
+                fut = loop.create_future()
+                fut.set_result(None)
+                return fut  # type: ignore[return-value]
+
+            class _FakeDash:
+                async def start(self) -> None:
+                    return None
+
+                async def stop(self) -> None:
+                    return None
+
+            with patch.object(orch_p, "_init_session", return_value=None), \
+                 patch.object(orch_p, "_init_buffers", return_value=None), \
+                 patch.object(engine, "DashboardServer", return_value=_FakeDash()), \
+                 patch.object(asyncio, "create_task", side_effect=_fake_create_task), \
+                 patch.object(asyncio, "gather", side_effect=_fake_gather):
+                await orch_p.run()
+            self.assertNotIn("execution_reconcile", scheduled_names)

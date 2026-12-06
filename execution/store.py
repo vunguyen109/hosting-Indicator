@@ -7,12 +7,13 @@ import os
 import sqlite3
 import threading
 import time
-from typing import Any, Optional
+from typing import Any, Optional, Sequence
 
 from execution.models import (
     SLOT_HOLDING_STATUSES,
     ExecutionDecision,
     ExecutionIntent,
+    ExecutionOrder,
     IntentStatus,
     SignalIntentRequest,
 )
@@ -44,6 +45,31 @@ def _row_to_intent(row: sqlite3.Row) -> ExecutionIntent:
         pending_bar_limit=int(row["pending_bar_limit"]),
         last_evaluated_candle_ts=int(row["last_evaluated_candle_ts"]),
         order_plan=plan_obj,
+        created_at_ts=int(row["created_at_ts"]),
+        updated_at_ts=int(row["updated_at_ts"]),
+    )
+
+
+def _row_to_order(row: sqlite3.Row) -> ExecutionOrder:
+    return ExecutionOrder(
+        order_row_id=int(row["id"]),
+        intent_id=int(row["intent_id"]),
+        signal_key=str(row["signal_key"]),
+        role=str(row["role"]),
+        inst_id=str(row["inst_id"]),
+        cl_ord_id=str(row["cl_ord_id"]),
+        ord_id=row["ord_id"],
+        side=str(row["side"]),
+        pos_side=row["pos_side"],
+        ord_type=str(row["ord_type"]),
+        td_mode=str(row["td_mode"]),
+        px=row["px"],
+        sz=str(row["sz"]),
+        filled_sz=str(row["filled_sz"]),
+        avg_px=row["avg_px"],
+        exchange_state=str(row["exchange_state"]),
+        last_error_code=row["last_error_code"],
+        last_error_msg=row["last_error_msg"],
         created_at_ts=int(row["created_at_ts"]),
         updated_at_ts=int(row["updated_at_ts"]),
     )
@@ -148,11 +174,58 @@ class ExecutionStore:
                     ON execution_decisions(signal_key);
                     """
                 )
+                conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS execution_orders (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        intent_id INTEGER NOT NULL,
+                        signal_key TEXT NOT NULL,
+                        role TEXT NOT NULL,
+                        inst_id TEXT NOT NULL,
+                        cl_ord_id TEXT NOT NULL UNIQUE,
+                        ord_id TEXT,
+                        side TEXT NOT NULL,
+                        pos_side TEXT,
+                        ord_type TEXT NOT NULL,
+                        td_mode TEXT NOT NULL DEFAULT 'isolated',
+                        px TEXT,
+                        sz TEXT NOT NULL,
+                        filled_sz TEXT NOT NULL DEFAULT '0',
+                        avg_px TEXT,
+                        exchange_state TEXT NOT NULL,
+                        last_error_code TEXT,
+                        last_error_msg TEXT,
+                        created_at_ts INTEGER NOT NULL,
+                        updated_at_ts INTEGER NOT NULL
+                    );
+                    """
+                )
+                conn.execute(
+                    """
+                    CREATE INDEX IF NOT EXISTS idx_execution_orders_intent_id
+                    ON execution_orders(intent_id);
+                    """
+                )
+                conn.execute(
+                    """
+                    CREATE INDEX IF NOT EXISTS idx_execution_orders_signal_role
+                    ON execution_orders(signal_key, role);
+                    """
+                )
+                conn.execute(
+                    """
+                    CREATE INDEX IF NOT EXISTS idx_execution_orders_inst_state
+                    ON execution_orders(inst_id, exchange_state);
+                    """
+                )
                 now_ts = int(time.time())
                 conn.execute(
                     """
-                    INSERT OR IGNORE INTO execution_meta(key, value, updated_at_ts)
-                    VALUES ('schema_version', '1', ?);
+                    INSERT INTO execution_meta(key, value, updated_at_ts)
+                    VALUES ('schema_version', '2', ?)
+                    ON CONFLICT(key) DO UPDATE SET
+                        value = excluded.value,
+                        updated_at_ts = excluded.updated_at_ts;
                     """,
                     (now_ts,),
                 )
@@ -181,22 +254,178 @@ class ExecutionStore:
                 conn.close()
 
     def get_pending_intent(self, asset: str, timeframe: str) -> Optional[ExecutionIntent]:
-        """Return active SHADOW_PENDING intent for (asset, timeframe), if any."""
+        """Return active pending wait_pullback intent for (asset, timeframe) across SHADOW/TESTNET."""
         self.ensure_initialized()
         asset_norm = str(asset).strip().upper()
         tf_norm = str(timeframe).strip().lower()
+        pending_statuses = (
+            IntentStatus.SHADOW_PENDING.value,
+            IntentStatus.OPEN_ORDER.value,
+            IntentStatus.PARTIALLY_FILLED.value,
+        )
+        placeholders = ",".join("?" for _ in pending_statuses)
+        with self._lock:
+            conn = self._connect()
+            try:
+                row = conn.execute(
+                    f"""
+                    SELECT * FROM execution_intents
+                    WHERE asset = ? AND timeframe = ? AND entry_type = 'wait_pullback' AND status IN ({placeholders})
+                    ORDER BY id ASC LIMIT 1;
+                    """,
+                    (asset_norm, tf_norm, *pending_statuses),
+                ).fetchone()
+                return _row_to_intent(row) if row is not None else None
+            finally:
+                conn.close()
+
+    def get_entry_order(self, signal_key: str) -> Optional[ExecutionOrder]:
+        """Return the ENTRY execution order for a signal_key, if persisted."""
+        self.ensure_initialized()
         with self._lock:
             conn = self._connect()
             try:
                 row = conn.execute(
                     """
-                    SELECT * FROM execution_intents
-                    WHERE asset = ? AND timeframe = ? AND status = ?
+                    SELECT * FROM execution_orders
+                    WHERE signal_key = ? AND role = 'ENTRY'
                     ORDER BY id ASC LIMIT 1;
                     """,
-                    (asset_norm, tf_norm, IntentStatus.SHADOW_PENDING.value),
+                    (signal_key,),
                 ).fetchone()
-                return _row_to_intent(row) if row is not None else None
+                return _row_to_order(row) if row is not None else None
+            finally:
+                conn.close()
+
+    def list_orders(self, signal_key: Optional[str] = None) -> list[ExecutionOrder]:
+        self.ensure_initialized()
+        with self._lock:
+            conn = self._connect()
+            try:
+                if signal_key is not None:
+                    rows = conn.execute(
+                        "SELECT * FROM execution_orders WHERE signal_key = ? ORDER BY id ASC;",
+                        (signal_key,),
+                    ).fetchall()
+                else:
+                    rows = conn.execute(
+                        "SELECT * FROM execution_orders ORDER BY id ASC;"
+                    ).fetchall()
+                return [_row_to_order(r) for r in rows]
+            finally:
+                conn.close()
+
+    def list_intents_by_statuses(self, statuses: Sequence[str]) -> list[ExecutionIntent]:
+        self.ensure_initialized()
+        norm = tuple(str(s) for s in statuses if str(s))
+        if not norm:
+            return []
+        placeholders = ",".join("?" for _ in norm)
+        with self._lock:
+            conn = self._connect()
+            try:
+                rows = conn.execute(
+                    f"SELECT * FROM execution_intents WHERE status IN ({placeholders}) ORDER BY id ASC;",
+                    norm,
+                ).fetchall()
+                return [_row_to_intent(r) for r in rows]
+            finally:
+                conn.close()
+
+    def transition_intent_and_order(
+        self,
+        signal_key: str,
+        new_status: str,
+        reason_code: Optional[str],
+        event_type: str,
+        now_ts: int,
+        details: Optional[dict[str, Any]] = None,
+        order_updates: Optional[dict[str, Any]] = None,
+        allowed_from_statuses: Optional[Sequence[str]] = None,
+    ) -> Optional[ExecutionIntent]:
+        """Atomically update an intent, its ENTRY order row, and append a decision audit event."""
+        self.ensure_initialized()
+        ts_int = int(now_ts)
+        allowed_set = set(allowed_from_statuses) if allowed_from_statuses is not None else None
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE;")
+                row = conn.execute(
+                    "SELECT * FROM execution_intents WHERE signal_key = ?;",
+                    (signal_key,),
+                ).fetchone()
+                if row is None:
+                    conn.execute("COMMIT;")
+                    return None
+                if allowed_set is not None and str(row["status"]) not in allowed_set:
+                    conn.execute("COMMIT;")
+                    return _row_to_intent(row)
+
+                intent_id = int(row["id"])
+                conn.execute(
+                    """
+                    UPDATE execution_intents
+                    SET status = ?, reason_code = ?, updated_at_ts = ?
+                    WHERE id = ?;
+                    """,
+                    (str(new_status), reason_code, ts_int, intent_id),
+                )
+
+                if order_updates:
+                    allowed_cols = (
+                        "ord_id",
+                        "pos_side",
+                        "px",
+                        "sz",
+                        "filled_sz",
+                        "avg_px",
+                        "exchange_state",
+                        "last_error_code",
+                        "last_error_msg",
+                    )
+                    assignments = ["updated_at_ts = ?"]
+                    params: list[Any] = [ts_int]
+                    for col in allowed_cols:
+                        if col in order_updates:
+                            assignments.append(f"{col} = ?")
+                            params.append(order_updates[col])
+                    params.append(signal_key)
+                    conn.execute(
+                        f"UPDATE execution_orders SET {', '.join(assignments)} WHERE signal_key = ? AND role = 'ENTRY';",
+                        tuple(params),
+                    )
+
+                if event_type:
+                    conn.execute(
+                        """
+                        INSERT INTO execution_decisions (
+                            intent_id, signal_key, event_type, status, reason_code, details_json, ts
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?);
+                        """,
+                        (
+                            intent_id,
+                            signal_key,
+                            str(event_type),
+                            str(new_status),
+                            reason_code,
+                            json.dumps(details, sort_keys=True) if details else None,
+                            ts_int,
+                        ),
+                    )
+
+                refreshed = conn.execute(
+                    "SELECT * FROM execution_intents WHERE id = ?;",
+                    (intent_id,),
+                ).fetchone()
+                conn.execute("COMMIT;")
+                return _row_to_intent(refreshed) if refreshed is not None else None
+            except Exception:
+                try:
+                    conn.execute("ROLLBACK;")
+                except Exception:
+                    pass
+                raise
             finally:
                 conn.close()
 
@@ -261,6 +490,8 @@ class ExecutionStore:
         max_active_positions: int,
         now_ts: int,
         pending_bar_limit: Optional[int] = None,
+        reject_status: str = IntentStatus.SHADOW_REJECTED.value,
+        initial_order: Optional[dict[str, Any]] = None,
     ) -> tuple[ExecutionIntent, bool]:
         """
         Atomically record a new intent after checking idempotency and active slot constraints.
@@ -303,7 +534,7 @@ class ExecutionStore:
                         (asset_norm, *holders_tuple),
                     ).fetchone()
                     if same_asset_row is not None:
-                        final_status = IntentStatus.SHADOW_REJECTED.value
+                        final_status = str(reject_status)
                         final_reason = "REJECTED_CONCURRENT_SAME_ASSET"
                         details_payload["conflicting_signal_key"] = str(same_asset_row["signal_key"])
                         final_plan_json = None
@@ -314,7 +545,7 @@ class ExecutionStore:
                         ).fetchone()
                         active_slots = int(cnt_row["cnt"]) if cnt_row is not None else 0
                         if active_slots >= int(max_active_positions):
-                            final_status = IntentStatus.SHADOW_REJECTED.value
+                            final_status = str(reject_status)
                             final_reason = "REJECTED_MAX_SLOTS"
                             details_payload["active_slots"] = active_slots
                             details_payload["max_active_positions"] = int(max_active_positions)
@@ -353,6 +584,37 @@ class ExecutionStore:
                     ),
                 )
                 intent_id = int(cur.lastrowid)
+                if initial_order is not None and final_status in SLOT_HOLDING_STATUSES:
+                    conn.execute(
+                        """
+                        INSERT INTO execution_orders (
+                            intent_id, signal_key, role, inst_id, cl_ord_id, ord_id,
+                            side, pos_side, ord_type, td_mode, px, sz, filled_sz, avg_px,
+                            exchange_state, last_error_code, last_error_msg, created_at_ts, updated_at_ts
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                        """,
+                        (
+                            intent_id,
+                            signal_key,
+                            str(initial_order.get("role", "ENTRY")),
+                            str(initial_order["inst_id"]),
+                            str(initial_order["cl_ord_id"]),
+                            initial_order.get("ord_id"),
+                            str(initial_order["side"]),
+                            initial_order.get("pos_side"),
+                            str(initial_order["ord_type"]),
+                            str(initial_order.get("td_mode", "isolated")),
+                            initial_order.get("px"),
+                            str(initial_order["sz"]),
+                            str(initial_order.get("filled_sz", "0")),
+                            initial_order.get("avg_px"),
+                            str(initial_order.get("exchange_state", "submitting")),
+                            initial_order.get("last_error_code"),
+                            initial_order.get("last_error_msg"),
+                            ts_int,
+                            ts_int,
+                        ),
+                    )
                 event_type = "INTENT_APPROVED" if final_status in SLOT_HOLDING_STATUSES else "INTENT_REJECTED"
                 conn.execute(
                     """
@@ -436,22 +698,37 @@ class ExecutionStore:
                     bars = int(row["pending_bars_elapsed"])
                     limit = max(1, int(row["pending_bar_limit"]))
 
-                    if cur_status == IntentStatus.SHADOW_PENDING.value:
+                    if cur_status in (
+                        IntentStatus.SHADOW_PENDING.value,
+                        IntentStatus.OPEN_ORDER.value,
+                        IntentStatus.PARTIALLY_FILLED.value,
+                    ):
+                        is_shadow_pending = (cur_status == IntentStatus.SHADOW_PENDING.value)
+                        if not is_shadow_pending and str(row["entry_type"]) != "wait_pullback":
+                            continue
                         if is_invalidated:
-                            new_status = IntentStatus.CANCELLED_INVALIDATED.value
+                            new_status = (
+                                IntentStatus.CANCELLED_INVALIDATED.value
+                                if is_shadow_pending
+                                else IntentStatus.CANCEL_PENDING.value
+                            )
                             reason_code = "CANCELLED_INVALIDATED"
-                            event_type = "CANCEL_INVALIDATED"
+                            event_type = "CANCEL_INVALIDATED" if is_shadow_pending else "CANCEL_REQUESTED"
                             new_bars = bars
                             details = {"candle_ts": c_ts, "pending_bars_elapsed": new_bars, "validity_status": validity_status}
                         else:
                             new_bars = bars + 1
                             if new_bars >= limit:
-                                new_status = IntentStatus.CANCELLED_EXPIRED.value
+                                new_status = (
+                                    IntentStatus.CANCELLED_EXPIRED.value
+                                    if is_shadow_pending
+                                    else IntentStatus.CANCEL_PENDING.value
+                                )
                                 reason_code = "CANCELLED_EXPIRED"
-                                event_type = "CANCEL_EXPIRED"
+                                event_type = "CANCEL_EXPIRED" if is_shadow_pending else "CANCEL_REQUESTED"
                                 details = {"candle_ts": c_ts, "pending_bars_elapsed": new_bars, "pending_bar_limit": limit}
                             else:
-                                new_status = IntentStatus.SHADOW_PENDING.value
+                                new_status = cur_status
                                 reason_code = row["reason_code"]
                                 event_type = ""
                                 details = {}

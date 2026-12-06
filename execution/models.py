@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import os
 from dataclasses import dataclass, field
@@ -32,14 +33,29 @@ class IntentStatus(str, Enum):
     SHADOW_PENDING = "SHADOW_PENDING"
     SHADOW_APPROVED = "SHADOW_APPROVED"
     SHADOW_REJECTED = "SHADOW_REJECTED"
+    SUBMITTING = "SUBMITTING"
+    OPEN_ORDER = "OPEN_ORDER"
+    PARTIALLY_FILLED = "PARTIALLY_FILLED"
+    FILLED = "FILLED"
+    ORDER_UNKNOWN = "ORDER_UNKNOWN"
+    CANCEL_PENDING = "CANCEL_PENDING"
+    REJECTED_PREFLIGHT = "REJECTED_PREFLIGHT"
+    REJECTED_EXCHANGE = "REJECTED_EXCHANGE"
     CANCELLED_EXPIRED = "CANCELLED_EXPIRED"
     CANCELLED_INVALIDATED = "CANCELLED_INVALIDATED"
     SHADOW_CLOSED = "SHADOW_CLOSED"
+    CLOSED_EXCHANGE = "CLOSED_EXCHANGE"
 
 
 SLOT_HOLDING_STATUSES = frozenset({
     IntentStatus.SHADOW_PENDING.value,
     IntentStatus.SHADOW_APPROVED.value,
+    IntentStatus.SUBMITTING.value,
+    IntentStatus.OPEN_ORDER.value,
+    IntentStatus.PARTIALLY_FILLED.value,
+    IntentStatus.FILLED.value,
+    IntentStatus.ORDER_UNKNOWN.value,
+    IntentStatus.CANCEL_PENDING.value,
 })
 
 OKX_SWAP_SYMBOLS: dict[str, str] = {
@@ -74,6 +90,13 @@ def timeframe_rank(tf: str) -> int:
 def make_signal_key(asset: str, timeframe: str, signal_candle_ts: int, direction: str) -> str:
     """Build deterministic replay-safe signal identity key."""
     return f"{str(asset).strip().upper()}:{str(timeframe).strip().lower()}:{int(signal_candle_ts)}:{str(direction).strip().upper()}"
+
+
+def make_client_order_id(signal_key: str, role: str = "ENTRY") -> str:
+    """Build a deterministic OKX-compliant clOrdId (<= 32 alphanumeric lowercase chars)."""
+    role_norm = str(role or "ENTRY").strip().lower()
+    digest = hashlib.sha256(f"{role_norm}:{signal_key}".encode("utf-8")).hexdigest()[:29]
+    return f"ind{digest}"
 
 
 def parse_bool_flag(val: Any, default: bool = False) -> bool:
@@ -132,6 +155,8 @@ class ExecutionConfig:
     equity_usdt: Decimal = Decimal("100.0")
     max_basis_pct: Decimal = Decimal("0.015")
     stale_sec: int = 900
+    reconcile_sec: int = 30
+    okx_base_url: str = "https://www.okx.com"
     kill_switch: bool = False
     assets: tuple[str, ...] = DEFAULT_EXECUTION_ASSETS
     leverage: Decimal = Decimal("5")
@@ -175,6 +200,9 @@ class ExecutionConfig:
             Decimal("0.015"),
         )
         stale_sec = max(0, _parse_int(e.get("EXECUTION_STALE_SEC", c.get("EXECUTION_STALE_SEC", 900)), 900))
+        reconcile_sec = max(1, _parse_int(e.get("EXECUTION_RECONCILE_SEC", c.get("EXECUTION_RECONCILE_SEC", 30)), 30))
+        raw_base_url = e.get("EXECUTION_OKX_BASE_URL", c.get("EXECUTION_OKX_BASE_URL", "https://www.okx.com"))
+        okx_base_url = (str(raw_base_url or "https://www.okx.com").strip().rstrip("/")) or "https://www.okx.com"
         kill_switch = parse_bool_flag(
             e.get("EXECUTION_KILL_SWITCH", c.get("EXECUTION_KILL_SWITCH", False)),
             default=False,
@@ -207,6 +235,8 @@ class ExecutionConfig:
             equity_usdt=equity,
             max_basis_pct=max_basis,
             stale_sec=stale_sec,
+            reconcile_sec=reconcile_sec,
+            okx_base_url=okx_base_url,
             kill_switch=kill_switch,
             assets=assets,
             leverage=leverage,
@@ -334,3 +364,27 @@ class ExecutionDecision:
     reason_code: Optional[str]
     details: dict[str, Any]
     ts: int
+
+
+@dataclass
+class ExecutionOrder:
+    order_row_id: Optional[int]
+    intent_id: int
+    signal_key: str
+    role: str
+    inst_id: str
+    cl_ord_id: str
+    ord_id: Optional[str]
+    side: str
+    pos_side: Optional[str]
+    ord_type: str
+    td_mode: str
+    px: Optional[str]
+    sz: str
+    filled_sz: str
+    avg_px: Optional[str]
+    exchange_state: str
+    last_error_code: Optional[str] = None
+    last_error_msg: Optional[str] = None
+    created_at_ts: int = 0
+    updated_at_ts: int = 0

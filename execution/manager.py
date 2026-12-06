@@ -1,4 +1,4 @@
-"""Single Source of Truth orchestrator for Execution Gateway (Phase 1: OFF -> SHADOW)."""
+"""Single Source of Truth orchestrator for Execution Gateway (Phase 2: OFF -> SHADOW -> TESTNET)."""
 
 from __future__ import annotations
 
@@ -6,29 +6,97 @@ import asyncio
 import logging
 import time
 from decimal import Decimal, InvalidOperation
-from typing import Any, Callable, Optional, Sequence
+from typing import Any, Callable, Mapping, Optional, Sequence
 
 from execution.models import (
     OKX_SWAP_SYMBOLS,
+    SLOT_HOLDING_STATUSES,
     ExecutionConfig,
     ExecutionIntent,
     ExecutionMode,
     IntentStatus,
+    OrderPlan,
     SignalIntentRequest,
+    make_client_order_id,
     make_signal_key,
     timeframe_rank,
 )
+from execution.okx_private import OKXApiResponse, OKXCredentials, OKXPrivateClient
 from execution.okx_specs import OKXPublicClient
 from execution.sizing import build_order_plan
 from execution.store import ExecutionStore
 
 logger = logging.getLogger("IndicatorEngine.Execution.Manager")
 
+_OKX_SWAP_TO_ASSET: dict[str, str] = {inst_id: asset for asset, inst_id in OKX_SWAP_SYMBOLS.items()}
+
+
+def _safe_decimal(val: Any, default: Decimal = Decimal("0")) -> Decimal:
+    if val is None or val == "":
+        return default
+    try:
+        dec = Decimal(str(val).strip())
+        if not dec.is_finite():
+            return default
+        return dec
+    except (InvalidOperation, ValueError, TypeError):
+        return default
+
+
+def _resolve_pos_side(pos_mode: Optional[str], direction: str) -> Optional[str]:
+    if str(pos_mode or "").strip().lower() == "long_short_mode":
+        return "long" if str(direction).strip().upper() == "BUY" else "short"
+    return None
+
+
+def _is_order_not_found(resp: OKXApiResponse) -> bool:
+    return (not resp.transport_error) and (resp.code == "51603" or resp.s_code == "51603")
+
+
+def _extract_order_snapshot(row: Mapping[str, Any]) -> dict[str, Any]:
+    acc_fill = _safe_decimal(row.get("accFillSz"), Decimal("0"))
+    avg_raw = str(row.get("avgPx", "") or "").strip()
+    ord_id_raw = str(row.get("ordId", "") or "").strip()
+    return {
+        "ord_id": ord_id_raw or None,
+        "state": str(row.get("state", "") or "").strip().lower(),
+        "acc_fill_sz": acc_fill,
+        "filled_sz_str": str(acc_fill),
+        "avg_px": avg_raw if avg_raw and _safe_decimal(avg_raw, Decimal("0")) > 0 else None,
+    }
+
+
+def _find_matching_position_sz(
+    positions: Sequence[Mapping[str, Any]],
+    inst_id: str,
+    side: str,
+    pos_side: Optional[str],
+) -> Decimal:
+    """Return absolute open position size matching an order's instrument/direction on OKX."""
+    side_norm = str(side or "").strip().lower()
+    exp_ps = str(pos_side or "").strip().lower() or None
+    matched = Decimal("0")
+    for row in positions:
+        if str(row.get("instId", "") or "").strip() != inst_id:
+            continue
+        pos_dec = _safe_decimal(row.get("pos"), Decimal("0"))
+        if abs(pos_dec) <= Decimal("0"):
+            continue
+        row_ps = str(row.get("posSide", "") or "").strip().lower()
+        if exp_ps in ("long", "short"):
+            if row_ps == exp_ps:
+                matched += abs(pos_dec)
+        else:
+            if row_ps in ("", "net"):
+                if (side_norm == "buy" and pos_dec > 0) or (side_norm == "sell" and pos_dec < 0):
+                    matched += abs(pos_dec)
+    return matched
+
 
 class ExecutionManager:
     """
     Coordinates intent idempotency, kill-switch, market staleness/basis guards,
-    Decimal ladder sizing, atomic slot checks, and SHADOW pending expiry/invalidation.
+    Decimal ladder sizing, atomic slot checks, SHADOW tracking, and OKX Demo TESTNET lifecycle.
     """
 
     def __init__(
@@ -38,6 +106,9 @@ class ExecutionManager:
         store: Optional[ExecutionStore] = None,
         clock: Optional[Callable[[], float]] = None,
         asset_order: Optional[Sequence[str]] = None,
+        private_client: Optional[OKXPrivateClient] = None,
+        credentials: Optional[OKXCredentials] = None,
+        env: Optional[Mapping[str, str]] = None,
     ) -> None:
         self.config = config
         self._clock = clock or time.time
@@ -46,6 +117,11 @@ class ExecutionManager:
             for idx, a in enumerate(asset_order or config.assets)
         }
         self._async_lock: Optional[asyncio.Lock] = None
+        self.private_client: Optional[OKXPrivateClient] = None
+        self._startup_reconciled: bool = False
+        self._pos_mode: Optional[str] = None
+        self._configured_leverage: set[tuple[str, Optional[str], str]] = set()
+        self._reconcile_halted_assets: set[str] = set()
 
         if self.config.mode == ExecutionMode.OFF:
             # Invariant [R1]: Zero side-effects in OFF mode (no DB tables, no HTTP client).
@@ -57,10 +133,26 @@ class ExecutionManager:
             self.store = store or ExecutionStore(db_target)
             self.okx_client = okx_client or OKXPublicClient(clock=self._clock)
             self._sim_cfg = self.config.to_x5_sim_config()
+            if self.config.mode == ExecutionMode.TESTNET:
+                if private_client is not None:
+                    self.private_client = private_client
+                else:
+                    creds = credentials or OKXCredentials.from_env(self.config.mode, env=env)
+                    if creds is not None:
+                        self.private_client = OKXPrivateClient(
+                            creds,
+                            simulated=True,
+                            base_url=self.config.okx_base_url,
+                            clock=self._clock,
+                        )
 
     @property
     def is_enabled(self) -> bool:
         return self.config.mode != ExecutionMode.OFF
+
+    @property
+    def is_testnet(self) -> bool:
+        return self.config.mode == ExecutionMode.TESTNET
 
     def _get_lock(self) -> asyncio.Lock:
         if self._async_lock is None:
@@ -70,10 +162,14 @@ class ExecutionManager:
     def attach_session(self, session: Any) -> None:
         if self.okx_client is not None and session is not None:
             self.okx_client.attach_session(session)
+        if self.private_client is not None and session is not None:
+            self.private_client.attach_session(session)
 
     async def close(self) -> None:
         if self.okx_client is not None:
             await self.okx_client.close()
+        if self.private_client is not None:
+            await self.private_client.close()
 
     def _sort_requests(self, requests: Sequence[SignalIntentRequest]) -> list[SignalIntentRequest]:
         fallback = len(self._asset_rank)
@@ -87,6 +183,484 @@ class ExecutionManager:
                 str(r.direction).strip().upper(),
             ),
         )
+
+    async def reconcile_on_startup(self) -> bool:
+        """Fetch OKX Demo posMode and synchronize persisted state before permitting new TESTNET entries."""
+        if not self.is_enabled or not self.is_testnet or self.store is None:
+            return True
+        async with self._get_lock():
+            return await self._startup_sync_locked()
+
+    async def reconcile_and_process_cancellations(self) -> dict[str, Any]:
+        """Drain CANCEL_PENDING entries, resolve active/unknown orders, and check FILLED / drift."""
+        summary: dict[str, Any] = {
+            "reconciled": True,
+            "cancellations_processed": 0,
+            "orders_updated": 0,
+            "closed_positions": 0,
+            "halted_assets": [],
+        }
+        if not self.is_enabled or not self.is_testnet or self.store is None:
+            return summary
+        async with self._get_lock():
+            if not self._startup_reconciled:
+                ok_init = await self._startup_sync_locked(summary=summary)
+                summary["reconciled"] = ok_init
+                return summary
+            await self._reconcile_exchange_locked(summary=summary)
+            summary["halted_assets"] = sorted(self._reconcile_halted_assets)
+            return summary
+
+    async def _startup_sync_locked(self, summary: Optional[dict[str, Any]] = None) -> bool:
+        if self.private_client is None or not self.private_client.has_credentials:
+            self._startup_reconciled = False
+            logger.error("[Execution.TESTNET] Startup reconciliation failed: missing OKX_DEMO_* credentials.")
+            return False
+
+        cfg_resp = await self.private_client.get_account_config()
+        if not cfg_resp.ok or not cfg_resp.data:
+            self._startup_reconciled = False
+            logger.warning(
+                f"[Execution.TESTNET] Failed to load OKX account config: code={cfg_resp.code} msg={cfg_resp.msg}"
+            )
+            return False
+
+        pos_mode = str(cfg_resp.data[0].get("posMode", "") or "").strip().lower()
+        if pos_mode not in ("net_mode", "long_short_mode"):
+            self._startup_reconciled = False
+            logger.warning(f"[Execution.TESTNET] Unsupported OKX posMode={pos_mode!r}; blocking new entries.")
+            return False
+
+        self._pos_mode = pos_mode
+        self._configured_leverage.clear()
+        sync_ok = await self._reconcile_exchange_locked(summary=summary)
+        self._startup_reconciled = bool(sync_ok)
+        if not sync_ok:
+            logger.warning("[Execution.TESTNET] Startup exchange position/pending sync incomplete; waiting for retry.")
+        return self._startup_reconciled
+
+    async def _reconcile_exchange_locked(self, summary: Optional[dict[str, Any]] = None) -> bool:
+        assert self.store is not None
+        if self.private_client is None or not self.private_client.has_credentials:
+            return False
+
+        # Step 1: Process pending cancellations (never blocked by kill-switch)
+        cancel_intents = self.store.list_intents_by_statuses((IntentStatus.CANCEL_PENDING.value,))
+        for intent in cancel_intents:
+            if await self._process_single_cancellation_locked(intent):
+                if summary is not None:
+                    summary["cancellations_processed"] += 1
+
+        # Step 2: Query exchange state for unresolved / working entry orders
+        active_order_intents = self.store.list_intents_by_statuses(
+            (
+                IntentStatus.SUBMITTING.value,
+                IntentStatus.ORDER_UNKNOWN.value,
+                IntentStatus.OPEN_ORDER.value,
+                IntentStatus.PARTIALLY_FILLED.value,
+            )
+        )
+        for intent in active_order_intents:
+            if await self._sync_active_order_intent_locked(intent):
+                if summary is not None:
+                    summary["orders_updated"] += 1
+
+        # Step 3: Reconcile FILLED positions + detect untracked exchange positions/orders
+        pos_resp = await self.private_client.get_positions(inst_type="SWAP")
+        pend_resp = await self.private_client.get_pending_orders(inst_type="SWAP")
+        if not pos_resp.ok or not pend_resp.ok:
+            return False
+
+        now_ts = int(self._clock())
+        pending_cl_ids = {
+            str(r.get("clOrdId", "") or "").strip()
+            for r in pend_resp.data
+            if str(r.get("clOrdId", "") or "").strip()
+        }
+
+        for intent in self.store.list_intents_by_statuses((IntentStatus.FILLED.value,)):
+            order = self.store.get_entry_order(intent.signal_key)
+            if order is None:
+                continue
+            pos_sz = _find_matching_position_sz(pos_resp.data, order.inst_id, order.side, order.pos_side)
+            still_pending = order.cl_ord_id in pending_cl_ids
+            if pos_sz <= Decimal("0") and not still_pending:
+                self.store.transition_intent_and_order(
+                    signal_key=intent.signal_key,
+                    new_status=IntentStatus.CLOSED_EXCHANGE.value,
+                    reason_code="POSITION_CLOSED_ON_EXCHANGE",
+                    event_type="EXCHANGE_POSITION_CLOSED",
+                    now_ts=now_ts,
+                    details={"inst_id": order.inst_id, "cl_ord_id": order.cl_ord_id},
+                    allowed_from_statuses=(IntentStatus.FILLED.value,),
+                )
+                if summary is not None:
+                    summary["closed_positions"] += 1
+
+        # Drift guard across all enabled execution assets
+        held_intents = self.store.list_intents_by_statuses(tuple(sorted(SLOT_HOLDING_STATUSES)))
+        tracked_cl_ids: set[str] = set()
+        tracked_by_inst: dict[str, list[tuple[str, Optional[str]]]] = {}
+        for h_intent in held_intents:
+            h_order = self.store.get_entry_order(h_intent.signal_key)
+            if h_order is None:
+                continue
+            tracked_cl_ids.add(h_order.cl_ord_id)
+            tracked_by_inst.setdefault(h_order.inst_id, []).append((h_order.side.lower(), h_order.pos_side))
+
+        enabled_assets = {a for a in self.config.assets if a in OKX_SWAP_SYMBOLS}
+        halted: set[str] = set()
+
+        for p_row in pos_resp.data:
+            inst_id = str(p_row.get("instId", "") or "").strip()
+            asset = _OKX_SWAP_TO_ASSET.get(inst_id)
+            if asset is None or asset not in enabled_assets:
+                continue
+            pos_dec = _safe_decimal(p_row.get("pos"), Decimal("0"))
+            if abs(pos_dec) <= Decimal("0"):
+                continue
+            row_ps = str(p_row.get("posSide", "") or "").strip().lower()
+            tracked_entries = tracked_by_inst.get(inst_id, [])
+            is_tracked = False
+            for t_side, t_pos_side in tracked_entries:
+                if t_pos_side in ("long", "short"):
+                    if row_ps == t_pos_side:
+                        is_tracked = True
+                        break
+                elif row_ps in ("", "net"):
+                    if (t_side == "buy" and pos_dec > 0) or (t_side == "sell" and pos_dec < 0):
+                        is_tracked = True
+                        break
+            if not is_tracked:
+                halted.add(asset)
+
+        for o_row in pend_resp.data:
+            inst_id = str(o_row.get("instId", "") or "").strip()
+            asset = _OKX_SWAP_TO_ASSET.get(inst_id)
+            if asset is None or asset not in enabled_assets:
+                continue
+            cl_id = str(o_row.get("clOrdId", "") or "").strip()
+            if not cl_id or cl_id not in tracked_cl_ids:
+                halted.add(asset)
+
+        newly_halted = halted - self._reconcile_halted_assets
+        cleared = self._reconcile_halted_assets - halted
+        for a in sorted(newly_halted):
+            logger.error(f"[Execution.TESTNET] Untracked exchange position/order detected for {a}; halting new entries.")
+        for a in sorted(cleared):
+            logger.info(f"[Execution.TESTNET] Untracked exchange drift cleared for {a}; resuming entries.")
+        self._reconcile_halted_assets = halted
+        return True
+
+    async def _process_single_cancellation_locked(self, intent: ExecutionIntent) -> bool:
+        assert self.store is not None and self.private_client is not None
+        order = self.store.get_entry_order(intent.signal_key)
+        if order is None:
+            return False
+
+        now_ts = int(self._clock())
+        target_reason = (
+            "CANCELLED_INVALIDATED"
+            if intent.reason_code == "CANCELLED_INVALIDATED"
+            else "CANCELLED_EXPIRED"
+        )
+        target_status = (
+            IntentStatus.CANCELLED_INVALIDATED.value
+            if target_reason == "CANCELLED_INVALIDATED"
+            else IntentStatus.CANCELLED_EXPIRED.value
+        )
+        terminal_event = (
+            "CANCEL_INVALIDATED"
+            if target_reason == "CANCELLED_INVALIDATED"
+            else "CANCEL_EXPIRED"
+        )
+
+        cancel_resp = await self.private_client.cancel_order(
+            inst_id=order.inst_id,
+            cl_ord_id=order.cl_ord_id,
+            ord_id=order.ord_id,
+        )
+        # Invariant [R5]: Always query authoritative order state after cancel attempt
+        q_resp = await self.private_client.get_order(
+            inst_id=order.inst_id,
+            cl_ord_id=order.cl_ord_id,
+            ord_id=order.ord_id,
+        )
+        if q_resp.transport_error:
+            return False
+
+        if _is_order_not_found(q_resp):
+            pos_resp = await self.private_client.get_positions(inst_type="SWAP", inst_id=order.inst_id)
+            if not pos_resp.ok:
+                return False
+            pos_sz = _find_matching_position_sz(pos_resp.data, order.inst_id, order.side, order.pos_side)
+            if pos_sz > Decimal("0"):
+                self.store.transition_intent_and_order(
+                    signal_key=intent.signal_key,
+                    new_status=IntentStatus.FILLED.value,
+                    reason_code="FILLED_BEFORE_CANCEL",
+                    event_type="CANCEL_RACE_FILLED",
+                    now_ts=now_ts,
+                    details={"inst_id": order.inst_id, "pos_sz": str(pos_sz), "cancel_code": cancel_resp.s_code or cancel_resp.code},
+                    order_updates={
+                        "exchange_state": "filled",
+                        "filled_sz": str(pos_sz),
+                        "last_error_code": None,
+                        "last_error_msg": None,
+                    },
+                    allowed_from_statuses=(IntentStatus.CANCEL_PENDING.value,),
+                )
+                return True
+            self.store.transition_intent_and_order(
+                signal_key=intent.signal_key,
+                new_status=target_status,
+                reason_code=target_reason,
+                event_type=terminal_event,
+                now_ts=now_ts,
+                details={"via": "51603_zero_position", "cancel_code": cancel_resp.s_code or cancel_resp.code},
+                order_updates={
+                    "exchange_state": "canceled",
+                    "last_error_code": None,
+                    "last_error_msg": None,
+                },
+                allowed_from_statuses=(IntentStatus.CANCEL_PENDING.value,),
+            )
+            return True
+
+        if not q_resp.ok or not q_resp.data:
+            return False
+
+        snap = _extract_order_snapshot(q_resp.data[0])
+        state = snap["state"]
+        acc_fill = snap["acc_fill_sz"]
+        order_patch = {
+            "ord_id": snap["ord_id"] or order.ord_id,
+            "filled_sz": snap["filled_sz_str"],
+            "avg_px": snap["avg_px"],
+            "exchange_state": state,
+            "last_error_code": None,
+            "last_error_msg": None,
+        }
+
+        if state == "filled":
+            self.store.transition_intent_and_order(
+                signal_key=intent.signal_key,
+                new_status=IntentStatus.FILLED.value,
+                reason_code="FILLED_BEFORE_CANCEL",
+                event_type="CANCEL_RACE_FILLED",
+                now_ts=now_ts,
+                details={"filled_sz": snap["filled_sz_str"], "avg_px": snap["avg_px"], "cancel_code": cancel_resp.s_code or cancel_resp.code},
+                order_updates=order_patch,
+                allowed_from_statuses=(IntentStatus.CANCEL_PENDING.value,),
+            )
+            return True
+
+        if state == "canceled":
+            if acc_fill > Decimal("0"):
+                self.store.transition_intent_and_order(
+                    signal_key=intent.signal_key,
+                    new_status=IntentStatus.FILLED.value,
+                    reason_code="PARTIALLY_FILLED_REMAINDER_CANCELLED",
+                    event_type="CANCEL_RACE_PARTIAL_FILL",
+                    now_ts=now_ts,
+                    details={"filled_sz": snap["filled_sz_str"], "avg_px": snap["avg_px"]},
+                    order_updates=order_patch,
+                    allowed_from_statuses=(IntentStatus.CANCEL_PENDING.value,),
+                )
+                return True
+            self.store.transition_intent_and_order(
+                signal_key=intent.signal_key,
+                new_status=target_status,
+                reason_code=target_reason,
+                event_type=terminal_event,
+                now_ts=now_ts,
+                details={"filled_sz": "0"},
+                order_updates=order_patch,
+                allowed_from_statuses=(IntentStatus.CANCEL_PENDING.value,),
+            )
+            return True
+
+        # Still live or partially_filled on exchange; keep CANCEL_PENDING for next retry
+        self.store.transition_intent_and_order(
+            signal_key=intent.signal_key,
+            new_status=IntentStatus.CANCEL_PENDING.value,
+            reason_code=target_reason,
+            event_type="",
+            now_ts=now_ts,
+            order_updates=order_patch,
+            allowed_from_statuses=(IntentStatus.CANCEL_PENDING.value,),
+        )
+        return False
+
+    async def _sync_active_order_intent_locked(self, intent: ExecutionIntent) -> bool:
+        assert self.store is not None and self.private_client is not None
+        order = self.store.get_entry_order(intent.signal_key)
+        if order is None:
+            return False
+
+        now_ts = int(self._clock())
+        q_resp = await self.private_client.get_order(
+            inst_id=order.inst_id,
+            cl_ord_id=order.cl_ord_id,
+            ord_id=order.ord_id,
+        )
+        if q_resp.transport_error:
+            return False
+
+        if _is_order_not_found(q_resp):
+            if intent.status in (IntentStatus.SUBMITTING.value, IntentStatus.ORDER_UNKNOWN.value):
+                self.store.transition_intent_and_order(
+                    signal_key=intent.signal_key,
+                    new_status=IntentStatus.REJECTED_EXCHANGE.value,
+                    reason_code="ORDER_NOT_FOUND_ON_EXCHANGE",
+                    event_type="RECONCILE_ORDER_NOT_FOUND",
+                    now_ts=now_ts,
+                    details={"prior_status": intent.status, "cl_ord_id": order.cl_ord_id},
+                    order_updates={
+                        "exchange_state": "not_found",
+                        "last_error_code": "51603",
+                        "last_error_msg": q_resp.s_msg or q_resp.msg,
+                    },
+                    allowed_from_statuses=(IntentStatus.SUBMITTING.value, IntentStatus.ORDER_UNKNOWN.value),
+                )
+                return True
+
+            pos_resp = await self.private_client.get_positions(inst_type="SWAP", inst_id=order.inst_id)
+            if not pos_resp.ok:
+                return False
+            pos_sz = _find_matching_position_sz(pos_resp.data, order.inst_id, order.side, order.pos_side)
+            if pos_sz > Decimal("0"):
+                self.store.transition_intent_and_order(
+                    signal_key=intent.signal_key,
+                    new_status=IntentStatus.FILLED.value,
+                    reason_code=None,
+                    event_type="RECONCILE_ORDER_FILLED",
+                    now_ts=now_ts,
+                    details={"via": "51603_with_position", "pos_sz": str(pos_sz)},
+                    order_updates={"exchange_state": "filled", "filled_sz": str(pos_sz)},
+                    allowed_from_statuses=(IntentStatus.OPEN_ORDER.value, IntentStatus.PARTIALLY_FILLED.value),
+                )
+            else:
+                self.store.transition_intent_and_order(
+                    signal_key=intent.signal_key,
+                    new_status=IntentStatus.CLOSED_EXCHANGE.value,
+                    reason_code="ORDER_NOT_FOUND_ON_EXCHANGE",
+                    event_type="RECONCILE_ORDER_MISSING_CLOSED",
+                    now_ts=now_ts,
+                    details={"via": "51603_zero_position"},
+                    order_updates={"exchange_state": "not_found"},
+                    allowed_from_statuses=(IntentStatus.OPEN_ORDER.value, IntentStatus.PARTIALLY_FILLED.value),
+                )
+            return True
+
+        if not q_resp.ok or not q_resp.data:
+            return False
+
+        snap = _extract_order_snapshot(q_resp.data[0])
+        state = snap["state"]
+        acc_fill = snap["acc_fill_sz"]
+        order_patch = {
+            "ord_id": snap["ord_id"] or order.ord_id,
+            "filled_sz": snap["filled_sz_str"],
+            "avg_px": snap["avg_px"],
+            "exchange_state": state,
+            "last_error_code": None,
+            "last_error_msg": None,
+        }
+
+        if state == "live":
+            if intent.status == IntentStatus.OPEN_ORDER.value and order.ord_id == order_patch["ord_id"]:
+                return False
+            self.store.transition_intent_and_order(
+                signal_key=intent.signal_key,
+                new_status=IntentStatus.OPEN_ORDER.value,
+                reason_code=None,
+                event_type="RECONCILE_ORDER_LIVE",
+                now_ts=now_ts,
+                details={"ord_id": order_patch["ord_id"]},
+                order_updates=order_patch,
+                allowed_from_statuses=(
+                    IntentStatus.SUBMITTING.value,
+                    IntentStatus.ORDER_UNKNOWN.value,
+                    IntentStatus.OPEN_ORDER.value,
+                ),
+            )
+            return True
+
+        if state == "partially_filled":
+            if intent.status == IntentStatus.PARTIALLY_FILLED.value and order.filled_sz == order_patch["filled_sz"]:
+                return False
+            self.store.transition_intent_and_order(
+                signal_key=intent.signal_key,
+                new_status=IntentStatus.PARTIALLY_FILLED.value,
+                reason_code=None,
+                event_type="RECONCILE_ORDER_PARTIALLY_FILLED",
+                now_ts=now_ts,
+                details={"filled_sz": snap["filled_sz_str"], "avg_px": snap["avg_px"]},
+                order_updates=order_patch,
+                allowed_from_statuses=(
+                    IntentStatus.SUBMITTING.value,
+                    IntentStatus.ORDER_UNKNOWN.value,
+                    IntentStatus.OPEN_ORDER.value,
+                    IntentStatus.PARTIALLY_FILLED.value,
+                ),
+            )
+            return True
+
+        if state == "filled":
+            self.store.transition_intent_and_order(
+                signal_key=intent.signal_key,
+                new_status=IntentStatus.FILLED.value,
+                reason_code=None,
+                event_type="RECONCILE_ORDER_FILLED",
+                now_ts=now_ts,
+                details={"filled_sz": snap["filled_sz_str"], "avg_px": snap["avg_px"]},
+                order_updates=order_patch,
+                allowed_from_statuses=(
+                    IntentStatus.SUBMITTING.value,
+                    IntentStatus.ORDER_UNKNOWN.value,
+                    IntentStatus.OPEN_ORDER.value,
+                    IntentStatus.PARTIALLY_FILLED.value,
+                ),
+            )
+            return True
+
+        if state == "canceled":
+            if acc_fill > Decimal("0"):
+                self.store.transition_intent_and_order(
+                    signal_key=intent.signal_key,
+                    new_status=IntentStatus.FILLED.value,
+                    reason_code="PARTIALLY_FILLED_REMAINDER_CANCELLED",
+                    event_type="RECONCILE_PARTIAL_FILL_CANCELED",
+                    now_ts=now_ts,
+                    details={"filled_sz": snap["filled_sz_str"], "avg_px": snap["avg_px"]},
+                    order_updates=order_patch,
+                    allowed_from_statuses=(
+                        IntentStatus.SUBMITTING.value,
+                        IntentStatus.ORDER_UNKNOWN.value,
+                        IntentStatus.OPEN_ORDER.value,
+                        IntentStatus.PARTIALLY_FILLED.value,
+                    ),
+                )
+                return True
+            self.store.transition_intent_and_order(
+                signal_key=intent.signal_key,
+                new_status=IntentStatus.CLOSED_EXCHANGE.value,
+                reason_code="EXCHANGE_CANCELED_EXTERNALLY",
+                event_type="RECONCILE_ORDER_CANCELED",
+                now_ts=now_ts,
+                details={"filled_sz": "0"},
+                order_updates=order_patch,
+                allowed_from_statuses=(
+                    IntentStatus.SUBMITTING.value,
+                    IntentStatus.ORDER_UNKNOWN.value,
+                    IntentStatus.OPEN_ORDER.value,
+                    IntentStatus.PARTIALLY_FILLED.value,
+                ),
+            )
+            return True
+
+        return False
 
     async def process_signal_batch(self, requests: Sequence[SignalIntentRequest]) -> list[ExecutionIntent]:
         """Evaluate a batch of signals in deterministic candle/timeframe priority (4h before 1h)."""
@@ -120,7 +694,7 @@ class ExecutionManager:
         now_ts = int(now_ts_float)
         signal_key = request.signal_key
 
-        # [R2] Fast idempotency check: duplicate replay/restart returns existing intent without HTTP or DB writes
+        # [R2/R3] Fast idempotency check: duplicate replay/restart returns existing intent without HTTP or DB writes
         existing = self.store.get_intent_by_signal_key(signal_key)
         if existing is not None:
             return existing
@@ -134,29 +708,38 @@ class ExecutionManager:
                 else self.config.pending_expiry_candles.get(tf_norm, 5)
             ),
         )
+        reject_status = (
+            IntentStatus.REJECTED_PREFLIGHT.value
+            if self.config.mode == ExecutionMode.TESTNET
+            else IntentStatus.SHADOW_REJECTED.value
+        )
 
         def _reject(
             reason_code: str,
             details: Optional[dict[str, Any]] = None,
             decision_ts: Optional[int] = None,
+            status_override: Optional[str] = None,
         ) -> ExecutionIntent:
+            target_rej_status = status_override or reject_status
             intent, _ = self.store.record_intent_with_slot_check(
                 request=request,
-                proposed_status=IntentStatus.SHADOW_REJECTED.value,
+                proposed_status=target_rej_status,
                 reason_code=reason_code,
                 order_plan=None,
                 details=details,
                 max_active_positions=self.config.max_active_positions,
                 now_ts=now_ts if decision_ts is None else int(decision_ts),
                 pending_bar_limit=effective_bar_limit,
+                reject_status=target_rej_status,
             )
             return intent
 
-        # [R1] Fail-closed if non-enabled execution mode is configured in Phase 1
-        if self.config.mode != ExecutionMode.SHADOW:
+        # Fail-closed when LIVE or INVALID mode is configured in Phase 2
+        if self.config.mode not in (ExecutionMode.SHADOW, ExecutionMode.TESTNET):
             return _reject(
                 "REJECTED_MODE_NOT_ENABLED",
-                {"configured_mode": self.config.raw_mode, "phase": 1},
+                {"configured_mode": self.config.raw_mode, "phase": 2},
+                status_override=IntentStatus.SHADOW_REJECTED.value,
             )
 
         # [R7] Kill-switch blocks all new intents immediately before hitting OKX or slots
@@ -167,7 +750,15 @@ class ExecutionManager:
         if asset_norm not in self.config.assets or asset_norm not in OKX_SWAP_SYMBOLS:
             return _reject("REJECTED_ASSET_NOT_ENABLED", {"asset": asset_norm})
 
-        # [R5] Stale signal check: engine.py stores signal_candle_ts strictly as close_ts_utc
+        if self.config.mode == ExecutionMode.TESTNET:
+            if self.private_client is None or not self.private_client.has_credentials:
+                return _reject("REJECTED_MISSING_CREDENTIALS", {"mode": "TESTNET"})
+            if not self._startup_reconciled:
+                return _reject("REJECTED_RECONCILE_REQUIRED", {"startup_reconciled": False})
+            if asset_norm in self._reconcile_halted_assets:
+                return _reject("REJECTED_EXCHANGE_DRIFT", {"asset": asset_norm})
+
+        # Stale signal check: engine.py stores signal_candle_ts strictly as close_ts_utc
         candle_close_ts = int(request.signal_candle_ts)
         age_sec = now_ts_float - float(candle_close_ts)
         if age_sec > float(self.config.stale_sec):
@@ -194,7 +785,6 @@ class ExecutionManager:
         if not planned_dec.is_finite() or planned_dec <= Decimal("0"):
             return _reject("REJECTED_INVALID_SPEC", {"reason": "non_positive_planned_entry", "planned_entry": str(planned_dec)})
 
-        # [R5] Fetch live/injected OKX public instrument spec & ticker
         if self.okx_client is None:
             return _reject("REJECTED_MARKET_DATA_UNAVAILABLE", {"reason": "missing_okx_client"})
 
@@ -206,7 +796,6 @@ class ExecutionManager:
                 {"has_spec": spec is not None, "has_ticker": ticker is not None},
             )
 
-        # Re-read clock after external HTTP awaits so decision-time staleness never slips past max age
         decision_ts_float = float(self._clock())
         decision_now_ts = int(decision_ts_float)
         decision_age_sec = decision_ts_float - float(candle_close_ts)
@@ -235,7 +824,6 @@ class ExecutionManager:
                 decision_ts=decision_now_ts,
             )
 
-        # [R5] Basis guard against OKX mid price
         okx_mid = (ticker.bid + ticker.ask) / Decimal("2")
         if okx_mid <= Decimal("0"):
             return _reject("REJECTED_MARKET_DATA_UNAVAILABLE", {"reason": "non_positive_okx_mid"}, decision_ts=decision_now_ts)
@@ -255,7 +843,6 @@ class ExecutionManager:
                 decision_ts=decision_now_ts,
             )
 
-        # [R4] Full Decimal ladder sizing check before acquiring slot
         plan, size_err, size_details = build_order_plan(
             spec=spec,
             direction=request.direction,
@@ -272,30 +859,272 @@ class ExecutionManager:
         if size_err is not None or plan is None:
             return _reject(size_err or "REJECTED_INVALID_SPEC", size_details, decision_ts=decision_now_ts)
 
-        # [R3] Atomic SQLite slot check & persist
-        entry_norm = str(request.entry_type).strip().lower()
-        proposed_status = (
-            IntentStatus.SHADOW_PENDING.value
-            if entry_norm == "wait_pullback"
-            else IntentStatus.SHADOW_APPROVED.value
-        )
         decision_details = {
             **size_details,
             "signal_price": str(planned_dec),
             "okx_mid": str(okx_mid),
             "basis_pct": str(basis_pct),
         }
-        intent, _ = self.store.record_intent_with_slot_check(
+
+        entry_norm = str(request.entry_type).strip().lower()
+        if self.config.mode == ExecutionMode.SHADOW:
+            proposed_status = (
+                IntentStatus.SHADOW_PENDING.value
+                if entry_norm == "wait_pullback"
+                else IntentStatus.SHADOW_APPROVED.value
+            )
+            intent, _ = self.store.record_intent_with_slot_check(
+                request=request,
+                proposed_status=proposed_status,
+                reason_code=None,
+                order_plan=plan.to_json_dict(),
+                details=decision_details,
+                max_active_positions=self.config.max_active_positions,
+                now_ts=decision_now_ts,
+                pending_bar_limit=effective_bar_limit,
+                reject_status=IntentStatus.SHADOW_REJECTED.value,
+            )
+            return intent
+
+        # --- TESTNET Entry Execution ---
+        return await self._submit_testnet_entry_locked(
             request=request,
-            proposed_status=proposed_status,
+            plan=plan,
+            entry_norm=entry_norm,
+            candle_close_ts=candle_close_ts,
+            effective_bar_limit=effective_bar_limit,
+            decision_details=decision_details,
+            decision_now_ts=decision_now_ts,
+        )
+
+    async def _submit_testnet_entry_locked(
+        self,
+        request: SignalIntentRequest,
+        plan: OrderPlan,
+        entry_norm: str,
+        candle_close_ts: int,
+        effective_bar_limit: int,
+        decision_details: dict[str, Any],
+        decision_now_ts: int,
+    ) -> ExecutionIntent:
+        assert self.store is not None and self.private_client is not None
+        signal_key = request.signal_key
+        pos_side = _resolve_pos_side(self._pos_mode, request.direction)
+        lev_str = str(plan.leverage)
+        lev_key = (plan.inst_id, pos_side, lev_str)
+
+        if lev_key not in self._configured_leverage:
+            lev_resp = await self.private_client.set_leverage(
+                inst_id=plan.inst_id,
+                leverage=lev_str,
+                mgn_mode="isolated",
+                pos_side=pos_side,
+            )
+            lev_now_ts = int(self._clock())
+            if not lev_resp.ok:
+                err_code = lev_resp.s_code or lev_resp.code or "HTTP_ERROR"
+                intent, _ = self.store.record_intent_with_slot_check(
+                    request=request,
+                    proposed_status=IntentStatus.REJECTED_EXCHANGE.value,
+                    reason_code="REJECTED_SET_LEVERAGE_FAILED",
+                    order_plan=None,
+                    details={
+                        **decision_details,
+                        "inst_id": plan.inst_id,
+                        "pos_side": pos_side,
+                        "okx_code": err_code,
+                        "okx_msg": lev_resp.s_msg or lev_resp.msg,
+                    },
+                    max_active_positions=self.config.max_active_positions,
+                    now_ts=lev_now_ts,
+                    pending_bar_limit=effective_bar_limit,
+                    reject_status=IntentStatus.REJECTED_PREFLIGHT.value,
+                )
+                return intent
+            self._configured_leverage.add(lev_key)
+
+        post_lev_float = float(self._clock())
+        post_lev_ts = int(post_lev_float)
+        if (post_lev_float - float(candle_close_ts)) > float(self.config.stale_sec):
+            intent, _ = self.store.record_intent_with_slot_check(
+                request=request,
+                proposed_status=IntentStatus.REJECTED_PREFLIGHT.value,
+                reason_code="REJECTED_STALE_SIGNAL",
+                order_plan=None,
+                details={
+                    "signal_candle_ts": int(request.signal_candle_ts),
+                    "candle_close_ts": candle_close_ts,
+                    "now_ts": post_lev_ts,
+                    "age_sec": round(post_lev_float - float(candle_close_ts), 3),
+                    "stale_sec": self.config.stale_sec,
+                },
+                max_active_positions=self.config.max_active_positions,
+                now_ts=post_lev_ts,
+                pending_bar_limit=effective_bar_limit,
+                reject_status=IntentStatus.REJECTED_PREFLIGHT.value,
+            )
+            return intent
+
+        side = "buy" if str(request.direction).strip().upper() == "BUY" else "sell"
+        ord_type = "limit" if entry_norm == "wait_pullback" else "market"
+        px_str = str(plan.entry_price) if ord_type == "limit" else None
+        sz_str = str(plan.entry_contracts)
+        cl_ord_id = make_client_order_id(signal_key, role="ENTRY")
+
+        # [R3/Invariant 4] Commit-Before-Submit atomically with slot lock
+        intent, created_new = self.store.record_intent_with_slot_check(
+            request=request,
+            proposed_status=IntentStatus.SUBMITTING.value,
             reason_code=None,
             order_plan=plan.to_json_dict(),
-            details=decision_details,
+            details={**decision_details, "cl_ord_id": cl_ord_id, "ord_type": ord_type},
             max_active_positions=self.config.max_active_positions,
-            now_ts=decision_now_ts,
+            now_ts=post_lev_ts,
             pending_bar_limit=effective_bar_limit,
+            reject_status=IntentStatus.REJECTED_PREFLIGHT.value,
+            initial_order={
+                "role": "ENTRY",
+                "inst_id": plan.inst_id,
+                "cl_ord_id": cl_ord_id,
+                "side": side,
+                "pos_side": pos_side,
+                "ord_type": ord_type,
+                "td_mode": "isolated",
+                "px": px_str,
+                "sz": sz_str,
+                "exchange_state": "submitting",
+            },
         )
-        return intent
+        if not created_new or intent.status != IntentStatus.SUBMITTING.value:
+            return intent
+
+        place_resp = await self.private_client.place_order(
+            inst_id=plan.inst_id,
+            td_mode="isolated",
+            side=side,
+            ord_type=ord_type,
+            sz=sz_str,
+            cl_ord_id=cl_ord_id,
+            px=px_str,
+            pos_side=pos_side,
+        )
+        after_ts = int(self._clock())
+
+        if place_resp.transport_error or place_resp.s_code == "51016" or place_resp.code == "51016":
+            err_code = place_resp.s_code or place_resp.code or "TRANSPORT"
+            updated = self.store.transition_intent_and_order(
+                signal_key=signal_key,
+                new_status=IntentStatus.ORDER_UNKNOWN.value,
+                reason_code="EXCHANGE_ORDER_UNKNOWN",
+                event_type="ORDER_SUBMIT_UNKNOWN",
+                now_ts=after_ts,
+                details={"cl_ord_id": cl_ord_id, "err_code": err_code, "msg": place_resp.s_msg or place_resp.msg},
+                order_updates={
+                    "exchange_state": "unknown",
+                    "last_error_code": err_code,
+                    "last_error_msg": place_resp.s_msg or place_resp.msg,
+                },
+            )
+            return updated or intent
+
+        if not place_resp.ok:
+            raw_code = place_resp.s_code or place_resp.code or "REJECTED"
+            updated = self.store.transition_intent_and_order(
+                signal_key=signal_key,
+                new_status=IntentStatus.REJECTED_EXCHANGE.value,
+                reason_code=f"OKX_{raw_code}",
+                event_type="ORDER_REJECTED_EXCHANGE",
+                now_ts=after_ts,
+                details={"cl_ord_id": cl_ord_id, "okx_code": raw_code, "okx_msg": place_resp.s_msg or place_resp.msg},
+                order_updates={
+                    "exchange_state": "rejected",
+                    "last_error_code": raw_code,
+                    "last_error_msg": place_resp.s_msg or place_resp.msg,
+                },
+            )
+            return updated or intent
+
+        ord_id = str(place_resp.data[0].get("ordId", "") or "").strip() if place_resp.data else ""
+        ord_id_val = ord_id or None
+
+        if ord_type == "limit":
+            updated = self.store.transition_intent_and_order(
+                signal_key=signal_key,
+                new_status=IntentStatus.OPEN_ORDER.value,
+                reason_code=None,
+                event_type="ORDER_PLACED_LIMIT",
+                now_ts=after_ts,
+                details={"cl_ord_id": cl_ord_id, "ord_id": ord_id_val, "px": px_str, "sz": sz_str},
+                order_updates={"ord_id": ord_id_val, "exchange_state": "live"},
+            )
+            return updated or intent
+
+        # Market entry (`now`): immediately verify actual fill state via get_order
+        q_resp = await self.private_client.get_order(
+            inst_id=plan.inst_id,
+            cl_ord_id=cl_ord_id,
+            ord_id=ord_id_val,
+        )
+        q_ts = int(self._clock())
+        if q_resp.transport_error or not q_resp.ok or not q_resp.data:
+            err_code = q_resp.s_code or q_resp.code or "QUERY_ERROR"
+            updated = self.store.transition_intent_and_order(
+                signal_key=signal_key,
+                new_status=IntentStatus.ORDER_UNKNOWN.value,
+                reason_code="EXCHANGE_MARKET_QUERY_UNKNOWN",
+                event_type="ORDER_QUERY_UNKNOWN",
+                now_ts=q_ts,
+                details={"cl_ord_id": cl_ord_id, "ord_id": ord_id_val, "err_code": err_code},
+                order_updates={
+                    "ord_id": ord_id_val,
+                    "exchange_state": "unknown",
+                    "last_error_code": err_code,
+                    "last_error_msg": q_resp.s_msg or q_resp.msg,
+                },
+            )
+            return updated or intent
+
+        snap = _extract_order_snapshot(q_resp.data[0])
+        state = snap["state"]
+        acc_fill = snap["acc_fill_sz"]
+        order_patch = {
+            "ord_id": snap["ord_id"] or ord_id_val,
+            "filled_sz": snap["filled_sz_str"],
+            "avg_px": snap["avg_px"],
+            "exchange_state": state,
+            "last_error_code": None,
+            "last_error_msg": None,
+        }
+        if state == "filled":
+            new_st, r_code, ev_type = IntentStatus.FILLED.value, None, "ORDER_FILLED_MARKET"
+        elif state == "partially_filled":
+            new_st, r_code, ev_type = IntentStatus.PARTIALLY_FILLED.value, None, "ORDER_PARTIALLY_FILLED_MARKET"
+        elif state == "canceled":
+            if acc_fill > Decimal("0"):
+                new_st, r_code, ev_type = (
+                    IntentStatus.FILLED.value,
+                    "PARTIALLY_FILLED_REMAINDER_CANCELLED",
+                    "ORDER_PARTIAL_FILL_MARKET",
+                )
+            else:
+                new_st, r_code, ev_type = (
+                    IntentStatus.REJECTED_EXCHANGE.value,
+                    "MARKET_UNFILLED_CANCELED",
+                    "ORDER_REJECTED_EXCHANGE",
+                )
+        else:
+            new_st, r_code, ev_type = IntentStatus.OPEN_ORDER.value, None, "ORDER_PLACED_MARKET_LIVE"
+
+        updated = self.store.transition_intent_and_order(
+            signal_key=signal_key,
+            new_status=new_st,
+            reason_code=r_code,
+            event_type=ev_type,
+            now_ts=q_ts,
+            details={"cl_ord_id": cl_ord_id, "ord_id": order_patch["ord_id"], "filled_sz": snap["filled_sz_str"], "avg_px": snap["avg_px"]},
+            order_updates=order_patch,
+        )
+        return updated or intent
 
     def on_closed_candle(
         self,
@@ -306,23 +1135,25 @@ class ExecutionManager:
         candle_ohlc: Optional[tuple[float, float, float, float]] = None,
     ) -> list[ExecutionIntent]:
         """
-        Update active SHADOW intents on a closed candle:
+        Update active SHADOW/TESTNET intents on a closed candle:
         - SHADOW_PENDING: 5-bar/configured expiry or INVALIDATED cancellation.
         - SHADOW_APPROVED: step shadow X5DCASimulator position when `candle_ohlc` is provided.
+        - TESTNET OPEN_ORDER / PARTIALLY_FILLED (`wait_pullback`): advance expiry bars and mark CANCEL_PENDING.
         Kill-switch MUST NOT block pending order cancellations or open-position exits.
         """
         if not self.is_enabled or self.store is None:
             return []
-        if self.config.mode != ExecutionMode.SHADOW:
+        if self.config.mode not in (ExecutionMode.SHADOW, ExecutionMode.TESTNET):
             return []
+        is_shadow = self.config.mode == ExecutionMode.SHADOW
         return self.store.evaluate_closed_candle(
             asset=asset,
             timeframe=timeframe,
             candle_ts=int(candle_ts),
             validity_status=latest_advice_validity_status,
             now_ts=int(self._clock()),
-            candle_ohlc=candle_ohlc,
-            sim_cfg=self._sim_cfg,
+            candle_ohlc=candle_ohlc if is_shadow else None,
+            sim_cfg=self._sim_cfg if is_shadow else None,
         )
 
     def on_shadow_track_closed(
@@ -332,7 +1163,7 @@ class ExecutionManager:
     ) -> Optional[ExecutionIntent]:
         """
         SHADOW-only cleanup hook releasing the held slot when the paper track completes.
-        Phase 2+ (TESTNET/LIVE) will NOT rely on this hook and will reconcile directly from exchange fills/positions.
+        Strictly no-op in TESTNET/LIVE where exchange fills and reconciliation govern slots.
         """
         if self.config.mode != ExecutionMode.SHADOW or self.store is None:
             return None

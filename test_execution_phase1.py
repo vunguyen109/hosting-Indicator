@@ -200,7 +200,8 @@ class TestExecutionPhase1(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(Path(self.db_path).exists())
 
     async def test_r1_testnet_and_live_fail_closed_in_phase1(self) -> None:
-        for blocked_mode in ("TESTNET", "LIVE", "UNKNOWN_MODE"):
+        """LIVE and unknown modes remain strictly fail-closed (TESTNET moved to Phase 2)."""
+        for blocked_mode in ("LIVE", "UNKNOWN_MODE"):
             db_file = str(Path(self._tmp.name) / f"{blocked_mode.lower()}.db")
             cfg = _make_shadow_config(db_file, mode=blocked_mode)
             okx_client, calls = _make_offline_okx_client(self.clock)
@@ -530,7 +531,9 @@ class TestExecutionPhase1(unittest.IsolatedAsyncioTestCase):
 
         # Verify OFF mode on IndicatorOrchestrator creates zero execution tables
         off_db = str(Path(self._tmp.name) / "off_integ.db")
-        orch_off = engine.IndicatorOrchestrator(tracker_db_path=off_db)
+        with patch.dict(os.environ, {"EXECUTION_MODE": "OFF"}, clear=False), \
+             patch.dict(engine.CONFIG, {"EXECUTION_MODE": "OFF"}, clear=False):
+            orch_off = engine.IndicatorOrchestrator(tracker_db_path=off_db)
         self.assertFalse(orch_off.execution_manager.is_enabled)
         if Path(off_db).exists():
             with contextlib.closing(sqlite3.connect(off_db)) as conn:
