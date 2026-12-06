@@ -431,6 +431,7 @@ class OKXPrivateClient:
         limit_val = max(1, min(100, int(page_limit)))
         all_rows: list[dict[str, Any]] = []
         seen_ids: set[str] = set()
+        used_cursors: set[str] = set()
         after: Optional[str] = None
         last_resp: Optional[OKXApiResponse] = None
 
@@ -471,8 +472,15 @@ class OKXPrivateClient:
                 all_rows.append(row)
             if len(page_rows) < limit_val:
                 break
-            if page_missing_id or not last_id or new_unique == 0:
+            if (
+                page_missing_id
+                or not last_id
+                or new_unique == 0
+                or last_id == after
+                or last_id in used_cursors
+            ):
                 return _invalid_envelope(last_resp.http_status, "INVALID_PAGINATION_CURSOR")
+            used_cursors.add(last_id)
             after = last_id
 
         assert last_resp is not None
@@ -577,9 +585,16 @@ class OKXPrivateClient:
             last_resp = resp
             if not resp.ok or not resp.data:
                 return resp if not resp.ok else _invalid_envelope(resp.http_status, "EMPTY_CANCEL_ALGO_DATA")
+            if len(resp.data) != len(chunk):
+                return _invalid_envelope(resp.http_status, "INVALID_CANCEL_ALGO_DATA")
+            matched_indices: set[int] = set()
             for row in resp.data:
+                if not isinstance(row, Mapping):
+                    return _invalid_envelope(resp.http_status, "INVALID_CANCEL_ALGO_DATA")
                 row_sc = str(row.get("sCode", "") or "").strip()
-                if row_sc and row_sc != "0":
+                if not row_sc:
+                    return _invalid_envelope(resp.http_status, "INVALID_CANCEL_ALGO_DATA")
+                if row_sc != "0":
                     return OKXApiResponse(
                         ok=False,
                         code=resp.code,
@@ -590,6 +605,28 @@ class OKXPrivateClient:
                         transport_error=False,
                         http_status=resp.http_status,
                     )
+                r_cl = str(row.get("algoClOrdId", "") or "").strip()
+                r_aid = str(row.get("algoId", "") or "").strip()
+                if not r_cl and not r_aid:
+                    return _invalid_envelope(resp.http_status, "INVALID_CANCEL_ALGO_DATA")
+                match_idx: Optional[int] = None
+                for c_idx, req_item in enumerate(chunk):
+                    if c_idx in matched_indices:
+                        continue
+                    req_cl = str(req_item.get("algoClOrdId", "") or "").strip()
+                    req_aid = str(req_item.get("algoId", "") or "").strip()
+                    if req_cl and r_cl and req_cl != r_cl:
+                        continue
+                    if req_aid and r_aid and req_aid != r_aid:
+                        continue
+                    if (req_cl and r_cl == req_cl) or (req_aid and r_aid == req_aid):
+                        match_idx = c_idx
+                        break
+                if match_idx is None:
+                    return _invalid_envelope(resp.http_status, "INVALID_CANCEL_ALGO_DATA")
+                matched_indices.add(match_idx)
+            if len(matched_indices) != len(chunk):
+                return _invalid_envelope(resp.http_status, "INVALID_CANCEL_ALGO_DATA")
             all_rows.extend(resp.data)
 
         assert last_resp is not None

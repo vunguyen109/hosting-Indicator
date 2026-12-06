@@ -575,7 +575,7 @@ class ExecutionStore:
                     rm_ts = int(remove_candle_ts)
                     candles = [c for c in candles if int(c.get("ts", 0)) != rm_ts]
                 if candles:
-                    cur_state["pending_dca_candles"] = sorted(candles, key=lambda x: int(x.get("ts", 0)))[-24:]
+                    cur_state["pending_dca_candles"] = sorted(candles, key=lambda x: int(x.get("ts", 0)))
                 else:
                     cur_state.pop("pending_dca_candles", None)
 
@@ -1165,7 +1165,7 @@ class ExecutionStore:
                                     "close": float(candle_ohlc[3]),
                                 }
                             )
-                        pos_state["pending_dca_candles"] = sorted(candles_q, key=lambda x: int(x.get("ts", 0)))[-24:]
+                        pos_state["pending_dca_candles"] = sorted(candles_q, key=lambda x: int(x.get("ts", 0)))
                         new_status = cur_status
                         reason_code = row["reason_code"]
                         event_type = ""
