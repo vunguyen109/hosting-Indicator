@@ -1,36 +1,32 @@
 VERDICT: CHANGES_REQUESTED
-MODE: DISCOVERY
+MODE: CONVERGENCE
 # AUDIT (Auditor)
 
 ## Tóm tắt
 
-Đã đối chiếu toàn bộ diff `c911ec3..a0c9061` với TASK và REPORT. Cả 293 test đều pass. Diff xác nhận private client chặn redirect và đường đặt lệnh commit `SUBMITTING` cùng dòng order trước HTTP. Bốn phát hiện dưới đây còn vi phạm tiêu chí nghiệm thu.
+Bản sửa tại `56dbb2e` xử lý bốn tình huống TESTNET nêu trong audit vòng 2. Cả 294 test đều pass. Còn một Major do nhánh replay thêm trong vòng này làm thay đổi thời điểm giải phóng slot của SHADOW, vi phạm DoD [R7].
 
 ## Blocker (bắt buộc sửa)
 
-Không ghi nhận Blocker.
+Không ghi nhận.
 
 ## Major
 
-1. [execution/manager.py:144] [R5/R6] **Slot bị nhả khi chưa xác minh được vị thế bằng 0.** Với BTC đang `FILLED`, positions trả đúng instrument nhưng `pos=""`, còn pending orders rỗng. Hàm tính khối lượng bỏ qua dòng lỗi và trả 0. Dòng 366 ghi `CLOSED_EXCHANGE` trước khi dòng 413 phát hiện dữ liệu hỏng. Kiểm tra offline cho kết quả `reconciled=False`, BTC bị khóa vì drift nhưng slot toàn danh mục đã được giải phóng. Nhánh xử lý `51603` sau hủy cũng dùng hàm này. Cần phân biệt khối lượng chưa xác định với 0 đã xác nhận và giữ nguyên intent cho đến lần đối soát hợp lệ.
-
-2. [execution/manager.py:652] [R6] **Khối lượng vị thế ngoại lai bị ghi thành khối lượng khớp của lệnh.** Khi truy vấn lệnh trả `51603`, nhánh này chép toàn bộ vị thế cùng chiều vào `filled_sz`. Đã tái hiện với lệnh 1.68 hợp đồng và vị thế 3.36 hợp đồng. SQLite ghi lệnh khớp 3.36, đối soát trả `True` và danh sách asset bị khóa rỗng. Đường hủy ở dòng 510 cũng ghi như vậy. Giữ slot khi có vị thế, giới hạn phần có thể quy cho lệnh theo `sz` đã đặt và khóa asset vì drift khi vị thế vượt phần giải thích được.
-
-3. [engine.py:13109] [R5/R6] **Lệnh limit có thể sống quá năm nến sau restart.** `_init_buffers()` phát lại nến trước khi gọi `reconcile_on_startup()`. Nếu sàn đã nhận lệnh nhưng phản hồi đặt lệnh bị mất, SQLite còn `ORDER_UNKNOWN`. Bộ lọc nến TESTNET bỏ qua trạng thái này. Kiểm tra offline theo đúng thứ tự khởi động cho thấy sau năm nến và một lần đối soát thành công, intent trở thành `OPEN_ORDER` với `pending_bars_elapsed=0`. Một nến `INVALIDATED` trong khoảng đó cũng bị bỏ qua. Cần khôi phục trạng thái lệnh trước khi phát lại nến, hoặc lưu các nến cần đánh giá rồi xử lý sau khi xác nhận lệnh đang mở. Bổ sung test restart qua cả ranh giới đối soát và phát lại nến.
-
-4. [execution/manager.py:1152] [R1] **Nội dung lỗi từ private API đi thẳng vào SQLite và log.** Nhánh từ chối lưu nguyên văn `sMsg`/`msg` vào decision và `last_error_msg` ở dòng 1156. Nhánh account config ở dòng 290 cũng log nguyên văn `msg`. Đã cho requester offline trả lại passphrase giả trong `sMsg` và xác nhận `execution_orders.last_error_msg` bằng đúng giá trị giả đó. Chỉ lưu mã lỗi đã kiểm tra và thông điệp nội bộ, hoặc lọc tập trung các credential và chữ ký của request trước khi chuyển dữ liệu cho manager. Phép thử chỉ dùng credential giả.
+1. [engine.py:10611] [R7] [REGRESSION] **Replay nến chưa đồng bộ làm hết hạn lệnh SHADOW sớm hơn Phase 1.** Khi không có paper track hoạt động, nhánh mới gọi `get_pending_intent()` cho cả SHADOW. Hàm này trả về `SHADOW_PENDING` tại [execution/manager.py:1334], nên nhánh replay chuyển nến sang bộ đếm hết hạn. Đã chạy cùng một lệnh BTC 1h `wait_pullback` và cùng năm nến chưa đồng bộ qua `_replay_synced_and_backfill_portfolio()`. Với engine tại `c23f2c4`, sau replay lệnh vẫn là `SHADOW_PENDING`, bộ đếm bằng 0 và giữ 1 slot. Với engine tại `56dbb2e`, lệnh thành `CANCELLED_EXPIRED`, bộ đếm bằng 5 và còn 0 slot. Giới hạn nhánh mới tại dòng 10611 cho `ExecutionMode.TESTNET`. Bổ sung test chạy qua hàm replay thực tế ở cả hai mode để kiểm tra trạng thái, bộ đếm và slot.
 
 ## Minor
 
-Không ghi nhận mục riêng.
+Không ghi nhận.
 
 ## Deferred Backlog (Không chặn APPROVED)
 
-Không ghi nhận mục riêng.
+Không ghi nhận.
 
-## Đã xác minh
+## Đã xác minh (lệnh đã chạy, kết quả)
 
-- Đã đọc `handoff/TASK.md`, `handoff/REPORT.md`, mẫu audit và chạy `git diff c911ec3..HEAD`. HEAD là `a0c9061`, diff gồm 14 file.
-- Chạy `python -B -m pytest -q -p no:cacheprovider` trên bản sao mã Python từ HEAD trong thư mục tạm, tách biệt với `.env` và dữ liệu workspace. Kết quả **293 passed in 111.85s**.
-- Đã xác minh bốn đường lỗi ở trên bằng private requester giả và SQLite tạm. Một lượt kiểm tra kết thúc với lỗi dọn thư mục tạm trên Windows do logger còn mở file, sau khi đã in kết quả đối chiếu. Lượt kiểm tra riêng cho restart đã đóng logger và thoát mã 0.
-- `git diff --check c911ec3..HEAD` và `git diff --check` đều thoát mã 0. `git status --porcelain` trước khi ghi báo cáo chỉ ghi nhận `handoff/AUDIT.md` đang bị xóa trong working tree.
+- Đã đối chiếu `git diff c23f2c4..HEAD` với bốn Major trong `handoff/history/AUDIT_phase2_r2.md` và báo cáo executor. Đã kiểm tra DoD trên `git diff c911ec3..HEAD` theo `handoff/TASK.md`.
+- **Major 1 và 2 vòng trước [R5/R6].** Private client kiểm tra giá trị `pos` tại [execution/okx_private.py:490]. Cả ba đường đối soát phân biệt vị thế chưa xác minh với 0. Hai nhánh `51603` tại [execution/manager.py:524] và [execution/manager.py:671] giới hạn lượng khớp quy cho lệnh. Test xác nhận vị thế 3.36 trên lệnh 1.68 khiến BTC bị khóa vì drift.
+- **Major 3 vòng trước [R5/R6].** [engine.py:13120] đối soát trước khi khởi tạo buffer và xử lý hủy sau replay. Test restart khôi phục `ORDER_UNKNOWN` thành `OPEN_ORDER` rồi hủy ở nến thứ năm. Test dùng `_fake_init_buffers` tại [test_execution_phase2.py:1300], nên chưa bao phủ ảnh hưởng lên SHADOW của nhánh replay thực tế. Phép so sánh ở mục Major đã kiểm tra nhánh đó.
+- **Major 4 vòng trước [R1].** [execution/okx_private.py:286] và [execution/okx_private.py:308] lọc credential và chữ ký phản chiếu trong `msg` và `sMsg`. Test với credential giả kiểm tra log account config, thông điệp lỗi của order và dữ liệu decision trong SQLite.
+- Các test [R1]–[R7] tại [test_execution_phase2.py:291] kiểm tra credentials, chữ ký và header demo, migration và commit trước HTTP, đặt lệnh, hủy, đối soát và kill-switch. Test Phase 1 tại [test_execution_phase1.py:204] kiểm tra fail-closed cho `LIVE` và mode lạ. Kết quả chạy độc lập `python -B -m pytest -p no:cacheprovider -q` là **294 passed in 112.62s**.
+- `git diff --check c911ec3..HEAD`, `git diff --check c23f2c4..HEAD` và `git diff --check` đều thoát mã 0. Trước khi ghi audit, `git status --porcelain` chỉ liệt kê `D handoff/AUDIT.md`.
