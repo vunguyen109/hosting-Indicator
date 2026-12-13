@@ -146,6 +146,26 @@ def _parse_assets(val: Any, default: tuple[str, ...]) -> tuple[str, ...]:
     return default
 
 
+def format_decimal_plain(val: Any) -> str:
+    """Format numeric/Decimal values in plain fixed-point notation without scientific exponents."""
+    if val is None or isinstance(val, bool):
+        return ""
+    try:
+        dec = val if isinstance(val, Decimal) else Decimal(str(val).strip())
+    except (InvalidOperation, ValueError, TypeError):
+        return str(val).strip()
+    if not dec.is_finite():
+        return str(dec)
+    if dec == Decimal("0"):
+        return "0"
+    s = format(dec, "f")
+    if "." in s:
+        s = s.rstrip("0").rstrip(".")
+    if not s or s == "-0":
+        return "0"
+    return s
+
+
 @dataclass(frozen=True)
 class ExecutionConfig:
     mode: ExecutionMode = ExecutionMode.OFF
@@ -153,6 +173,7 @@ class ExecutionConfig:
     db_path: str = ""
     equity_usdt: Decimal = Decimal("100.0")
     max_basis_pct: Decimal = Decimal("0.015")
+    max_pullback_pct: Decimal = Decimal("0.15")
     stale_sec: int = 900
     reconcile_sec: int = 30
     okx_base_url: str = "https://www.okx.com"
@@ -200,6 +221,15 @@ class ExecutionConfig:
             e.get("EXECUTION_MAX_BASIS_PCT", c.get("EXECUTION_MAX_BASIS_PCT", "0.015")),
             Decimal("0.015"),
         )
+        max_pullback = _parse_decimal(
+            e.get(
+                "EXECUTION_MAX_PULLBACK_PCT",
+                c.get("execution_max_pullback_pct", c.get("EXECUTION_MAX_PULLBACK_PCT", "0.15")),
+            ),
+            Decimal("0.15"),
+        )
+        if max_pullback <= Decimal("0"):
+            max_pullback = Decimal("0.15")
         stale_sec = max(0, _parse_int(e.get("EXECUTION_STALE_SEC", c.get("EXECUTION_STALE_SEC", 900)), 900))
         reconcile_sec = max(1, _parse_int(e.get("EXECUTION_RECONCILE_SEC", c.get("EXECUTION_RECONCILE_SEC", 30)), 30))
         raw_base_url = e.get("EXECUTION_OKX_BASE_URL", c.get("EXECUTION_OKX_BASE_URL", "https://www.okx.com"))
@@ -243,6 +273,7 @@ class ExecutionConfig:
             db_path=db_path,
             equity_usdt=equity,
             max_basis_pct=max_basis,
+            max_pullback_pct=max_pullback,
             stale_sec=stale_sec,
             reconcile_sec=reconcile_sec,
             okx_base_url=okx_base_url,
@@ -318,15 +349,15 @@ class OrderPlan:
             "inst_id": self.inst_id,
             "direction": self.direction,
             "entry_type": self.entry_type,
-            "entry_price": str(self.entry_price),
-            "entry_contracts": str(self.entry_contracts),
-            "entry_notional_usdt": str(self.entry_notional_usdt),
-            "tp_prices": [str(p) for p in self.tp_prices],
-            "tp_contracts": [str(c) for c in self.tp_contracts],
-            "dca_trigger_price": str(self.dca_trigger_price),
-            "dca_contracts": str(self.dca_contracts),
-            "dca_notional_usdt": str(self.dca_notional_usdt),
-            "leverage": str(self.leverage),
+            "entry_price": format_decimal_plain(self.entry_price),
+            "entry_contracts": format_decimal_plain(self.entry_contracts),
+            "entry_notional_usdt": format_decimal_plain(self.entry_notional_usdt),
+            "tp_prices": [format_decimal_plain(p) for p in self.tp_prices],
+            "tp_contracts": [format_decimal_plain(c) for c in self.tp_contracts],
+            "dca_trigger_price": format_decimal_plain(self.dca_trigger_price),
+            "dca_contracts": format_decimal_plain(self.dca_contracts),
+            "dca_notional_usdt": format_decimal_plain(self.dca_notional_usdt),
+            "leverage": format_decimal_plain(self.leverage),
         }
 
 
@@ -340,6 +371,7 @@ class SignalIntentRequest:
     planned_entry: Decimal
     pending_bar_limit: Optional[int] = None
     metadata: dict[str, Any] = field(default_factory=dict)
+    reference_price: Optional[Decimal] = None
 
     @property
     def signal_key(self) -> str:

@@ -5,7 +5,7 @@ from __future__ import annotations
 from decimal import Decimal, InvalidOperation, ROUND_DOWN, ROUND_HALF_UP
 from typing import Any, Optional, Sequence
 
-from execution.models import InstrumentSpec, OrderPlan
+from execution.models import InstrumentSpec, OrderPlan, format_decimal_plain
 
 _ONE = Decimal("1")
 _ZERO = Decimal("0")
@@ -98,14 +98,14 @@ def build_order_plan(
         return None, "REJECTED_INVALID_SPEC", {
             "inst_id": spec.inst_id,
             "state": spec.state,
-            "ct_val": str(spec.ct_val),
-            "min_sz": str(spec.min_sz),
-            "lot_sz": str(spec.lot_sz),
-            "tick_sz": str(spec.tick_sz),
-            "max_lev": str(spec.max_lev),
-            "leverage": str(leverage),
-            "equity_usdt": str(equity_usdt),
-            "planned_entry": str(entry_dec),
+            "ct_val": format_decimal_plain(spec.ct_val),
+            "min_sz": format_decimal_plain(spec.min_sz),
+            "lot_sz": format_decimal_plain(spec.lot_sz),
+            "tick_sz": format_decimal_plain(spec.tick_sz),
+            "max_lev": format_decimal_plain(spec.max_lev),
+            "leverage": format_decimal_plain(leverage),
+            "equity_usdt": format_decimal_plain(equity_usdt),
+            "planned_entry": format_decimal_plain(entry_dec),
             "direction": dir_norm,
             "entry_type": entry_norm,
         }
@@ -125,12 +125,12 @@ def build_order_plan(
     if entry_contracts < spec.min_sz:
         return None, "REJECTED_MIN_SIZE", {
             "inst_id": spec.inst_id,
-            "target_notional": str(target_notional),
-            "entry_price": str(entry_price),
-            "raw_entry_contracts": str(raw_entry_contracts),
-            "entry_contracts": str(entry_contracts),
-            "min_sz": str(spec.min_sz),
-            "lot_sz": str(spec.lot_sz),
+            "target_notional": format_decimal_plain(target_notional),
+            "entry_price": format_decimal_plain(entry_price),
+            "raw_entry_contracts": format_decimal_plain(raw_entry_contracts),
+            "entry_contracts": format_decimal_plain(entry_contracts),
+            "min_sz": format_decimal_plain(spec.min_sz),
+            "lot_sz": format_decimal_plain(spec.lot_sz),
         }
 
     actual_entry_notional = entry_contracts * per_contract_notional
@@ -152,10 +152,10 @@ def build_order_plan(
         return None, "REJECTED_LADDER_UNSPLITTABLE", {
             "inst_id": spec.inst_id,
             "leg": "tp_ladder",
-            "entry_contracts": str(entry_contracts),
-            "tp_contracts": [str(tp1_sz), str(tp2_sz), str(tp3_sz)],
-            "min_sz": str(spec.min_sz),
-            "lot_sz": str(spec.lot_sz),
+            "entry_contracts": format_decimal_plain(entry_contracts),
+            "tp_contracts": [format_decimal_plain(tp1_sz), format_decimal_plain(tp2_sz), format_decimal_plain(tp3_sz)],
+            "min_sz": format_decimal_plain(spec.min_sz),
+            "lot_sz": format_decimal_plain(spec.lot_sz),
         }
 
     tp_mults = tuple(
@@ -177,7 +177,7 @@ def build_order_plan(
         else entry_price * (_ONE + dca_move_pct)
     )
     if raw_dca_price <= _ZERO:
-        return None, "REJECTED_INVALID_SPEC", {"reason": "non_positive_dca_price", "raw_dca_price": str(raw_dca_price)}
+        return None, "REJECTED_INVALID_SPEC", {"reason": "non_positive_dca_price", "raw_dca_price": format_decimal_plain(raw_dca_price)}
     dca_trigger_price = round_to_tick(raw_dca_price, spec.tick_sz)
 
     dca_target_notional = actual_entry_notional * dca_notional_pct
@@ -188,13 +188,13 @@ def build_order_plan(
         return None, "REJECTED_LADDER_UNSPLITTABLE", {
             "inst_id": spec.inst_id,
             "leg": "dca",
-            "entry_contracts": str(entry_contracts),
-            "actual_entry_notional": str(actual_entry_notional),
-            "dca_trigger_price": str(dca_trigger_price),
-            "dca_target_notional": str(dca_target_notional),
-            "dca_contracts": str(dca_contracts),
-            "min_sz": str(spec.min_sz),
-            "lot_sz": str(spec.lot_sz),
+            "entry_contracts": format_decimal_plain(entry_contracts),
+            "actual_entry_notional": format_decimal_plain(actual_entry_notional),
+            "dca_trigger_price": format_decimal_plain(dca_trigger_price),
+            "dca_target_notional": format_decimal_plain(dca_target_notional),
+            "dca_contracts": format_decimal_plain(dca_contracts),
+            "min_sz": format_decimal_plain(spec.min_sz),
+            "lot_sz": format_decimal_plain(spec.lot_sz),
         }
 
     dca_actual_notional = dca_contracts * dca_per_contract_notional
@@ -215,11 +215,11 @@ def build_order_plan(
     )
     return plan, None, {
         "inst_id": spec.inst_id,
-        "entry_contracts": str(entry_contracts),
-        "tp_contracts": [str(tp1_sz), str(tp2_sz), str(tp3_sz)],
-        "dca_contracts": str(dca_contracts),
-        "entry_notional_usdt": str(plan.entry_notional_usdt),
-        "dca_notional_usdt": str(plan.dca_notional_usdt),
+        "entry_contracts": format_decimal_plain(entry_contracts),
+        "tp_contracts": [format_decimal_plain(tp1_sz), format_decimal_plain(tp2_sz), format_decimal_plain(tp3_sz)],
+        "dca_contracts": format_decimal_plain(dca_contracts),
+        "entry_notional_usdt": format_decimal_plain(plan.entry_notional_usdt),
+        "dca_notional_usdt": format_decimal_plain(plan.dca_notional_usdt),
     }
 
 

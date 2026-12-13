@@ -17,7 +17,7 @@ from typing import Any, Awaitable, Callable, Mapping, Optional, Sequence
 
 import aiohttp
 
-from execution.models import ExecutionMode
+from execution.models import ExecutionMode, format_decimal_plain
 
 logger = logging.getLogger("IndicatorEngine.Execution.OKXPrivate")
 
@@ -343,7 +343,7 @@ class OKXPrivateClient:
     ) -> OKXApiResponse:
         payload: dict[str, Any] = {
             "instId": str(inst_id),
-            "lever": str(leverage),
+            "lever": format_decimal_plain(leverage),
             "mgnMode": str(mgn_mode),
         }
         if pos_side:
@@ -370,11 +370,11 @@ class OKXPrivateClient:
             "tdMode": str(td_mode),
             "side": str(side),
             "ordType": str(ord_type),
-            "sz": str(sz),
+            "sz": format_decimal_plain(sz),
             "clOrdId": str(cl_ord_id),
         }
         if px is not None:
-            payload["px"] = str(px)
+            payload["px"] = format_decimal_plain(px)
         if pos_side:
             payload["posSide"] = str(pos_side)
         if reduce_only:
@@ -524,14 +524,15 @@ class OKXPrivateClient:
         reduce_only: bool = True,
         pos_side: Optional[str] = None,
     ) -> OKXApiResponse:
+        sl_ord_norm = "-1" if str(sl_ord_px).strip() == "-1" else format_decimal_plain(sl_ord_px)
         payload: dict[str, Any] = {
             "instId": str(inst_id),
             "tdMode": str(td_mode),
             "side": str(side),
             "ordType": "conditional",
-            "sz": str(sz),
-            "slTriggerPx": str(sl_trigger_px),
-            "slOrdPx": str(sl_ord_px),
+            "sz": format_decimal_plain(sz),
+            "slTriggerPx": format_decimal_plain(sl_trigger_px),
+            "slOrdPx": sl_ord_norm,
             "slTriggerPxType": str(sl_trigger_px_type),
             "algoClOrdId": str(algo_cl_ord_id),
         }

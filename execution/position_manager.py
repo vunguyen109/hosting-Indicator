@@ -10,6 +10,7 @@ from execution.models import (
     ExecutionConfig,
     ExecutionIntent,
     ExecutionOrder,
+    format_decimal_plain,
     make_client_order_id,
 )
 from execution.okx_private import OKXApiResponse, OKXPrivateClient, redact_okx_secrets
@@ -81,7 +82,7 @@ def extract_order_snapshot(row: Mapping[str, Any]) -> Optional[dict[str, Any]]:
         "ord_id": ord_id_raw or None,
         "state": norm_state,
         "acc_fill_sz": acc_fill,
-        "filled_sz_str": str(acc_fill),
+        "filled_sz_str": format_decimal_plain(acc_fill),
         "avg_px": avg_px,
     }
 
@@ -97,7 +98,7 @@ def extract_algo_snapshot(row: Mapping[str, Any]) -> Optional[dict[str, Any]]:
     return {
         "algo_id": algo_id or None,
         "state": raw_state,
-        "actual_sz_str": str(actual_sz) if actual_sz is not None else None,
+        "actual_sz_str": format_decimal_plain(actual_sz) if actual_sz is not None else None,
         "actual_px_str": str(row.get("actualPx", "") or "").strip() if (actual_px is not None and actual_px > Decimal("0")) else None,
     }
 
@@ -234,7 +235,7 @@ class PositionLifecycleManager:
                     now_ts=now_ts,
                     order_updates={
                         "ord_id": None,
-                        "sz": str(order_data["sz"]),
+                        "sz": format_decimal_plain(order_data["sz"]),
                         "px": order_data.get("px"),
                         "exchange_state": "submitting",
                         "last_error_code": None,
@@ -398,6 +399,7 @@ class PositionLifecycleManager:
         """Close remaining position immediately via market reduceOnly when breakeven is breached."""
         now_ts = int(self._clock())
         close_side = "sell" if entry_order.side.lower() == "buy" else "buy"
+        em_sz_str = format_decimal_plain(pos_sz)
         em_order, created = await self._prepare_retryable_child_order(
             intent,
             "BE_SL_EMERGENCY",
@@ -408,13 +410,13 @@ class PositionLifecycleManager:
                 "ord_type": "market",
                 "td_mode": entry_order.td_mode,
                 "px": None,
-                "sz": str(pos_sz),
+                "sz": em_sz_str,
                 "exchange_state": "submitting",
             },
             now_ts=now_ts,
             allow_new_suffix_states=("canceled", "filled"),
             event_type="BE_SL_EMERGENCY_SUBMITTING",
-            details={"reason": reason, "sz": str(pos_sz)},
+            details={"reason": reason, "sz": em_sz_str},
         )
         cl_id = em_order.cl_ord_id
         self.store.merge_position_state(
@@ -423,7 +425,7 @@ class PositionLifecycleManager:
             now_ts=now_ts,
             event_type="BE_SL_EMERGENCY_TRIGGERED",
             reason_code=reason,
-            details={"cl_ord_id": cl_id, "sz": str(pos_sz)},
+            details={"cl_ord_id": cl_id, "sz": em_sz_str},
         )
         if not created:
             return em_order.exchange_state not in ("submitting", "unknown")
@@ -433,7 +435,7 @@ class PositionLifecycleManager:
             td_mode=entry_order.td_mode,
             side=close_side,
             ord_type="market",
-            sz=str(pos_sz),
+            sz=em_sz_str,
             cl_ord_id=cl_id,
             px=None,
             pos_side=entry_order.pos_side,
@@ -538,6 +540,8 @@ class PositionLifecycleManager:
             return True, ok_em, True
 
         close_side = "sell" if entry_order.side.lower() == "buy" else "buy"
+        sl_px_str = format_decimal_plain(sl_px)
+        be_sz_str = format_decimal_plain(pos_sz)
         be_row, _ = await self._prepare_retryable_child_order(
             intent,
             "BE_SL",
@@ -547,8 +551,8 @@ class PositionLifecycleManager:
                 "pos_side": entry_order.pos_side,
                 "ord_type": "conditional",
                 "td_mode": entry_order.td_mode,
-                "px": str(sl_px),
-                "sz": str(pos_sz),
+                "px": sl_px_str,
+                "sz": be_sz_str,
                 "exchange_state": "submitting",
             },
             now_ts=int(self._clock()),
@@ -559,8 +563,8 @@ class PositionLifecycleManager:
             inst_id=entry_order.inst_id,
             td_mode=entry_order.td_mode,
             side=close_side,
-            sz=str(pos_sz),
-            sl_trigger_px=str(sl_px),
+            sz=be_sz_str,
+            sl_trigger_px=sl_px_str,
             algo_cl_ord_id=algo_cl_id,
             sl_ord_px="-1",
             sl_trigger_px_type=self.config.sl_trigger_px_type,
@@ -578,11 +582,11 @@ class PositionLifecycleManager:
                 now_ts=after_sl_ts,
                 order_updates={"ord_id": algo_id, "exchange_state": "live"},
                 event_type="BE_SL_PLACED",
-                details={"algo_cl_ord_id": algo_cl_id, "algo_id": algo_id, "sl_px": str(sl_px), "sz": str(pos_sz)},
+                details={"algo_cl_ord_id": algo_cl_id, "algo_id": algo_id, "sl_px": sl_px_str, "sz": be_sz_str},
             )
             self.store.merge_position_state(
                 intent.signal_key,
-                updates={"be_sl_active": True, "be_sl_price": str(sl_px)},
+                updates={"be_sl_active": True, "be_sl_price": sl_px_str},
                 now_ts=after_sl_ts,
             )
         elif err_code in IMMEDIATE_SL_BREACH_CODES:
@@ -724,7 +728,7 @@ class PositionLifecycleManager:
         # Record the exact avgPx governing this generation (`G{tp_gen}`) for accurate BE_SL locking
         self.store.merge_position_state(
             intent.signal_key,
-            tp_gen_avg_px_entry=(str(tp_gen), str(avg_px)),
+            tp_gen_avg_px_entry=(str(tp_gen), format_decimal_plain(avg_px)),
             now_ts=int(self._clock()),
         )
 
@@ -772,6 +776,8 @@ class PositionLifecycleManager:
             if existing is not None and existing.exchange_state in ("live", "partially_filled", "filled"):
                 continue
             role = f"{prefix}_G{tp_gen}"
+            tp_px_str = format_decimal_plain(tp_px)
+            tp_sz_str = format_decimal_plain(tp_sz)
             tp_row, created_or_rearmed = await self._prepare_retryable_child_order(
                 intent,
                 role,
@@ -781,8 +787,8 @@ class PositionLifecycleManager:
                     "pos_side": entry_order.pos_side,
                     "ord_type": "limit",
                     "td_mode": entry_order.td_mode,
-                    "px": str(tp_px),
-                    "sz": str(tp_sz),
+                    "px": tp_px_str,
+                    "sz": tp_sz_str,
                     "exchange_state": "submitting",
                 },
                 now_ts=int(self._clock()),
@@ -797,9 +803,9 @@ class PositionLifecycleManager:
                 td_mode=entry_order.td_mode,
                 side=close_side,
                 ord_type="limit",
-                sz=str(tp_sz),
+                sz=tp_sz_str,
                 cl_ord_id=cl_id,
-                px=str(tp_px),
+                px=tp_px_str,
                 pos_side=entry_order.pos_side,
                 reduce_only=True,
             )
@@ -835,7 +841,7 @@ class PositionLifecycleManager:
                 now_ts=after_ts,
                 order_updates={"ord_id": ord_id, "exchange_state": "live"},
                 event_type="TP_ORDER_PLACED",
-                details={"role": role, "px": str(tp_px), "sz": str(tp_sz), "ord_id": ord_id},
+                details={"role": role, "px": tp_px_str, "sz": tp_sz_str, "ord_id": ord_id},
             )
 
         return any_updated, all_verified
@@ -924,7 +930,7 @@ class PositionLifecycleManager:
         state_updates: dict[str, Any] = {}
         entry_filled_dec = parse_non_negative_decimal(entry_order.filled_sz) or parse_non_negative_decimal(entry_order.sz) or Decimal("0")
         if "initial_entry_avg_px" not in pos_state and fallback_avg is not None and fallback_avg > Decimal("0"):
-            state_updates["initial_entry_avg_px"] = str(fallback_avg)
+            state_updates["initial_entry_avg_px"] = format_decimal_plain(fallback_avg)
         if (
             "initial_entry_notional" not in pos_state
             and spec is not None
@@ -932,9 +938,9 @@ class PositionLifecycleManager:
             and fallback_avg > Decimal("0")
             and entry_filled_dec > Decimal("0")
         ):
-            state_updates["initial_entry_notional"] = str((fallback_avg * entry_filled_dec * spec.ct_val).normalize())
+            state_updates["initial_entry_notional"] = format_decimal_plain(fallback_avg * entry_filled_dec * spec.ct_val)
         if pos_avg_px is not None and pos_avg_px > Decimal("0"):
-            state_updates["last_known_avg_px"] = str(pos_avg_px)
+            state_updates["last_known_avg_px"] = format_decimal_plain(pos_avg_px)
 
         cur_tp_gen = int(pos_state.get("tp_generation", 0))
         cur_dca_count = int(pos_state.get("dca_count", 0))
@@ -968,7 +974,7 @@ class PositionLifecycleManager:
             cur_dca_count = max(cur_dca_count, d_idx)
             prev_rec = parse_non_negative_decimal(dca_filled_map.get(o.role)) or Decimal("0")
             if d_fill > prev_rec:
-                dca_filled_map[o.role] = str(d_fill)
+                dca_filled_map[o.role] = format_decimal_plain(d_fill)
                 cur_tp_gen = max(cur_tp_gen + 1, d_idx)
                 state_updates["dca_count"] = cur_dca_count
                 state_updates["tp_generation"] = cur_tp_gen
@@ -995,9 +1001,9 @@ class PositionLifecycleManager:
             )
             state_updates["dca_locked"] = True
             if spec is not None and be_raw is not None and be_raw > Decimal("0"):
-                state_updates["be_sl_price"] = str(round_to_tick(be_raw, spec.tick_sz))
+                state_updates["be_sl_price"] = format_decimal_plain(round_to_tick(be_raw, spec.tick_sz))
             elif be_raw is not None and be_raw > Decimal("0"):
-                state_updates["be_sl_price"] = str(be_raw)
+                state_updates["be_sl_price"] = format_decimal_plain(be_raw)
             any_updated = True
 
         merged_intent = self.store.merge_position_state(
@@ -1330,7 +1336,7 @@ class PositionLifecycleManager:
                 latest_state = (self.store.get_intent_by_signal_key(intent.signal_key) or fresh_intent).position_state or {}
                 gen_avg_map = latest_state.get("tp_gen_avg_px") or {}
                 be_ref = parse_non_negative_decimal(gen_avg_map.get(str(earliest_gen))) or cur_avg
-                be_px_str = str(round_to_tick(be_ref, spec.tick_sz))
+                be_px_str = format_decimal_plain(round_to_tick(be_ref, spec.tick_sz))
                 self.store.merge_position_state(
                     intent.signal_key,
                     updates={"dca_locked": True, "be_sl_price": be_px_str},
@@ -1379,6 +1385,8 @@ class PositionLifecycleManager:
             ):
                 allow_dca_suffix = ("canceled",)
             now_ts = int(self._clock())
+            dca_sz_str = format_decimal_plain(dca_qty)
+            dca_trig_str = format_decimal_plain(exec_ref_px)
             dca_order, can_submit = await self._prepare_retryable_child_order(
                 intent,
                 dca_role,
@@ -1389,13 +1397,13 @@ class PositionLifecycleManager:
                     "ord_type": "market",
                     "td_mode": entry_order.td_mode,
                     "px": None,
-                    "sz": str(dca_qty),
+                    "sz": dca_sz_str,
                     "exchange_state": "submitting",
                 },
                 now_ts=now_ts,
                 allow_new_suffix_states=allow_dca_suffix,
                 event_type="DCA_SUBMITTING",
-                details={"dca_index": next_k, "sz": str(dca_qty), "trigger_px": str(exec_ref_px), "candle_ts": c_ts},
+                details={"dca_index": next_k, "sz": dca_sz_str, "trigger_px": dca_trig_str, "candle_ts": c_ts},
             )
             if not can_submit:
                 _finish_bar(cur_avg)
@@ -1408,7 +1416,7 @@ class PositionLifecycleManager:
                 td_mode=entry_order.td_mode,
                 side=entry_order.side,
                 ord_type="market",
-                sz=str(dca_qty),
+                sz=dca_sz_str,
                 cl_ord_id=dca_cl_id,
                 px=None,
                 pos_side=entry_order.pos_side,
@@ -1480,12 +1488,12 @@ class PositionLifecycleManager:
             }
             if refreshed_avg is not None and refreshed_avg > Decimal("0"):
                 cur_avg = refreshed_avg
-                dca_updates["last_known_avg_px"] = str(refreshed_avg)
+                dca_updates["last_known_avg_px"] = format_decimal_plain(refreshed_avg)
 
             self.store.merge_position_state(
                 intent.signal_key,
                 updates=dca_updates,
-                dca_filled_sz_entry=(dca_role, str(dca_fill_sz)),
+                dca_filled_sz_entry=(dca_role, format_decimal_plain(dca_fill_sz)),
                 remove_candle_ts=c_ts,
                 now_ts=int(self._clock()),
             )
@@ -1544,7 +1552,7 @@ class PositionLifecycleManager:
         be_ref = parse_non_negative_decimal(gen_avg_map.get(str(earliest_gen))) or avg_px or fallback_avg
         be_upd_map: dict[str, Any] = {"dca_locked": True}
         if be_ref is not None and be_ref > Decimal("0"):
-            be_upd_map["be_sl_price"] = str(round_to_tick(be_ref, spec.tick_sz))
+            be_upd_map["be_sl_price"] = format_decimal_plain(round_to_tick(be_ref, spec.tick_sz))
         self.store.merge_position_state(
             intent.signal_key,
             updates=be_upd_map,

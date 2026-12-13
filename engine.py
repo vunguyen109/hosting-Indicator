@@ -9606,6 +9606,12 @@ class DashboardServer:
                 )
             ]
 
+        exec_mgr = getattr(self._orchestrator, "execution_manager", None)
+        execution_summary = (
+            exec_mgr.get_status_summary()
+            if exec_mgr is not None
+            else {"mode": "OFF", "enabled": False}
+        )
         data = {
             "status": "online",
             "uptime_seconds": uptime_sec,
@@ -9622,6 +9628,7 @@ class DashboardServer:
             "advice": advice_payload,
             "tracker_summary": tracker_summary,
             "active_tracks": active_tracks,
+            "execution_summary": execution_summary,
         }
         for a in CONFIG.get("assets", {}):
             data[a] = {}
@@ -11789,6 +11796,7 @@ class IndicatorOrchestrator:
         advice: TradeAdvice,
         created_tr: Optional[SignalTrack],
         candle_ts: int,
+        candle_close: Optional[float] = None,
     ) -> None:
         """Queue or schedule an ExecutionManager intent strictly for live post-cutoff signals."""
         if self.execution_manager is None or not self.execution_manager.is_enabled:
@@ -11820,6 +11828,23 @@ class IndicatorOrchestrator:
             if created_tr is not None
             else int(candle_ts)
         )
+        ref_px_dec: Optional[Decimal] = None
+        if entry_type_val == "wait_pullback":
+            close_val = candle_close
+            if close_val is None:
+                buf = self._bufs.get(asset, {}).get(tf)
+                if buf is not None:
+                    for bc in reversed(list(buf._buf)):
+                        if int(getattr(bc, "ts", 0) or 0) == sig_ts:
+                            close_val = float(bc.close)
+                            break
+            if close_val is not None:
+                try:
+                    close_f = float(close_val)
+                    if math.isfinite(close_f) and close_f > 0.0:
+                        ref_px_dec = Decimal(str(close_f))
+                except (ValueError, TypeError):
+                    ref_px_dec = None
         req = SignalIntentRequest(
             asset=asset,
             timeframe=tf,
@@ -11828,6 +11853,7 @@ class IndicatorOrchestrator:
             signal_candle_ts=sig_ts,
             planned_entry=Decimal(str(planned_val)),
             pending_bar_limit=None,
+            reference_price=ref_px_dec,
         )
         if self._execution_batch_queue is not None:
             self._execution_batch_queue.append(req)
@@ -12029,6 +12055,7 @@ class IndicatorOrchestrator:
         tf: str,
         advice: TradeAdvice,
         candle_ts: int,
+        candle_close: Optional[float] = None,
     ) -> bool:
         """Single Source of Truth helper: persist track and dispatch X5-DCA advice alert if live."""
         created_tr = self.outcome_tracker.maybe_create_track(
@@ -12042,12 +12069,16 @@ class IndicatorOrchestrator:
         if int(candle_ts) > self._startup_history_cutoff_ts.get((asset, tf), 0):
             if created_tr is not None:
                 self.dispatch_advice_alert(asset, tf, advice, candle_ts, dispatch_alerts=True)
-                self._schedule_execution_intent(asset, tf, advice, created_tr, int(candle_ts))
+                self._schedule_execution_intent(
+                    asset, tf, advice, created_tr, int(candle_ts), candle_close=candle_close
+                )
             elif getattr(self.outcome_tracker, "_stream_create_reject_reason", {}).get((asset, tf)) in (
                 "portfolio_gate",
                 "concurrent_same_asset",
             ):
-                self._schedule_execution_intent(asset, tf, advice, None, int(candle_ts))
+                self._schedule_execution_intent(
+                    asset, tf, advice, None, int(candle_ts), candle_close=candle_close
+                )
         return True
 
     def dispatch_advice_alert(
@@ -12341,7 +12372,9 @@ class IndicatorOrchestrator:
                 if db_halt_set is not None:
                     db_halt_set.add(tf)
                 return False
-            if not self._create_track_and_dispatch_advice(a, tf, adv_next, candle_ts=ts_step):
+            if not self._create_track_and_dispatch_advice(
+                a, tf, adv_next, candle_ts=ts_step, candle_close=float(next_c.close)
+            ):
                 self._pending_advice_inserts[(a, tf)] = (ts_step, adv_next)
                 if halt_set is not None:
                     halt_set.add(tf)

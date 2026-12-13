@@ -718,6 +718,70 @@ class ExecutionStore:
             finally:
                 conn.close()
 
+    def get_status_summary(
+        self,
+        active_statuses: Sequence[str] = tuple(SLOT_HOLDING_STATUSES),
+    ) -> dict[str, Any]:
+        """Read-only execution summary counts and latest error intent details for dashboard exposure."""
+        self.ensure_initialized()
+        active_set = set(active_statuses)
+        status_counts: dict[str, int] = {}
+        active_slot_count = 0
+        last_error: Optional[dict[str, Any]] = None
+        err_statuses = (
+            IntentStatus.REJECTED_EXCHANGE.value,
+            IntentStatus.REJECTED_PREFLIGHT.value,
+            IntentStatus.ORDER_UNKNOWN.value,
+            IntentStatus.SHADOW_REJECTED.value,
+        )
+        placeholders = ",".join("?" for _ in err_statuses)
+        with self._lock:
+            conn = self._connect()
+            try:
+                for row in conn.execute(
+                    "SELECT status, COUNT(*) AS cnt FROM execution_intents GROUP BY status;"
+                ).fetchall():
+                    st = str(row["status"])
+                    cnt = int(row["cnt"])
+                    status_counts[st] = cnt
+                    if st in active_set:
+                        active_slot_count += cnt
+                err_row = conn.execute(
+                    f"SELECT signal_key, status, reason_code, updated_at_ts "
+                    f"FROM execution_intents WHERE status IN ({placeholders}) "
+                    f"ORDER BY updated_at_ts DESC, id DESC LIMIT 1;",
+                    err_statuses,
+                ).fetchone()
+                if err_row is not None:
+                    sig_k = str(err_row["signal_key"])
+                    dec_row = conn.execute(
+                        "SELECT details_json FROM execution_decisions "
+                        "WHERE signal_key = ? ORDER BY id DESC LIMIT 1;",
+                        (sig_k,),
+                    ).fetchone()
+                    det = _safe_json_dict(dec_row["details_json"]) if dec_row is not None else None
+                    det = det or {}
+                    ord_row = conn.execute(
+                        "SELECT last_error_code, last_error_msg FROM execution_orders "
+                        "WHERE signal_key = ? AND role = 'ENTRY' ORDER BY id DESC LIMIT 1;",
+                        (sig_k,),
+                    ).fetchone()
+                    last_error = {
+                        "signal_key": sig_k,
+                        "status": str(err_row["status"]),
+                        "reason_code": err_row["reason_code"],
+                        "updated_at_ts": int(err_row["updated_at_ts"]),
+                        "okx_code": det.get("okx_code") or det.get("err_code") or (ord_row["last_error_code"] if ord_row is not None else None),
+                        "okx_msg": det.get("okx_msg") or det.get("msg") or (ord_row["last_error_msg"] if ord_row is not None else None),
+                    }
+            finally:
+                conn.close()
+        return {
+            "active_slot_count": active_slot_count,
+            "status_counts": status_counts,
+            "last_error": last_error,
+        }
+
     def transition_intent_and_order(
         self,
         signal_key: str,

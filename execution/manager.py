@@ -10,12 +10,14 @@ from typing import Any, Callable, Mapping, Optional, Sequence
 
 from execution.models import (
     OKX_SWAP_SYMBOLS,
+    SLOT_HOLDING_STATUSES,
     ExecutionConfig,
     ExecutionIntent,
     ExecutionMode,
     IntentStatus,
     OrderPlan,
     SignalIntentRequest,
+    format_decimal_plain,
     make_client_order_id,
     make_signal_key,
     timeframe_rank,
@@ -243,6 +245,10 @@ class ExecutionManager:
         self._startup_reconciled = bool(sync_ok)
         if not sync_ok:
             logger.warning("[Execution.TESTNET] Startup exchange reconciliation incomplete; waiting for retry.")
+        else:
+            logger.info(
+                f"[Execution.TESTNET] Startup reconciliation succeeded (posMode={pos_mode}, halted_assets={sorted(self._reconcile_halted_assets)})."
+            )
         return self._startup_reconciled
 
     async def _reconcile_exchange_locked(self, summary: Optional[dict[str, Any]] = None) -> bool:
@@ -469,16 +475,17 @@ class ExecutionManager:
                 return _RECON_UNVERIFIED
             if pos_sz > Decimal("0"):
                 attributed_sz = _attribute_position_fill_sz(pos_sz, order.sz)
+                attr_sz_str = format_decimal_plain(attributed_sz)
                 self.store.transition_intent_and_order(
                     signal_key=intent.signal_key,
                     new_status=IntentStatus.FILLED.value,
                     reason_code="FILLED_BEFORE_CANCEL",
                     event_type="CANCEL_RACE_FILLED",
                     now_ts=now_ts,
-                    details={"inst_id": order.inst_id, "pos_sz": str(pos_sz), "attributed_sz": str(attributed_sz), "cancel_code": cancel_resp.s_code or cancel_resp.code},
+                    details={"inst_id": order.inst_id, "pos_sz": format_decimal_plain(pos_sz), "attributed_sz": attr_sz_str, "cancel_code": cancel_resp.s_code or cancel_resp.code},
                     order_updates={
                         "exchange_state": "filled",
-                        "filled_sz": str(attributed_sz),
+                        "filled_sz": attr_sz_str,
                         "last_error_code": None,
                         "last_error_msg": None,
                     },
@@ -616,14 +623,15 @@ class ExecutionManager:
                 return _RECON_UNVERIFIED
             if pos_sz > Decimal("0"):
                 attributed_sz = _attribute_position_fill_sz(pos_sz, order.sz)
+                attr_sz_str = format_decimal_plain(attributed_sz)
                 self.store.transition_intent_and_order(
                     signal_key=intent.signal_key,
                     new_status=IntentStatus.FILLED.value,
                     reason_code=None,
                     event_type="RECONCILE_ORDER_FILLED",
                     now_ts=now_ts,
-                    details={"via": "51603_with_position", "pos_sz": str(pos_sz), "attributed_sz": str(attributed_sz)},
-                    order_updates={"exchange_state": "filled", "filled_sz": str(attributed_sz)},
+                    details={"via": "51603_with_position", "pos_sz": format_decimal_plain(pos_sz), "attributed_sz": attr_sz_str},
+                    order_updates={"exchange_state": "filled", "filled_sz": attr_sz_str},
                     allowed_from_statuses=(IntentStatus.OPEN_ORDER.value, IntentStatus.PARTIALLY_FILLED.value),
                 )
             else:
@@ -810,7 +818,7 @@ class ExecutionManager:
             status_override: Optional[str] = None,
         ) -> ExecutionIntent:
             target_rej_status = status_override or reject_status
-            intent, _ = self.store.record_intent_with_slot_check(
+            intent, created_rej = self.store.record_intent_with_slot_check(
                 request=request,
                 proposed_status=target_rej_status,
                 reason_code=reason_code,
@@ -821,6 +829,11 @@ class ExecutionManager:
                 pending_bar_limit=effective_bar_limit,
                 reject_status=target_rej_status,
             )
+            if created_rej:
+                logger.warning(
+                    f"[Execution.{self.config.mode.value}] {intent.status} [{signal_key}] "
+                    f"reason={reason_code} details={self._safe_error_msg(details)}"
+                )
             return intent
 
         # Fail-closed when LIVE or INVALID mode is configured in Phase 2
@@ -872,7 +885,27 @@ class ExecutionManager:
             return _reject("REJECTED_INVALID_SPEC", {"reason": "invalid_planned_entry", "planned_entry": str(request.planned_entry)})
 
         if not planned_dec.is_finite() or planned_dec <= Decimal("0"):
-            return _reject("REJECTED_INVALID_SPEC", {"reason": "non_positive_planned_entry", "planned_entry": str(planned_dec)})
+            return _reject("REJECTED_INVALID_SPEC", {"reason": "non_positive_planned_entry", "planned_entry": format_decimal_plain(planned_dec)})
+
+        basis_ref_dec = planned_dec
+        if request.reference_price is not None:
+            try:
+                ref_dec = (
+                    request.reference_price
+                    if isinstance(request.reference_price, Decimal)
+                    else Decimal(str(request.reference_price))
+                )
+            except (InvalidOperation, ValueError, TypeError):
+                return _reject(
+                    "REJECTED_INVALID_SPEC",
+                    {"reason": "invalid_reference_price", "reference_price": str(request.reference_price)},
+                )
+            if not ref_dec.is_finite() or ref_dec <= Decimal("0"):
+                return _reject(
+                    "REJECTED_INVALID_SPEC",
+                    {"reason": "non_positive_reference_price", "reference_price": format_decimal_plain(ref_dec)},
+                )
+            basis_ref_dec = ref_dec
 
         if self.okx_client is None:
             return _reject("REJECTED_MARKET_DATA_UNAVAILABLE", {"reason": "missing_okx_client"})
@@ -917,20 +950,37 @@ class ExecutionManager:
         if okx_mid <= Decimal("0"):
             return _reject("REJECTED_MARKET_DATA_UNAVAILABLE", {"reason": "non_positive_okx_mid"}, decision_ts=decision_now_ts)
 
-        basis_pct = abs(planned_dec - okx_mid) / okx_mid
+        basis_pct = abs(basis_ref_dec - okx_mid) / okx_mid
         if basis_pct > self.config.max_basis_pct:
             return _reject(
                 "REJECTED_BASIS_EXCEEDED",
                 {
-                    "signal_price": str(planned_dec),
-                    "okx_mid": str(okx_mid),
-                    "bid": str(ticker.bid),
-                    "ask": str(ticker.ask),
-                    "basis_pct": str(basis_pct),
-                    "max_basis_pct": str(self.config.max_basis_pct),
+                    "signal_price": format_decimal_plain(planned_dec),
+                    "basis_ref_price": format_decimal_plain(basis_ref_dec),
+                    "okx_mid": format_decimal_plain(okx_mid),
+                    "bid": format_decimal_plain(ticker.bid),
+                    "ask": format_decimal_plain(ticker.ask),
+                    "basis_pct": format_decimal_plain(basis_pct),
+                    "max_basis_pct": format_decimal_plain(self.config.max_basis_pct),
                 },
                 decision_ts=decision_now_ts,
             )
+
+        entry_norm = str(request.entry_type).strip().lower()
+        if entry_norm == "wait_pullback" and request.reference_price is not None:
+            pullback_pct = abs(planned_dec - okx_mid) / okx_mid
+            if pullback_pct > self.config.max_pullback_pct:
+                return _reject(
+                    "REJECTED_PULLBACK_OUT_OF_RANGE",
+                    {
+                        "signal_price": format_decimal_plain(planned_dec),
+                        "basis_ref_price": format_decimal_plain(basis_ref_dec),
+                        "okx_mid": format_decimal_plain(okx_mid),
+                        "pullback_pct": format_decimal_plain(pullback_pct),
+                        "max_pullback_pct": format_decimal_plain(self.config.max_pullback_pct),
+                    },
+                    decision_ts=decision_now_ts,
+                )
 
         plan, size_err, size_details = build_order_plan(
             spec=spec,
@@ -950,12 +1000,12 @@ class ExecutionManager:
 
         decision_details = {
             **size_details,
-            "signal_price": str(planned_dec),
-            "okx_mid": str(okx_mid),
-            "basis_pct": str(basis_pct),
+            "signal_price": format_decimal_plain(planned_dec),
+            "basis_ref_price": format_decimal_plain(basis_ref_dec),
+            "okx_mid": format_decimal_plain(okx_mid),
+            "basis_pct": format_decimal_plain(basis_pct),
         }
 
-        entry_norm = str(request.entry_type).strip().lower()
         if self.config.mode == ExecutionMode.SHADOW:
             proposed_status = (
                 IntentStatus.SHADOW_PENDING.value
@@ -998,7 +1048,7 @@ class ExecutionManager:
         assert self.store is not None and self.private_client is not None
         signal_key = request.signal_key
         pos_side = _resolve_pos_side(self._pos_mode, request.direction)
-        lev_str = str(plan.leverage)
+        lev_str = format_decimal_plain(plan.leverage)
         lev_key = (plan.inst_id, pos_side, lev_str)
 
         if lev_key not in self._configured_leverage:
@@ -1029,12 +1079,17 @@ class ExecutionManager:
                     pending_bar_limit=effective_bar_limit,
                     reject_status=IntentStatus.REJECTED_PREFLIGHT.value,
                 )
+                logger.error(
+                    f"[Execution.TESTNET] {intent.status} [{signal_key}] "
+                    f"reason=REJECTED_SET_LEVERAGE_FAILED inst={plan.inst_id} code={err_code} msg={safe_lev_msg}"
+                )
                 return intent
             self._configured_leverage.add(lev_key)
 
         post_lev_float = float(self._clock())
         post_lev_ts = int(post_lev_float)
         if (post_lev_float - float(candle_close_ts)) > float(self.config.stale_sec):
+            age_sec_val = round(post_lev_float - float(candle_close_ts), 3)
             intent, _ = self.store.record_intent_with_slot_check(
                 request=request,
                 proposed_status=IntentStatus.REJECTED_PREFLIGHT.value,
@@ -1044,7 +1099,7 @@ class ExecutionManager:
                     "signal_candle_ts": int(request.signal_candle_ts),
                     "candle_close_ts": candle_close_ts,
                     "now_ts": post_lev_ts,
-                    "age_sec": round(post_lev_float - float(candle_close_ts), 3),
+                    "age_sec": age_sec_val,
                     "stale_sec": self.config.stale_sec,
                 },
                 max_active_positions=self.config.max_active_positions,
@@ -1052,12 +1107,16 @@ class ExecutionManager:
                 pending_bar_limit=effective_bar_limit,
                 reject_status=IntentStatus.REJECTED_PREFLIGHT.value,
             )
+            logger.warning(
+                f"[Execution.TESTNET] {intent.status} [{signal_key}] "
+                f"reason=REJECTED_STALE_SIGNAL age_sec={age_sec_val} stale_sec={self.config.stale_sec}"
+            )
             return intent
 
         side = "buy" if str(request.direction).strip().upper() == "BUY" else "sell"
         ord_type = "limit" if entry_norm == "wait_pullback" else "market"
-        px_str = str(plan.entry_price) if ord_type == "limit" else None
-        sz_str = str(plan.entry_contracts)
+        px_str = format_decimal_plain(plan.entry_price) if ord_type == "limit" else None
+        sz_str = format_decimal_plain(plan.entry_contracts)
         cl_ord_id = make_client_order_id(signal_key, role="ENTRY")
 
         # [R3/Invariant 4] Commit-Before-Submit atomically with slot lock
@@ -1085,6 +1144,10 @@ class ExecutionManager:
             },
         )
         if not created_new or intent.status != IntentStatus.SUBMITTING.value:
+            if created_new:
+                logger.warning(
+                    f"[Execution.TESTNET] {intent.status} [{signal_key}] reason={intent.reason_code or 'SLOT_REJECTED'}"
+                )
             return intent
 
         place_resp = await self.private_client.place_order(
@@ -1102,6 +1165,10 @@ class ExecutionManager:
         if _is_ambiguous_place_error(place_resp):
             err_code = place_resp.s_code or place_resp.code or "TRANSPORT"
             safe_msg = self._safe_error_msg(place_resp.s_msg or place_resp.msg)
+            logger.warning(
+                f"[Execution.TESTNET] ORDER_UNKNOWN [{signal_key}] inst={plan.inst_id} "
+                f"cl_ord_id={cl_ord_id} code={err_code} msg={safe_msg}"
+            )
             updated = self.store.transition_intent_and_order(
                 signal_key=signal_key,
                 new_status=IntentStatus.ORDER_UNKNOWN.value,
@@ -1120,6 +1187,10 @@ class ExecutionManager:
         if not place_resp.ok:
             raw_code = place_resp.s_code or place_resp.code or "REJECTED"
             safe_msg = self._safe_error_msg(place_resp.s_msg or place_resp.msg)
+            logger.error(
+                f"[Execution.TESTNET] REJECTED_EXCHANGE [{signal_key}] inst={plan.inst_id} "
+                f"side={side} ord_type={ord_type} sz={sz_str} px={px_str} code={raw_code} msg={safe_msg}"
+            )
             updated = self.store.transition_intent_and_order(
                 signal_key=signal_key,
                 new_status=IntentStatus.REJECTED_EXCHANGE.value,
@@ -1148,6 +1219,10 @@ class ExecutionManager:
                 details={"cl_ord_id": cl_ord_id, "ord_id": ord_id_val, "px": px_str, "sz": sz_str},
                 order_updates={"ord_id": ord_id_val, "exchange_state": "live"},
             )
+            logger.info(
+                f"[Execution.TESTNET] ORDER_PLACED_LIMIT [{signal_key}] inst={plan.inst_id} "
+                f"side={side} px={px_str} sz={sz_str} ord_id={ord_id_val}"
+            )
             return updated or intent
 
         # Market entry (`now`): immediately verify actual fill state via get_order
@@ -1161,6 +1236,10 @@ class ExecutionManager:
         if _is_timeout_or_transport(q_resp) or not q_resp.ok or snap is None:
             err_code = q_resp.s_code or q_resp.code or "QUERY_ERROR"
             safe_q_msg = self._safe_error_msg(q_resp.s_msg or q_resp.msg)
+            logger.warning(
+                f"[Execution.TESTNET] ORDER_QUERY_UNKNOWN [{signal_key}] inst={plan.inst_id} "
+                f"cl_ord_id={cl_ord_id} ord_id={ord_id_val} code={err_code} msg={safe_q_msg}"
+            )
             updated = self.store.transition_intent_and_order(
                 signal_key=signal_key,
                 new_status=IntentStatus.ORDER_UNKNOWN.value,
@@ -1216,6 +1295,16 @@ class ExecutionManager:
             details={"cl_ord_id": cl_ord_id, "ord_id": order_patch["ord_id"], "filled_sz": snap["filled_sz_str"], "avg_px": snap["avg_px"]},
             order_updates=order_patch,
         )
+        if new_st == IntentStatus.REJECTED_EXCHANGE.value:
+            logger.error(
+                f"[Execution.TESTNET] {ev_type} [{signal_key}] inst={plan.inst_id} "
+                f"reason={r_code} ord_id={order_patch['ord_id']} state={state}"
+            )
+        else:
+            logger.info(
+                f"[Execution.TESTNET] {ev_type} [{signal_key}] inst={plan.inst_id} "
+                f"side={side} state={state} filled_sz={snap['filled_sz_str']} avg_px={snap['avg_px']} ord_id={order_patch['ord_id']}"
+            )
         if (
             updated is not None
             and updated.status == IntentStatus.FILLED.value
@@ -1313,3 +1402,30 @@ class ExecutionManager:
 
     def build_signal_key(self, asset: str, timeframe: str, signal_candle_ts: int, direction: str) -> str:
         return make_signal_key(asset, timeframe, signal_candle_ts, direction)
+
+    def get_status_summary(self) -> dict[str, Any]:
+        """Read-only execution health/error summary for Web UI snapshot exposure."""
+        if not self.is_enabled or self.store is None:
+            return {"mode": self.config.mode.value, "enabled": False}
+        summary: dict[str, Any] = {
+            "mode": self.config.mode.value,
+            "enabled": True,
+            "kill_switch": bool(self.config.kill_switch),
+            "startup_reconciled": bool(self._startup_reconciled),
+            "pos_mode": self._pos_mode,
+            "halted_assets": sorted(self._reconcile_halted_assets),
+            "active_slot_count": 0,
+            "status_counts": {},
+            "last_error": None,
+        }
+        try:
+            store_summary = self.store.get_status_summary(active_statuses=tuple(SLOT_HOLDING_STATUSES))
+            last_err = store_summary.get("last_error")
+            if isinstance(last_err, dict) and last_err.get("okx_msg"):
+                last_err = {**last_err, "okx_msg": self._safe_error_msg(last_err.get("okx_msg"))}
+            summary["active_slot_count"] = int(store_summary.get("active_slot_count", 0))
+            summary["status_counts"] = dict(store_summary.get("status_counts") or {})
+            summary["last_error"] = last_err
+        except Exception as exc:
+            logger.warning(f"[Execution.{self.config.mode.value}] Failed to read status summary: {self._safe_error_msg(exc)}")
+        return summary
