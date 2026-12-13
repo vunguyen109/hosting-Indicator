@@ -17,7 +17,8 @@ from typing import Any, Awaitable, Callable, Mapping, Optional, Sequence
 
 import aiohttp
 
-from execution.models import ExecutionMode, format_decimal_plain
+from execution.models import ExecutionMode
+from execution.sizing import format_decimal_plain
 
 logger = logging.getLogger("IndicatorEngine.Execution.OKXPrivate")
 

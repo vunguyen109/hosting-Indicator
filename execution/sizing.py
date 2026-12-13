@@ -5,10 +5,30 @@ from __future__ import annotations
 from decimal import Decimal, InvalidOperation, ROUND_DOWN, ROUND_HALF_UP
 from typing import Any, Optional, Sequence
 
-from execution.models import InstrumentSpec, OrderPlan, format_decimal_plain
+from execution.models import InstrumentSpec, OrderPlan
 
 _ONE = Decimal("1")
 _ZERO = Decimal("0")
+
+
+def format_decimal_plain(val: Any) -> str:
+    """Format numeric/Decimal values in plain fixed-point notation without scientific exponents."""
+    if val is None or isinstance(val, bool):
+        return ""
+    try:
+        dec = val if isinstance(val, Decimal) else Decimal(str(val).strip())
+    except (InvalidOperation, ValueError, TypeError):
+        return str(val).strip()
+    if not dec.is_finite():
+        return str(dec)
+    if dec == _ZERO:
+        return "0"
+    s = format(dec, "f")
+    if "." in s:
+        s = s.rstrip("0").rstrip(".")
+    if not s or s == "-0":
+        return "0"
+    return s
 
 
 def floor_to_step(value: Decimal, step: Decimal) -> Decimal:

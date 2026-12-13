@@ -1119,7 +1119,7 @@ class TestExecutionPhase1(unittest.IsolatedAsyncioTestCase):
             engine.Candle(ts=sig_ts + 14400 * 3, open=eth_px, high=eth_px * 1.003, low=eth_px * 0.998, close=eth_px, volume=100.0),
             engine.Candle(ts=sig_ts + 14400 * 4, open=eth_px, high=eth_px * 1.003, low=eth_px * 0.998, close=eth_px, volume=100.0),
             engine.Candle(ts=sig_ts + 14400 * 5, open=eth_px, high=eth_px * 1.003, low=eth_px * 0.998, close=eth_px, volume=100.0),
-            engine.Candle(ts=sig_ts + 14400 * 6, open=eth_px, high=eth_px * 1.030, low=eth_px * 1.000, close=eth_px * 1.025, volume=100.0),
+            engine.Candle(ts=sig_ts + 14400 * 6, open=eth_px, high=eth_px * 1.030, low=eth_px * 1.000, close=eth_px * 1.010, volume=100.0),
         ]
         bar6_ts = sig_ts + 14400 * 6
         self.clock.now = float(bar6_ts + 100)

@@ -34,7 +34,7 @@ import urllib.parse
 import uuid
 from collections import deque
 from dataclasses import dataclass, field
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from logging.handlers import RotatingFileHandler
 from typing import Any, Optional
 
@@ -7975,6 +7975,13 @@ HTML_DASHBOARD = r"""<!DOCTYPE html>
       <div class="perf-disclaimer">
         ⚠️ <strong>Lưu ý quan trọng:</strong> Đây là kết quả theo dõi giả lập dựa trên nến OHLC đã đóng. Chưa bao gồm spread, phí giao dịch, funding, swap và trượt giá thực tế. Không phải cam kết lợi nhuận hoặc lời khuyên đầu tư.
       </div>
+      <div id="executionSummaryBar" class="perf-disclaimer" style="display:none;margin-top:8px;border-color:rgba(56,189,248,0.3);background:rgba(56,189,248,0.06);">
+        <strong>⚙️ Execution Gateway:</strong>
+        <span id="execSumMode">--</span> ·
+        <span id="execSumSlots">Slots: --</span> ·
+        <span id="execSumCounts">Intents: --</span>
+        <div id="execSumErr" style="margin-top:4px;color:var(--red);display:none;"></div>
+      </div>
 
       <!-- Filters -->
       <div class="perf-filter-bar">
@@ -8524,6 +8531,9 @@ HTML_DASHBOARD = r"""<!DOCTYPE html>
         renderAdviceCard(data, currentAsset, currentTimeframe);
         if (data.tracker_summary) {
           renderAccountWalletSummary(data.tracker_summary);
+        }
+        if (data.execution_summary) {
+          renderExecutionSummary(data.execution_summary);
         }
 
         // 3. Dịch Signals Feed sang câu chuyện có ngữ cảnh
@@ -9168,6 +9178,64 @@ HTML_DASHBOARD = r"""<!DOCTYPE html>
       }
       if (peSub && m.pending_expired_count != null) {
         peSub.textContent = `Pending Expired: ${Number(m.pending_expired_count)}`;
+      }
+    }
+
+    function renderExecutionSummary(es) {
+      const bar = document.getElementById('executionSummaryBar');
+      if (!bar || !es) return;
+      const modeEl = document.getElementById('execSumMode');
+      const slotsEl = document.getElementById('execSumSlots');
+      const countsEl = document.getElementById('execSumCounts');
+      const errEl = document.getElementById('execSumErr');
+      bar.style.display = 'block';
+      if (modeEl) {
+        const modeTxt = String(es.mode || 'OFF');
+        const reconTxt = es.enabled && modeTxt === 'TESTNET'
+          ? (es.startup_reconciled ? 'Reconciled' : 'Chưa Reconcile')
+          : (es.enabled ? 'Active' : 'Disabled');
+        const ksTxt = es.kill_switch ? ' · KILL_SWITCH ON' : '';
+        modeEl.textContent = `${modeTxt} (${reconTxt}${ksTxt})`;
+      }
+      if (!es.enabled) {
+        if (slotsEl) slotsEl.textContent = 'Slots: Tắt';
+        if (countsEl) countsEl.textContent = '';
+        if (errEl) { errEl.style.display = 'none'; errEl.textContent = ''; }
+        return;
+      }
+      if (es.summary_available === false) {
+        if (slotsEl) slotsEl.textContent = 'Tạm thời chưa đọc được dữ liệu DB';
+        if (countsEl) countsEl.textContent = '';
+        if (errEl) {
+          errEl.style.display = 'block';
+          errEl.textContent = es.summary_error ? `Lỗi đọc trạng thái: ${String(es.summary_error)}` : 'Lỗi đọc trạng thái DB';
+        }
+        return;
+      }
+      if (slotsEl) {
+        slotsEl.textContent = `Slots active: ${es.active_slot_count ?? 0}`;
+      }
+      if (countsEl) {
+        const sc = es.status_counts || {};
+        const pairs = Object.keys(sc).sort().map(k => `${k}: ${sc[k]}`);
+        countsEl.textContent = pairs.length > 0 ? `Intents: ${pairs.join(', ')}` : 'Intents: 0';
+      }
+      if (errEl) {
+        if (es.last_error) {
+          const le = es.last_error;
+          const parts = [
+            le.signal_key || '',
+            le.status || '',
+            le.reason_code || '',
+            le.okx_code ? `OKX ${le.okx_code}` : '',
+            le.okx_msg || ''
+          ].filter(Boolean);
+          errEl.style.display = 'block';
+          errEl.textContent = `Lỗi gần nhất: ${parts.join(' | ')}`;
+        } else {
+          errEl.style.display = 'none';
+          errEl.textContent = '';
+        }
       }
     }
 
@@ -11828,23 +11896,20 @@ class IndicatorOrchestrator:
             if created_tr is not None
             else int(candle_ts)
         )
+        close_val = candle_close
+        if close_val is None:
+            buf = self._bufs.get(asset, {}).get(tf)
+            if buf is not None:
+                for bc in reversed(list(buf._buf)):
+                    if int(getattr(bc, "ts", 0) or 0) == sig_ts:
+                        close_val = bc.close
+                        break
         ref_px_dec: Optional[Decimal] = None
-        if entry_type_val == "wait_pullback":
-            close_val = candle_close
-            if close_val is None:
-                buf = self._bufs.get(asset, {}).get(tf)
-                if buf is not None:
-                    for bc in reversed(list(buf._buf)):
-                        if int(getattr(bc, "ts", 0) or 0) == sig_ts:
-                            close_val = float(bc.close)
-                            break
-            if close_val is not None:
-                try:
-                    close_f = float(close_val)
-                    if math.isfinite(close_f) and close_f > 0.0:
-                        ref_px_dec = Decimal(str(close_f))
-                except (ValueError, TypeError):
-                    ref_px_dec = None
+        if close_val is not None:
+            try:
+                ref_px_dec = Decimal(str(close_val))
+            except (InvalidOperation, ValueError, TypeError):
+                ref_px_dec = Decimal("NaN")
         req = SignalIntentRequest(
             asset=asset,
             timeframe=tf,

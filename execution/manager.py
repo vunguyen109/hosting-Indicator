@@ -17,7 +17,6 @@ from execution.models import (
     IntentStatus,
     OrderPlan,
     SignalIntentRequest,
-    format_decimal_plain,
     make_client_order_id,
     make_signal_key,
     timeframe_rank,
@@ -39,7 +38,7 @@ from execution.position_manager import (
     parse_finite_decimal as _parse_finite_decimal,
     parse_non_negative_decimal as _parse_non_negative_decimal,
 )
-from execution.sizing import build_order_plan
+from execution.sizing import build_order_plan, format_decimal_plain
 from execution.store import ExecutionStore
 
 logger = logging.getLogger("IndicatorEngine.Execution.Manager")
@@ -1012,7 +1011,7 @@ class ExecutionManager:
                 if entry_norm == "wait_pullback"
                 else IntentStatus.SHADOW_APPROVED.value
             )
-            intent, _ = self.store.record_intent_with_slot_check(
+            intent, created_new = self.store.record_intent_with_slot_check(
                 request=request,
                 proposed_status=proposed_status,
                 reason_code=None,
@@ -1023,6 +1022,11 @@ class ExecutionManager:
                 pending_bar_limit=effective_bar_limit,
                 reject_status=IntentStatus.SHADOW_REJECTED.value,
             )
+            if created_new and intent.status == IntentStatus.SHADOW_REJECTED.value:
+                logger.warning(
+                    f"[Execution.SHADOW] {intent.status} [{signal_key}] "
+                    f"reason={intent.reason_code or 'SLOT_REJECTED'}"
+                )
             return intent
 
         return await self._submit_testnet_entry_locked(
@@ -1221,7 +1225,7 @@ class ExecutionManager:
             )
             logger.info(
                 f"[Execution.TESTNET] ORDER_PLACED_LIMIT [{signal_key}] inst={plan.inst_id} "
-                f"side={side} px={px_str} sz={sz_str} ord_id={ord_id_val}"
+                f"side={side} ord_type={ord_type} px={px_str} sz={sz_str} ord_id={ord_id_val} state=live"
             )
             return updated or intent
 
@@ -1298,12 +1302,15 @@ class ExecutionManager:
         if new_st == IntentStatus.REJECTED_EXCHANGE.value:
             logger.error(
                 f"[Execution.TESTNET] {ev_type} [{signal_key}] inst={plan.inst_id} "
+                f"side={side} ord_type={ord_type} sz={sz_str} px={px_str} "
                 f"reason={r_code} ord_id={order_patch['ord_id']} state={state}"
             )
         else:
             logger.info(
                 f"[Execution.TESTNET] {ev_type} [{signal_key}] inst={plan.inst_id} "
-                f"side={side} state={state} filled_sz={snap['filled_sz_str']} avg_px={snap['avg_px']} ord_id={order_patch['ord_id']}"
+                f"side={side} ord_type={ord_type} sz={sz_str} px={px_str} "
+                f"filled_sz={snap['filled_sz_str']} avg_px={snap['avg_px']} "
+                f"ord_id={order_patch['ord_id']} state={state}"
             )
         if (
             updated is not None
@@ -1414,6 +1421,8 @@ class ExecutionManager:
             "startup_reconciled": bool(self._startup_reconciled),
             "pos_mode": self._pos_mode,
             "halted_assets": sorted(self._reconcile_halted_assets),
+            "summary_available": True,
+            "summary_error": None,
             "active_slot_count": 0,
             "status_counts": {},
             "last_error": None,
@@ -1427,5 +1436,11 @@ class ExecutionManager:
             summary["status_counts"] = dict(store_summary.get("status_counts") or {})
             summary["last_error"] = last_err
         except Exception as exc:
-            logger.warning(f"[Execution.{self.config.mode.value}] Failed to read status summary: {self._safe_error_msg(exc)}")
+            err_text = self._safe_error_msg(exc)
+            logger.warning(f"[Execution.{self.config.mode.value}] Failed to read status summary: {err_text}")
+            summary["summary_available"] = False
+            summary["summary_error"] = err_text
+            summary["active_slot_count"] = None
+            summary["status_counts"] = None
+            summary["last_error"] = None
         return summary

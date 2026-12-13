@@ -10,12 +10,17 @@ from execution.models import (
     ExecutionConfig,
     ExecutionIntent,
     ExecutionOrder,
-    format_decimal_plain,
     make_client_order_id,
 )
 from execution.okx_private import OKXApiResponse, OKXPrivateClient, redact_okx_secrets
 from execution.okx_specs import OKXPublicClient
-from execution.sizing import build_tp_ladder_for_position, compute_dca_order_qty, floor_to_step, round_to_tick
+from execution.sizing import (
+    build_tp_ladder_for_position,
+    compute_dca_order_qty,
+    floor_to_step,
+    format_decimal_plain,
+    round_to_tick,
+)
 from execution.store import ExecutionStore
 
 logger = logging.getLogger("IndicatorEngine.Execution.Position")
@@ -76,7 +81,7 @@ def extract_order_snapshot(row: Mapping[str, Any]) -> Optional[dict[str, Any]]:
     if acc_fill is None:
         return None
     avg_dec = parse_non_negative_decimal(row.get("avgPx"))
-    avg_px = str(row.get("avgPx", "") or "").strip() if (avg_dec is not None and avg_dec > Decimal("0")) else None
+    avg_px = format_decimal_plain(avg_dec) if (avg_dec is not None and avg_dec > Decimal("0")) else None
     ord_id_raw = str(row.get("ordId", "") or "").strip()
     return {
         "ord_id": ord_id_raw or None,
@@ -99,7 +104,7 @@ def extract_algo_snapshot(row: Mapping[str, Any]) -> Optional[dict[str, Any]]:
         "algo_id": algo_id or None,
         "state": raw_state,
         "actual_sz_str": format_decimal_plain(actual_sz) if actual_sz is not None else None,
-        "actual_px_str": str(row.get("actualPx", "") or "").strip() if (actual_px is not None and actual_px > Decimal("0")) else None,
+        "actual_px_str": format_decimal_plain(actual_px) if (actual_px is not None and actual_px > Decimal("0")) else None,
     }
 
 
@@ -1302,7 +1307,7 @@ class PositionLifecycleManager:
                     remove_candle_ts=c_ts,
                     now_ts=int(self._clock()),
                     event_type="DCA_REJECTED_INSUFFICIENT_FUNDS",
-                    details={"avail_usdt": str(avail_usdt), "required_usdt": str(req_margin)},
+                    details={"avail_usdt": format_decimal_plain(avail_usdt), "required_usdt": format_decimal_plain(req_margin)},
                 )
                 any_updated = True
                 continue

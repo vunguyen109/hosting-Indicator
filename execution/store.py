@@ -732,7 +732,6 @@ class ExecutionStore:
             IntentStatus.REJECTED_EXCHANGE.value,
             IntentStatus.REJECTED_PREFLIGHT.value,
             IntentStatus.ORDER_UNKNOWN.value,
-            IntentStatus.SHADOW_REJECTED.value,
         )
         placeholders = ",".join("?" for _ in err_statuses)
         with self._lock:

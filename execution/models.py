@@ -146,26 +146,6 @@ def _parse_assets(val: Any, default: tuple[str, ...]) -> tuple[str, ...]:
     return default
 
 
-def format_decimal_plain(val: Any) -> str:
-    """Format numeric/Decimal values in plain fixed-point notation without scientific exponents."""
-    if val is None or isinstance(val, bool):
-        return ""
-    try:
-        dec = val if isinstance(val, Decimal) else Decimal(str(val).strip())
-    except (InvalidOperation, ValueError, TypeError):
-        return str(val).strip()
-    if not dec.is_finite():
-        return str(dec)
-    if dec == Decimal("0"):
-        return "0"
-    s = format(dec, "f")
-    if "." in s:
-        s = s.rstrip("0").rstrip(".")
-    if not s or s == "-0":
-        return "0"
-    return s
-
-
 @dataclass(frozen=True)
 class ExecutionConfig:
     mode: ExecutionMode = ExecutionMode.OFF
@@ -173,7 +153,6 @@ class ExecutionConfig:
     db_path: str = ""
     equity_usdt: Decimal = Decimal("100.0")
     max_basis_pct: Decimal = Decimal("0.015")
-    max_pullback_pct: Decimal = Decimal("0.15")
     stale_sec: int = 900
     reconcile_sec: int = 30
     okx_base_url: str = "https://www.okx.com"
@@ -189,6 +168,7 @@ class ExecutionConfig:
     tp_tiers: tuple[Decimal, ...] = (Decimal("0.010"), Decimal("0.015"), Decimal("0.020"))
     tp_pcts: tuple[Decimal, ...] = (Decimal("0.40"), Decimal("0.35"), Decimal("0.25"))
     pending_expiry_candles: dict[str, int] = field(default_factory=lambda: {"1h": 5, "4h": 5})
+    max_pullback_pct: Decimal = Decimal("0.15")
 
     @classmethod
     def from_config_and_env(
@@ -345,6 +325,8 @@ class OrderPlan:
     leverage: Decimal
 
     def to_json_dict(self) -> dict[str, Any]:
+        from execution.sizing import format_decimal_plain
+
         return {
             "inst_id": self.inst_id,
             "direction": self.direction,
