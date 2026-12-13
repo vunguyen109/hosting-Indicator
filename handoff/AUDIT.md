@@ -4,7 +4,7 @@ MODE: DISCOVERY
 
 ## Tóm tắt
 
-Đã rà soát toàn bộ 10 file trong diff `9aedd94..ea3d84e` và đối chiếu với `TASK.md`, `REPORT.md`. Cả 317 test đều đạt. Các payload đặt lệnh đã dùng số thập phân phẳng và snapshot đã có `execution_summary`. Tuy nhiên, engine vẫn có thể duyệt tín hiệu khi giá đóng nến nguồn đáng lẽ phải khiến nó bị từ chối. Các mục Major dưới đây còn chặn Definition of Done.
+Đã đối chiếu toàn bộ 14 file trong `git diff 9aedd94..HEAD` tại `1bd6a9e` với `handoff/TASK.md` và `handoff/REPORT.md`. Cả 317 test đều đạt. Các ca XAU, XAG, WTI và BTC đã kiểm tra định dạng thập phân phẳng. Luồng TESTNET giả lập cũng gửi được lệnh limit khi giá đóng nến khớp sàn và điểm chờ cách khoảng 3%. Còn bốn mục Major ở trần pullback và thông tin trạng thái vận hành.
 
 ## Blocker (bắt buộc sửa)
 
@@ -12,27 +12,17 @@ Không phát hiện Blocker.
 
 ## Major
 
-1. [engine.py:11832] [engine.py:11844] [R3] Engine chỉ truyền giá đóng nến cho `wait_pullback`, đồng thời biến giá đã có nhưng bằng 0 hoặc không hữu hạn thành `None`. Kiểm tra với `planned_entry = okx_mid = 3730` cho thấy tín hiệu `now` có close `4000` vẫn thành `SHADOW_APPROVED` dù basis vượt 1,5%. Tín hiệu `wait_pullback` có close `0` thành `SHADOW_PENDING` thay vì `REJECTED_INVALID_SPEC`. Truyền close cho cả hai loại lệnh, kể cả khi lấy từ buffer. Chỉ dùng `None` khi thực sự thiếu nến hoặc giá. Cho manager kiểm tra tính hợp lệ trước khi tính basis.
+1. [execution/models.py:211] [R3] Trần pullback cấu hình bằng `0` bị đổi thành `0.15`. Đã kiểm tra riêng cả `cfg["execution_max_pullback_pct"]` và biến môi trường `EXECUTION_MAX_PULLBACK_PCT`. Với giá đóng nến và giá giữa sàn đều là `100`, điểm chờ `97` vẫn nhận `SHADOW_PENDING` ở cả hai cách cấu hình. Theo điều kiện `pullback_pct > max_pullback_pct` của R3, chênh lệch 3% phải bị từ chối khi trần là 0%. Giữ nguyên giá trị 0 được cấu hình và bổ sung test cho cả điểm chờ đúng giá giữa sàn và điểm chờ lệch giá.
 
-2. [execution/position_manager.py:79] [execution/position_manager.py:102] [execution/position_manager.py:1305] [R1] Hai hàm đọc snapshot đã parse `avgPx` và `actualPx` nhưng lại trả chuỗi gốc. Cả hai đều trả `4.66E+4` trong kiểm tra trực tiếp. Các nhánh ghi tại [execution/manager.py:1295] và [execution/position_manager.py:357] dùng chính các giá trị đó cho quyết định hoặc lệnh trong SQLite. Sự kiện DCA thiếu tiền cũng dùng `str()` cho số dư và margin. Dùng `format_decimal_plain()` cho giá đã parse và hai số tiền trước khi ghi.
+2. [execution/store.py:751] [R2] Khi hai quyết định xảy ra trong cùng một giây, `last_error` ưu tiên ID **tạo intent** lớn hơn. Trong phép thử SQLite, BTC ở trạng thái `ORDER_UNKNOWN` từ trước. ETH bị từ chối preflight, sau đó BTC nhận lỗi OKX `51603` khi đối soát trong cùng giây. Snapshot vẫn báo lỗi ETH dù quyết định mới nhất là `ORDER_NOT_FOUND_ON_EXCHANGE` của BTC. Khi `updated_at_ts` bằng nhau, dùng ID của bản ghi quyết định đưa intent vào trạng thái lỗi hiện tại để xác định thứ tự. Giữ bộ lọc ba trạng thái mà R2 quy định và thêm test cho trình tự này.
 
-3. [execution/models.py:176] [REGRESSION] Việc chèn `max_pullback_pct` trước `stale_sec` đổi nghĩa các tham số vị trí của `ExecutionConfig`. Với lời gọi cũ truyền `60` ở vị trí thứ sáu, kết quả thực tế là `stale_sec=900` và `max_pullback_pct=60`. Tín hiệu quá hạn 60 giây có thể tiếp tục được xét, còn trần pullback bị nâng lên 6.000%. Đặt trường mới ở cuối dataclass hoặc khai báo riêng trường này là keyword-only để giữ chữ ký cũ.
+3. [execution/manager.py:597] [R2] Khi đối soát một lệnh `ORDER_UNKNOWN` và OKX trả `51603`, manager lưu `REJECTED_EXCHANGE / ORDER_NOT_FOUND_ON_EXCHANGE` rồi trả về. Trong phép thử, SQLite ghi nhận lý do cuối cùng nhưng logger của manager ghi **0 dòng** cho quyết định này. Người theo dõi console hoặc `app.log` chỉ thấy cảnh báo lúc gửi lệnh. Ghi ERROR khi chuyển sang trạng thái từ chối, kèm `signal_key`, `cl_ord_id`, mã sàn và thông điệp qua `_safe_error_msg()`. Bổ sung kiểm tra log cho nhánh đối soát này.
 
-4. [execution/manager.py:1026] [R2] Nhánh SHADOW trả ngay intent sau khi store kiểm tra slot. Khi đã có lệnh cùng tài sản, store trả `SHADOW_REJECTED / REJECTED_CONCURRENT_SAME_ASSET` nhưng logger của manager ghi 0 cảnh báo. Nhánh hết slot đi qua cùng lệnh return. Dùng cờ `created_new` và ghi WARNING với `signal_key`, `intent.reason_code` khi store vừa tạo một intent bị từ chối.
-
-5. [execution/manager.py:1223] [execution/manager.py:1306] [R2] Dòng INFO cho limit thiếu trạng thái mở lệnh. Dòng INFO cho market chỉ ghi khối lượng đã khớp và giá khớp trung bình. Với lệnh khớp một phần, người vận hành không biết khối lượng đã gửi. Ghi đủ `signal_key`, `ord_type`, `ord_id`, `sz`, `px` và `state` từ lệnh đã gửi và kết quả cập nhật. Giữ riêng `filled_sz` và `avg_px` để đối chiếu.
-
-6. [execution/store.py:735] [R2] Truy vấn `last_error` lấy thêm `SHADOW_REJECTED` ngoài ba trạng thái mà TASK liệt kê. Với DB chỉ có một lần SHADOW từ chối, kết quả thực tế đã trả lỗi này. Trên DB dùng qua nhiều chế độ, một lần SHADOW từ chối mới hơn có thể che lỗi TESTNET gần nhất. Giới hạn bộ lọc ở `REJECTED_EXCHANGE`, `REJECTED_PREFLIGHT` và `ORDER_UNKNOWN`. Vẫn đếm `SHADOW_REJECTED` trong `status_counts`.
-
-7. [engine.py:8525] [R2] Dashboard tải snapshot và hiển thị `tracker_summary` nhưng không đọc `execution_summary` ở bất kỳ vị trí nào trong giao diện. Người vận hành mở Dashboard vẫn không thấy trạng thái execution hoặc lý do từ chối như mục tiêu R2 yêu cầu. Hiển thị mode, số slot, số intent theo trạng thái và lỗi gần nhất từ trường đã có. Dùng `textContent` cho thông điệp lỗi của sàn.
-
-8. [execution/models.py:149] [execution/sizing.py:8] [R1] Bất biến 4 yêu cầu định nghĩa helper dùng chung ở `execution/sizing.py`. Hiện `sizing.py` nhập helper từ `models.py`. Chuyển định nghĩa duy nhất sang `sizing.py`, cập nhật re-export và xử lý phụ thuộc vòng, chẳng hạn bằng import cục bộ trong `OrderPlan.to_json_dict()`.
-
-9. [test_execution_hotfix.py:61] [test_execution_hotfix.py:211] [test_execution_hotfix.py:289] [test_execution_hotfix.py:375] [R4] Suite mới thiếu ca WTI `90` trên payload, lỗi `set_leverage` có kiểm tra log ERROR và che secret, cùng summary SHADOW. Ca pullback cách khoảng 3% dừng ở `SHADOW_PENDING`. Phần kiểm tra engine gọi trực tiếp hàm cuối và tại dòng 384 còn yêu cầu `reference_price=None` cho `now` dù đã truyền close. Bổ sung các ca còn thiếu và chạy nến qua Pass 3b, hai lối flush, manager và HTTP giả lập. Với pullback hợp lệ, xác nhận request là `limit` đúng giá. Với `now`, xác nhận close đi tới bước kiểm tra basis.
+4. [engine.py:9196] [R2] Dashboard hiển thị `LIVE (Active)` và `INVALID (Active)` vì dùng cờ `enabled` để gán nhãn cho mọi chế độ ngoài TESTNET. Manager chỉ dùng cờ đó để phân biệt OFF và từ chối toàn bộ intent ở LIVE/INVALID tại [execution/manager.py:839]. Đã chạy chính hàm render và xác nhận cả hai nhãn. Hiển thị rõ “Chặn đặt lệnh” cho LIVE/INVALID, giữ nguyên cơ chế fail-closed và thêm kiểm tra nội dung nhãn.
 
 ## Minor
 
-- [execution/manager.py:1417] [R2] Khi đọc SQLite lỗi, API vẫn trả các giá trị mặc định `active_slot_count=0`, `status_counts={}`, `last_error=null`. Giao diện có thể hiểu nhầm là hệ thống đang rảnh. Gợi ý báo rõ số liệu tạm thời chưa đọc được.
+- [test_execution_hotfix.py:544] [R4] Ca flush WTI dùng cùng giá `83.30` cho `entry_price` và `candle.close`. Các assertion về số lệnh và khối lượng vẫn đạt nếu luồng này làm mất `reference_price`. Đặt hai giá khác nhau và kiểm tra `basis_ref_price` trong quyết định đã lưu, hoặc kiểm tra giá tham chiếu trong batch ngay sau khi flush.
 
 ## Deferred Backlog (Không chặn APPROVED)
 
@@ -40,6 +30,7 @@ Không ghi nhận thêm.
 
 ## Đã xác minh (lệnh đã chạy, kết quả)
 
-- `git diff 9aedd94..HEAD` bao phủ 10 file. `git diff --check 9aedd94..HEAD` và `git diff --check` đều trả mã 0.
-- `python -m pytest -q -p no:cacheprovider --tb=line` đạt **317 passed in 134.84s**, 0 failed, 0 skipped. Đã chạy toàn bộ suite trên bản sao tạm của mã Python được Git theo dõi, tắt ghi bytecode và cache, không nạp `.env` hay dùng DB của dự án.
-- Đã chạy kiểm tra Python độc lập với ticker giả lập và SQLite tạm cho hai trường hợp giá nến ở mục 1, bộ đọc snapshot ở mục 2, chữ ký constructor ở mục 3 và trạng thái SHADOW ở mục 4 và 6.
+- `git diff 9aedd94..HEAD` bao phủ 14 file. `git diff --check 9aedd94..HEAD` và `git diff --check` đều trả mã 0.
+- `python -m pytest -q -p no:cacheprovider --tb=short` đạt **317 passed in 214.18s**, 0 failed, 0 skipped. Đã chạy trên bản sao tạm của mã Python được Git theo dõi, tắt bytecode và cache, sử dụng dữ liệu thử riêng.
+- Đã chạy kiểm tra Python độc lập với ticker giả lập và SQLite tạm. Cùng một tín hiệu lệch 3% được duyệt khi cấu hình trần 0%, còn trần 1% trả đúng `REJECTED_PULLBACK_OUT_OF_RANGE`. Đã đối chiếu trực tiếp trạng thái intent, `last_error` và log cho trường hợp OKX `51603` ở mục 2–3.
+- Đã chạy `renderExecutionSummary()` bằng Node với đối tượng DOM giả lập để kiểm tra nhãn LIVE, INVALID, OFF và TESTNET. Các phép thử sử dụng dữ liệu giả lập, không gửi lệnh tới OKX.

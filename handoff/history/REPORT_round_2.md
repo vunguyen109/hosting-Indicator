@@ -1,59 +1,55 @@
 # REPORT (Executor — Round 2)
 
-## Đã làm
-Khắc phục triệt để toàn bộ **2 Blocker, 9 Major và 3 Minor** được nêu trong `handoff/AUDIT.md` (Round 1), đồng thời giữ nguyên 100% tiêu chí của Gói 1–4 trong `handoff/TASK.md`:
+## Đã làm (Khắc phục toàn bộ 9 Major + 1 Minor từ Audit Vòng 1)
+1. **Major 1 (`[engine.py:11832]` `[R3]`)**:
+   - `_schedule_execution_intent()` giờ truyền `reference_price` từ `candle_close` (hoặc tra cứu `bc.close` trong `self._bufs` cho cả hai luồng flush `_flush_pending_advice_inserts_for_asset` và `_flush_one_deferred_capital_ts`) cho **cả `now` lẫn `wait_pullback`**.
+   - Giá trị `0`, âm, hoặc không hữu hạn (`NaN`/`Inf`) được chuyển trực tiếp qua `Decimal(str(close_val))` sang `ExecutionManager` để reject `REJECTED_INVALID_SPEC` thay vì biến thành `None`; chỉ dùng `None` khi thực sự thiếu nến/giá.
+   - Đồng bộ hóa ca mock tại `test_execution_phase1.py:1122` (`test_round2_major1_orphan_shadow_approved_4h_closes_and_frees_slot`) vì `bar6` đặt `close = eth_px * 1.025` (+2.5% dùng để đóng TP3 lệnh trước) trong khi `adv_after` trả về `now` với `entry_price = eth_px` (lệch >1.5% so với `bar6.close`): chỉnh `bar6.close = eth_px * 1.010` và giữ nguyên `high = eth_px * 1.030` để TP3 vẫn khớp y nguyên trong khi basis đóng nến hợp lệ `<= 1.5%`.
+2. **Major 2 (`[execution/position_manager.py:79,102,1305]` `[R1]`)**:
+   - `extract_order_snapshot()` (`avg_px`) và `extract_algo_snapshot()` (`actual_px_str`) chuẩn hóa qua `format_decimal_plain()`.
+   - Sự kiện `DCA_REJECTED_INSUFFICIENT_FUNDS` format `avail_usdt` và `required_usdt` qua `format_decimal_plain()`.
+3. **Major 3 (`[execution/models.py:176]` `[REGRESSION]`)**:
+   - Chuyển trường mới `max_pullback_pct: Decimal = Decimal("0.15")` xuống cuối dataclass `ExecutionConfig` (sau `pending_expiry_candles`), bảo toàn hoàn toàn thứ tự tham số vị trí cũ (`stale_sec` ở vị trí thứ 6).
+4. **Major 4 (`[execution/manager.py:1026]` `[R2]`)**:
+   - Nhánh `SHADOW` kiểm tra `created_new` và ghi `logger.warning` với `signal_key` và `intent.reason_code` khi `intent.status == IntentStatus.SHADOW_REJECTED.value`.
+5. **Major 5 (`[execution/manager.py:1223,1306]` `[R2]`)**:
+   - Dòng `INFO` đặt lệnh limit (`ORDER_PLACED_LIMIT`) ghi đầy đủ `signal_key`, `inst`, `side`, `ord_type`, `px`, `sz`, `ord_id`, `state=live`.
+   - Dòng `INFO` / `ERROR` lệnh market ghi đầy đủ `signal_key`, `inst`, `side`, `ord_type`, `sz`, `px`, `filled_sz`, `avg_px`, `ord_id`, `state`.
+6. **Major 6 (`[execution/store.py:735]` `[R2]`)**:
+   - Truy vấn `last_error` trong `ExecutionStore.get_status_summary()` chỉ lọc `(REJECTED_EXCHANGE, REJECTED_PREFLIGHT, ORDER_UNKNOWN)` (bỏ `SHADOW_REJECTED` khỏi `last_error`, vẫn giữ nguyên đếm `SHADOW_REJECTED` trong `status_counts`).
+7. **Major 7 (`[engine.py:7975,8527,9174]` `[R2]`)**:
+   - Bổ sung thanh trạng thái `#executionSummaryBar` trên Dashboard và hàm JS `renderExecutionSummary(es)` gọi từ `renderSnapshot()` để hiển thị `mode`, `active_slot_count`, `status_counts`, trạng thái lỗi DB (`summary_available === false`) và `last_error` (dùng hoàn toàn `.textContent`, không `innerHTML`).
+8. **Major 8 (`[execution/sizing.py]` `[R1]`)**:
+   - Chuyển định nghĩa duy nhất của `format_decimal_plain()` sang `execution/sizing.py` (cập nhật import tại `execution/__init__.py`, `execution/okx_private.py`, `execution/manager.py`, `execution/position_manager.py`) và dùng import cục bộ trong `OrderPlan.to_json_dict()` tại `execution/models.py`.
+9. **Major 9 & Minor (`[test_execution_hotfix.py]` `[R4]`, `[execution/manager.py]` `[R2]`)**:
+   - `ExecutionManager.get_status_summary()` bổ sung `summary_available` (`True`/`False`) và `summary_error` (đã redact secret) cùng `active_slot_count=None`/`status_counts=None` khi đọc SQLite lỗi để giao diện không hiểu nhầm là hệ thống đang rảnh.
+   - Bổ sung đầy đủ các test mới trong `test_execution_hotfix.py`: WTI `90` contracts (cả `OrderPlan` lẫn HTTP `POST`), `extract_order_snapshot`/`extract_algo_snapshot` `4.66E+4 -> 46600`, `DCA_REJECTED_INSUFFICIENT_FUNDS`, chữ ký vị trí `ExecutionConfig(..., 60)`, lỗi `set_leverage` log `ERROR` + `[REDACTED]`, kiểm chứng đủ trường cho `INFO` limit & market, `SHADOW` `WARNING` + `status_counts`/`last_error=None`, `summary_available=False`, Dashboard HTML `textContent`, và test E2E qua `_execute_pass3b_entry` + 2 đường flush (`_flush_pending_advice_inserts_for_asset`, `_flush_one_deferred_capital_ts`) -> `ExecutionManager TESTNET` -> `FakeOKXDemoExchange`.
 
-### Khắc phục Blocker
-1. **WP-3 — Đồng bộ MTF trên đường chạy scheduler thực tế (`engine.py`: `_asset_scheduler_loop`, `_next_asset_schedule`, `_process_asset_close`, `run`)**:
-   - Gom các khung thời gian đóng cùng mốc thời gian (VD `1h` và `4h` tại `12:00 UTC`) theo từng tài sản trong `_asset_scheduler_loop(asset)`.
-   - `_process_asset_close()` chia làm 2 pha rõ ràng: **Pha 1** fetch đồng thời toàn bộ khung đến hạn (có retry khi 1 khung trễ), cập nhật xong tất cả `CircularBuffer` và `_latest_indicators` trước; **Pha 2** mới chạy `RuleEngine`, MTF As-Of `_compute_advice_for_asset()` và `SignalOutcomeTracker`. Đảm bảo bất biến thứ tự (`1h_first == 4h_first`) trên đường poll thực tế.
-2. **WP-2/D1/D2/D5 — Migration & khôi phục trạng thái track cũ (`engine.py`: `_init_db`, `_load_active_tracks`)**:
-   - Đánh dấu `suspect_tz` cho bản ghi lịch sử `XAU`/`OIL` trước khi backfill `signal_candle_ts = created_at_ts` cho các bản ghi `clean` (xử lý chống trùng trước khi tạo `UNIQUE` index) và backfill `last_evaluated_candle_ts` tối thiểu từ `MAX(closed_at_ts, entry_filled_at_ts, created_at_ts)`.
-   - `_load_active_tracks()` đọc trực tiếp các cột SQL (`data_quality`, `signal_candle_ts`, `last_evaluated_candle_ts`, `pending_bars_elapsed`, `open_bars_elapsed`, `same_bar_ambiguous`, `conservative_r`, `optimistic_r`, `entry_filled_at_ts`), bảo toàn nhãn `suspect_tz` và khôi phục checkpoint an toàn từ `max(last_eval, tp2_hit, tp1_hit, entry_filled, created_at)` để không đánh giá lại nến đã khớp.
-
-### Khắc phục Major
-1. **WP-2 — Thống nhất biên đóng UTC giữa Binance và TwelveData (`engine.py`: `BinanceFetcher.fetch_candles`)**:
-   - Binance tính `open_ts_utc = int(r[0]) // 1000` và `close_ts_utc = open_ts_utc + TF_SECONDS[interval]` giống hệt TwelveData, đồng thời lọc nghiêm ngặt theo `close_ts_utc <= observed_at_utc`.
-2. **WP-2 — Lịch TwelveData không bỏ lỡ mốc trong cửa sổ settle 20s & OIL neo phiên NYSE (`engine.py`: `seconds_until_next_close`, `next_oil_nyse_poll_schedule`, `_effective_observed_ts`)**:
-   - Khi `elapsed < offset` (đang nằm trong cửa sổ settle 20s), trả về `offset - elapsed` thay vì bỏ qua sang chu kỳ sau.
-   - Bổ sung `next_oil_nyse_poll_schedule()` neo theo phiên chính thức NYSE `09:30..16:00 America/New_York` (`1h`: `10:30..16:00 ET`; `4h`: `13:30, 16:00 ET`).
-   - Startup (`_init_buffers`) và hot-reload (`reload_asset_buffers`) dùng `_effective_observed_ts()` lùi 20s cho TwelveData để không checkpoint nến chưa settle.
-3. **D1/D2 — Live backfill từ checkpoint của track & rollback khi lỗi ghi SQLite (`engine.py`: `_compute_fetch_limit`, `process_closed_candle`, `_finish_track`, `_process_asset_close`)**:
-   - Tính số nến cần fetch dựa trên độ trễ của `track.last_evaluated_candle_ts`, backfill tuần tự từ `buf` trước nến mới nhất.
-   - Snapshot trạng thái `track.__dict__` trước khi xử lý; chỉ tiến checkpoint và xóa khỏi `_active_tracks` sau khi SQLite `commit()` thành công (nếu lỗi ghi thì rollback giữ nguyên track active để thử lại).
-4. **D3/D4 — Gap xuyên SL ngay lúc fill (`engine.py`: `SignalOutcomeTracker.process_closed_candle`)**:
-   - Xử lý đối xứng cả `BUY` (`candle.open <= stop_loss`) và `SELL` (`candle.open >= stop_loss`) khi gap xuyên SL ngay lúc mở nến fill: đóng ngay `CLOSED_SL` tại `candle.open`, tính `realized_r` theo `planned_risk` (cho kết quả âm `< -1.0R`), giữ nguyên chống look-ahead cho các trường hợp khớp bình thường.
-5. **T3 — Chuẩn hóa mẫu số `closed_count`, hòa vốn & ambiguous (`engine.py`: `SignalOutcomeTracker.get_metrics`)**:
-   - Tập `closed_count` gồm toàn bộ lệnh đã khớp (`actual_entry IS NOT NULL`) ở trạng thái kết thúc (`closed_tp3`, `closed_sl`, `expired` đã khớp, và `ambiguous`).
-   - Lệnh hòa vốn (`realized_r == 0.0`, `breakeven_count`) được đưa vào mẫu số win rate; `raw_win_rate`/`raw_expectancy_r` tính trên tập đã khớp không ambiguous; `conservative_*` / `optimistic_*` / `ambiguous_rate_pct` tính trên toàn bộ `closed_count`.
-6. **Q1 — Đóng track 2-TP khi khối lượng còn lại về 0 & đồng nhất `closed_count` (`engine.py`: `process_closed_candle`, `compare_tp_sl_geometries`)**:
-   - Đóng `CLOSED_TP3` kèm `closed_at_ts` ngay khi phần còn lại `<= 1e-9` hoặc hết bậc TP (VD lệnh 2-TP 50%/50%).
-   - `compare_tp_sl_geometries()` áp dụng đóng mark-to-market đồng nhất tại nến cuối fixture cho mọi track còn mở để toàn bộ hình học có cùng mẫu số `closed_count`.
-7. **WP-DISCORD — Chặn SSRF URL Webhook & tắt HTTP redirect (`engine.py`: `_is_valid_discord_webhook_url`, `DiscordNotifier`, `handle_save_config`, `handle_get_config`)**:
-   - Xác thực chặt HTTPS + hostname Discord hợp lệ + path `/api/webhooks/<id>/<token>` ở cả env lẫn `POST /api/config` (trả `400` cho URL sai); tắt redirect (`allow_redirects=False`) trong `session.post()`.
-8. **WP-DISCORD — Khóa chống race condition khi gửi đồng thời (`engine.py`: `DiscordNotifier._inflight_keys`, `_inflight_streams`, `dispatch_signal`)**:
-   - Giữ chỗ đồng bộ trước khi `await self.send(...)`, giải phóng trong `finally` để các lệnh gửi đồng thời không vượt qua dedup/cooldown.
-9. **WP-3 — `detect_conflict()` xét toàn bộ tín hiệu trong cửa sổ 2 nến (`engine.py`: `ConfluenceDecisionEngine.detect_conflict`)**:
-   - Không cắt `[-lookback:]` theo số lượng tín hiệu khi đã lọc theo cửa sổ thời gian `[current_candle_ts - lookback*tf_sec, current_candle_ts]`.
-
-### Khắc phục Minor
-1. **Q-A (`engine.py`: `check_mtf_agreement`)**: Trả `None` khi `trend_other_tf` là `None` hoặc `TrendState.NEUTRAL`.
-2. **WP-DISCORD UI (`engine.py`: `HTML_DASHBOARD`)**: Cập nhật modal cấu hình sang trường mật khẩu `Discord Webhook URL` (`cfgDiscordWebhook`) và hiển thị trạng thái từ `GET /api/config` (`discord_configured`).
-3. **Bổ sung Unit Tests thực tế (`test_engine.py`: `TestRound2AuditFixes`)**: Thêm 8 test chuyên biệt xác minh từng Blocker, Major, Minor (bao gồm 72-bar expiry thực, legacy DB migration qua `_init_buffers()`, scheduler MTF 2 chiều, Binance/TwelveData boundary, OIL NYSE schedule, SQLite rollback, gap fill BUY/SELL, SSRF + concurrent Discord dispatch).
+## Kiểm tra đồng bộ & hồi quy (Peer-Path Check)
+- Rà soát đồng bộ toàn bộ đường đọc/ghi Decimal trên `execution/models.py`, `execution/sizing.py`, `execution/okx_private.py`, `execution/position_manager.py`, `execution/manager.py`, `execution/store.py`, `execution/__init__.py` — không còn chỗ nào trả `4.66E+4` hay `2E+1`.
+- Rà soát đồng bộ 3 điểm tạo/flush `SignalIntentRequest` trong `engine.py` (`_execute_pass3b_entry`, `_flush_pending_advice_inserts_for_asset`, `_flush_one_deferred_capital_ts`).
+- Pre-Audit Gate đạt 100%: `python -m pytest -q` -> `317 passed in 162.27s`, `git diff --check` -> mã `0`.
 
 ## File đã thay đổi
 - `engine.py`
-- `test_engine.py`
+- `execution/__init__.py`
+- `execution/models.py`
+- `execution/sizing.py`
+- `execution/okx_private.py`
+- `execution/position_manager.py`
+- `execution/store.py`
+- `execution/manager.py`
+- `test_execution_phase1.py`
+- `test_execution_hotfix.py`
 - `handoff/REPORT.md`
 
-*(Không chạm vào `handoff/AUDIT.md`, `AGENTS.md`, `GEMINI.md`, `scripts/`, `PROJECT_ARCHITECTURE.md`, `handoff/TASK.md`).*
-
 ## Cách kiểm tra / lệnh đã chạy và kết quả
-- Lệnh: `python -m pytest -q`
-- Kết quả: **`104 passed in 22.27s`** (0 failed, 0 skipped — gồm 89 regression tests gốc + 15 test suites mới cho Gói 1–4 và Round 2 Audit fixes).
+- `python -m pytest -q test_execution_hotfix.py test_execution_phase1.py` -> `32 passed in 19.41s`
+- `python -m pytest -q` -> `317 passed in 162.27s` (`0` failed, `0` skipped)
+- `git diff --check` -> mã thoát `0`
 
 ## Chưa làm / hạn chế / chưa test
-- Chưa gọi live tới Discord Webhook thật hay API TwelveData/Binance production (tất cả đều được kiểm thử bằng local `aiohttp.test_utils.TestServer`, mock async và SQLite thực trong thư mục tạm).
+- Không có.
 
 ## Câu hỏi cho người giám sát
 - Không có.
