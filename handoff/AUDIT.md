@@ -1,36 +1,35 @@
-VERDICT: CHANGES_REQUESTED
-MODE: DISCOVERY
+VERDICT: APPROVED
+MODE: CONVERGENCE
 # AUDIT (Auditor)
 
 ## Tóm tắt
 
-Đã đối chiếu toàn bộ 14 file trong `git diff 9aedd94..HEAD` tại `1bd6a9e` với `handoff/TASK.md` và `handoff/REPORT.md`. Cả 317 test đều đạt. Các ca XAU, XAG, WTI và BTC đã kiểm tra định dạng thập phân phẳng. Luồng TESTNET giả lập cũng gửi được lệnh limit khi giá đóng nến khớp sàn và điểm chờ cách khoảng 3%. Còn bốn mục Major ở trần pullback và thông tin trạng thái vận hành.
+Tại commit `29aaed1`, cả bốn Major và một Minor của vòng 2 đã được khắc phục. Đã đối chiếu diff tích lũy với [R1]–[R4], các bất biến và Definition of Done trong `handoff/TASK.md`. Cả 319 test đều đạt.
 
 ## Blocker (bắt buộc sửa)
 
-Không phát hiện Blocker.
+Không có.
 
 ## Major
 
-1. [execution/models.py:211] [R3] Trần pullback cấu hình bằng `0` bị đổi thành `0.15`. Đã kiểm tra riêng cả `cfg["execution_max_pullback_pct"]` và biến môi trường `EXECUTION_MAX_PULLBACK_PCT`. Với giá đóng nến và giá giữa sàn đều là `100`, điểm chờ `97` vẫn nhận `SHADOW_PENDING` ở cả hai cách cấu hình. Theo điều kiện `pullback_pct > max_pullback_pct` của R3, chênh lệch 3% phải bị từ chối khi trần là 0%. Giữ nguyên giá trị 0 được cấu hình và bổ sung test cho cả điểm chờ đúng giá giữa sàn và điểm chờ lệch giá.
+Không còn Major mở. Kết quả xác minh từng mục của vòng 2 như sau.
 
-2. [execution/store.py:751] [R2] Khi hai quyết định xảy ra trong cùng một giây, `last_error` ưu tiên ID **tạo intent** lớn hơn. Trong phép thử SQLite, BTC ở trạng thái `ORDER_UNKNOWN` từ trước. ETH bị từ chối preflight, sau đó BTC nhận lỗi OKX `51603` khi đối soát trong cùng giây. Snapshot vẫn báo lỗi ETH dù quyết định mới nhất là `ORDER_NOT_FOUND_ON_EXCHANGE` của BTC. Khi `updated_at_ts` bằng nhau, dùng ID của bản ghi quyết định đưa intent vào trạng thái lỗi hiện tại để xác định thứ tự. Giữ bộ lọc ba trạng thái mà R2 quy định và thêm test cho trình tự này.
-
-3. [execution/manager.py:597] [R2] Khi đối soát một lệnh `ORDER_UNKNOWN` và OKX trả `51603`, manager lưu `REJECTED_EXCHANGE / ORDER_NOT_FOUND_ON_EXCHANGE` rồi trả về. Trong phép thử, SQLite ghi nhận lý do cuối cùng nhưng logger của manager ghi **0 dòng** cho quyết định này. Người theo dõi console hoặc `app.log` chỉ thấy cảnh báo lúc gửi lệnh. Ghi ERROR khi chuyển sang trạng thái từ chối, kèm `signal_key`, `cl_ord_id`, mã sàn và thông điệp qua `_safe_error_msg()`. Bổ sung kiểm tra log cho nhánh đối soát này.
-
-4. [engine.py:9196] [R2] Dashboard hiển thị `LIVE (Active)` và `INVALID (Active)` vì dùng cờ `enabled` để gán nhãn cho mọi chế độ ngoài TESTNET. Manager chỉ dùng cờ đó để phân biệt OFF và từ chối toàn bộ intent ở LIVE/INVALID tại [execution/manager.py:839]. Đã chạy chính hàm render và xác nhận cả hai nhãn. Hiển thị rõ “Chặn đặt lệnh” cho LIVE/INVALID, giữ nguyên cơ chế fail-closed và thêm kiểm tra nội dung nhãn.
+1. [execution/models.py:211] [R3] Cấu hình và biến môi trường đều giữ được trần pullback bằng 0%. Test xác nhận điểm chờ bằng giá giữa sàn được duyệt và điểm chờ lệch khoảng 3% nhận `REJECTED_PULLBACK_OUT_OF_RANGE`.
+2. [execution/store.py:752] [R2] Khi hai intent lỗi cùng giây, truy vấn ưu tiên ID quyết định mới nhất ứng với trạng thái hiện tại. Trong ca hồi quy, `last_error` trả đúng lỗi BTC 51603 phát sinh sau lỗi preflight của ETH. Bộ lọc vẫn gồm đúng ba trạng thái theo R2.
+3. [execution/manager.py:595] [R2] Nhánh đối soát 51603 lọc thông điệp sàn trước khi lưu và ghi ERROR kèm khóa tín hiệu, mã lệnh khách và mã sàn. Test kiểm tra cả log lẫn thông điệp trả về qua `last_error`.
+4. [engine.py:9202] [R2] Hàm render hiển thị “Chặn đặt lệnh (Fail-Closed)” cho LIVE và INVALID. Test chạy JavaScript bằng Node với DOM giả lập và kiểm tra cả nhãn OFF, SHADOW và TESTNET.
 
 ## Minor
 
-- [test_execution_hotfix.py:544] [R4] Ca flush WTI dùng cùng giá `83.30` cho `entry_price` và `candle.close`. Các assertion về số lệnh và khối lượng vẫn đạt nếu luồng này làm mất `reference_price`. Đặt hai giá khác nhau và kiểm tra `basis_ref_price` trong quyết định đã lưu, hoặc kiểm tra giá tham chiếu trong batch ngay sau khi flush.
+Đã đóng mục vòng 2 tại [test_execution_hotfix.py:681] [R4]. Ca flush WTI dùng giá vào lệnh 83.30 và giá đóng nến 83.40, rồi xác nhận quyết định lưu `basis_ref_price` bằng `"83.4"`.
 
 ## Deferred Backlog (Không chặn APPROVED)
 
-Không ghi nhận thêm.
+Không có mục mới trong phạm vi vòng này.
 
 ## Đã xác minh (lệnh đã chạy, kết quả)
 
-- `git diff 9aedd94..HEAD` bao phủ 14 file. `git diff --check 9aedd94..HEAD` và `git diff --check` đều trả mã 0.
-- `python -m pytest -q -p no:cacheprovider --tb=short` đạt **317 passed in 214.18s**, 0 failed, 0 skipped. Đã chạy trên bản sao tạm của mã Python được Git theo dõi, tắt bytecode và cache, sử dụng dữ liệu thử riêng.
-- Đã chạy kiểm tra Python độc lập với ticker giả lập và SQLite tạm. Cùng một tín hiệu lệch 3% được duyệt khi cấu hình trần 0%, còn trần 1% trả đúng `REJECTED_PULLBACK_OUT_OF_RANGE`. Đã đối chiếu trực tiếp trạng thái intent, `last_error` và log cho trường hợp OKX `51603` ở mục 2–3.
-- Đã chạy `renderExecutionSummary()` bằng Node với đối tượng DOM giả lập để kiểm tra nhãn LIVE, INVALID, OFF và TESTNET. Các phép thử sử dụng dữ liệu giả lập, không gửi lệnh tới OKX.
+- Đọc audit vòng 2 bằng `git show 91d65ad:handoff/AUDIT.md`, đối chiếu từng mục với `git diff 91d65ad..HEAD` và `handoff/REPORT.md`.
+- Trên `git diff 9aedd94..HEAD`, đã đối chiếu định dạng số từ order plan đến payload OKX và sentinel `-1` [R1], log và snapshot theo chế độ [R2], giá tham chiếu từ nến và hai ngưỡng basis/pullback [R3], cùng các test hồi quy [R4]. Diff không thay đổi schema DB hay các file thuộc danh sách Non-Goals. Một fixture cũ điều chỉnh giá đóng nến để phù hợp với basis mới, giữ nguyên giá cao nhất dùng để kiểm tra TP3.
+- `python -m pytest -q -p no:cacheprovider --tb=short` trên bản sao tạm của mã Python do Git theo dõi, tắt ghi bytecode và dùng dữ liệu giả lập, đạt **319 passed in 227.98s**, 0 failed, 0 skipped (312 test cũ và 7 test hotfix). Node v24.13.0 có mặt khi chạy suite.
+- `git diff --check 91d65ad..HEAD`, `git diff --check 9aedd94..HEAD` và `git diff --check` đều trả mã 0.
