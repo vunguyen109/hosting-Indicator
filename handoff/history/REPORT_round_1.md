@@ -1,52 +1,46 @@
 # REPORT (Executor)
 
 ## Đã làm
-Hoàn thành trọn bộ 4 gói trong `handoff/TASK.md` (Round 1):
+- **`[R1]` Chuẩn hóa Decimal phẳng (`format_decimal_plain`), loại bỏ triệt để Scientific Notation (`2E+1`, `1.7E+2`, `4.66E+4`, `6E+1`)**:
+  - Thêm helper dùng chung `format_decimal_plain(val)` tại `execution/models.py` (dùng `format(dec, "f")`, cắt số `0`/dấu `.` thừa, chuẩn hóa `-0 -> "0"`) và re-export qua `execution/__init__.py`.
+  - Cập nhật `OrderPlan.to_json_dict()` (`execution/models.py`), toàn bộ detail dicts trong `build_order_plan()` (`execution/sizing.py`), chuyển chuỗi hợp đồng/giá trong `ExecutionManager` (`execution/manager.py`) và `PositionLifecycleManager` (`execution/position_manager.py`, bao gồm `extract_order_snapshot`, `extract_algo_snapshot`, `BE_SL`, `BE_SL_EMERGENCY`, `TP*`, `DCA_*`, `be_sl_price`, `initial_entry_notional`, `last_known_avg_px`) sang `format_decimal_plain()`.
+  - Defense in Depth tại `OKXPrivateClient` (`execution/okx_private.py`): `set_leverage()` (`lever`), `place_order()` (`sz`, `px`), `place_algo_order()` (`sz`, `slTriggerPx`, `slOrdPx` với ngoại lệ giữ nguyên sentinel `"-1"`).
+- **`[R2]` Bật logging minh bạch trong `ExecutionManager` & xuất `execution_summary` trên `/api/snapshot`**:
+  - `execution/manager.py`: ghi `logger.warning` khi preflight/slot reject (`_reject`, post-leverage stale check, slot check ở `_submit_testnet_entry_locked`) và khi rơi vào `ORDER_UNKNOWN` / `ORDER_QUERY_UNKNOWN`; ghi `logger.error` cho `REJECTED_SET_LEVERAGE_FAILED`, `REJECTED_EXCHANGE`, `MARKET_UNFILLED_CANCELED` kèm `okx_code`/`okx_msg` đã đi qua `_safe_error_msg()` (redact mọi secret); ghi `logger.info` khi `ORDER_PLACED_LIMIT` / market order thành công và khi `_startup_sync_locked()` reconcile thành công.
+  - `execution/store.py`: bổ sung `ExecutionStore.get_status_summary()` đếm `active_slot_count`, `status_counts`, và truy vấn `last_error` gần nhất từ `execution_intents` + `execution_decisions` + `execution_orders`.
+  - `execution/manager.py`: bổ sung `ExecutionManager.get_status_summary()` (trả thẳng `{"mode": "OFF", "enabled": False}` khi `OFF` mà không mở DB; redact `last_error["okx_msg"]` khi `SHADOW`/`TESTNET`).
+  - `engine.py`: bổ sung trường `"execution_summary"` vào payload JSON của `DashboardServer.handle_snapshot()`.
+- **`[R3]` Tách Basis Check (lệch sàn) khỏi khoảng cách Pullback trên `wait_pullback`**:
+  - `execution/models.py`: thêm `max_pullback_pct: Decimal = Decimal("0.15")` (`EXECUTION_MAX_PULLBACK_PCT`) trên `ExecutionConfig` và `reference_price: Optional[Decimal] = None` trên `SignalIntentRequest`.
+  - `engine.py`: thêm `candle_close: Optional[float] = None` vào `_schedule_execution_intent()` và `_create_track_and_dispatch_advice()`, truyền `float(next_c.close)` từ `_execute_pass3b_entry()`, và tự tra cứu close của nến khớp `sig_ts` trong `self._bufs` khi flush `_pending_advice_inserts` — chỉ gắn `reference_price` khi `entry_type == "wait_pullback"` (giữ `reference_price=None` cho `now`).
+  - `execution/manager.py`: khi `request.reference_price is not None`, validate hữu hạn `> 0` và dùng `basis_ref_dec` so với `okx_mid` (`max_basis_pct`); với `wait_pullback` có `reference_price`, kiểm tra thêm `abs(planned_dec - okx_mid) / okx_mid <= max_pullback_pct` (reject `REJECTED_PULLBACK_OUT_OF_RANGE` nếu vượt); khi `reference_price is None`, giữ nguyên fallback dùng `planned_dec`.
+- **`[R4]` Bộ regression tests mới**:
+  - Tạo `test_execution_hotfix.py` với 5 tests kiểm chứng toàn diện `[R1]–[R3]`.
 
-### Gói 1 (`WP-2`): Chuẩn hóa Timestamp UTC, Lọc Nến Đóng & Đồng bộ Lưới Giờ Giao Dịch
-- **Chuẩn hóa UTC & `TwelveDataFetcher.fetch_candles()`**: Luôn truyền `"timezone": "UTC"` trong query `params`; parse `datetime` tường minh với `datetime.timezone.utc`; quy ước thống nhất `Candle.open_ts_utc` và `Candle.ts` (`close_ts_utc = open_ts_utc + TF_SECONDS[interval]`), đồng bộ với mốc đóng nến Binance.
-- **Lọc nến chưa đóng & nến synthetic phẳng cuối tuần**: Bỏ 100% nến có `close_ts_utc > observed_at_utc` và lọc bỏ nến phẳng cuối tuần (`open == high == low == close` và `volume == 0`) của `XAU/USD` và `USO` trong khung giờ Metals/NYSE đóng cửa.
-- **`CircularBuffer.push()`**: Chặn nến lùi thời gian (`ts < last_ts`, ghi `logger.warning` và bỏ qua) và thay thế tại chỗ khi trùng timestamp (`ts == last_ts`).
-- **Lịch poll & xử lý `XAG`**: Tăng độ trễ chờ chốt nến TwelveData lên `twelvedata_poll_offset_seconds = 20`; mở rộng `seconds_until_next_close(..., phase_offset_seconds=...)` hỗ trợ lưới đóng nến lệch `:30` cho `OIL/USO` (`1800s`) kèm theo dõi `_last_processed_close_ts`; vô hiệu hóa `XAG` với `enabled: False, disabled_reason: "disabled_plan_limit"` để tránh tốn quota request lỗi.
-- **SQLite `data_quality` migration**: Thêm cột `data_quality TEXT NOT NULL DEFAULT 'clean'` (idempotent) và đánh dấu `suspect_tz` một lần cho các bản ghi lịch sử `XAU`/`OIL` trước bản vá (lưu mốc vào bảng `tracker_meta`).
-
-### Gói 2 (`D1, D2, D5 & WP-3`): Khôi phục Tracker sau Restart, Chống Tạo Track Trùng & MTF Tất Định
-- **Chống nhân đôi track (`D5`)**: Thêm cột `signal_candle_ts`, `last_evaluated_candle_ts`, chỉ mục duy nhất `UNIQUE(asset, timeframe, signal_candle_ts)` và dùng `INSERT OR IGNORE` trong `maybe_create_track()` (kèm alias `record_advice()`).
-- **Backfill nến bị lỡ (`D1, D2`)**: Cài đặt `SignalOutcomeTracker.backfill_active_tracks()` duyệt tuần tự mọi nến đóng có `close_ts_utc > last_evaluated_candle_ts`, gọi trong `_init_buffers()`, `reload_asset_buffers()` và `_process()` trước khi xét tạo track mới; đảm bảo idempotent (không đánh giá lại nến cũ) và không bắn lại thông báo `RuleEngine` trên nến lịch sử lúc khởi động.
-- **MTF As-Of Tất Định (`WP-3`), `Q-A` & `detect_conflict()`**:
-  - Thêm `_compute_indicators_as_of(buf, decision_ts_utc)` chỉ sử dụng nến thỏa `close_ts_utc <= decision_ts_utc`.
-  - Thêm `IndicatorOrchestrator.process_simultaneous_closes()` cập nhật xong toàn bộ buffer/indicator trước khi gọi `decide()`, đảm bảo bất biến thứ tự (`1h_first == 4h_first`).
-  - Áp dụng phạt `-1` vào `confidence_score` khi `mtf_agree is None` (tương tự `mtf_agree is False`).
-  - Sửa `detect_conflict()` lọc đúng cửa sổ `CONFLICT_LOOKBACK_CANDLES = 2` nến gần nhất theo `current_candle_ts - 2 * tf_sec` và tách `_recent_signals_by_stream` theo `(asset, timeframe)`.
-
-### Gói 3 (`D3, D4, T3`): Mô hình Khớp Lệnh, Kiểm tra Phía Entry, Thứ tự Intrabar & Thống kê Chuẩn
-- **Kiểm tra phía `wait_pullback` (`Q-B`)**: `BUY` chỉ gán `wait_pullback` tại `EMA20` khi `ema20 <= close` và `(close - ema20)/atr >= pullback_threshold`; `SELL` chỉ gán `wait_pullback` khi `ema20 >= close` và `(ema20 - close)/atr >= pullback_threshold`; ngược lại chuyển sang `entry_type = "now"` tại `close`.
-- **Mô hình khớp lệnh (`D4`)**: `now` khớp tại `candle.open`; `BUY Limit` khớp khi `candle.low <= planned_entry` với `actual_entry = min(planned_entry, candle.open)`; `SELL Limit` khớp khi `candle.high >= planned_entry` với `actual_entry = max(planned_entry, candle.open)`.
-- **Đếm nến Expiry, Ưu tiên SL/TP trước Expiry, Gap qua SL & Nến Ambiguous (`D3, V3`)**:
-  - Đếm hạn theo số nến giao dịch thực sự đóng (`pending_bars_elapsed` hạn `5` nến; `open_bars_elapsed` hạn `72` nến `1h` / `18` nến `4h`).
-  - Trên nến đạt hạn expiry, đánh giá SL/TP trước khi xét `expired`.
-  - Tính giá thoát gap qua SL (`min(stop_loss, candle.open)` cho `BUY`, `max(stop_loss, candle.open)` cho `SELL`) thay vì kẹp cứng `-1.0R`.
-  - Ghi nhận `same_bar_ambiguous = 1`, `conservative_r` (SL-first) và `optimistic_r` (TP-first) cho nến chạm đồng thời SL & TP.
-- **Thống kê chuẩn (`T3`)**: `get_metrics()` / `get_performance_summary()` mặc định chỉ thống kê `data_quality = 'clean'`, tách `pending_expired_count` (`actual_entry IS NULL`) khỏi mẫu số `closed_count`, xuất đầy đủ `raw_win_rate`, `raw_expectancy_r`, `conservative_win_rate`, `conservative_expectancy_r`, `optimistic_win_rate`, `optimistic_expectancy_r`, `ambiguous_count`, `ambiguous_rate_pct`.
-
-### Gói 4 (`WP-DISCORD` & `Q1`): Discord Webhook & Đánh giá Hình học TP/SL
-- **`DiscordNotifier` (`WP-DISCORD`)**: Gửi HTTP POST JSON tới `DISCORD_WEBHOOK_URL` (chấp nhận `200/204`, retry khi `429` theo `retry_after`, timeout `10s`), giữ chống spam (`alert_cooldown_minutes`, `dedup_window_seconds`) và `alert_history`; redact URL trong mọi log/exception; bổ sung `GET /api/config` chỉ trả trạng thái boolean (`discord_configured`, `twelvedata_configured`, `telegram_enabled`) và hỗ trợ cập nhật `discord_webhook_url` qua `POST /api/config`.
-- **Đánh giá hình học TP/SL (`Q1`)**: Cài đặt `compare_tp_sl_geometries()` so sánh công bằng `baseline_1.5_2.0_3.0` (`SL=1.5*ATR, TP1=2.0*ATR, TP2=3.0*ATR`) với `tight_1.5_1.5_2.5` và `wide_2.0_2.5_4.0` trên cùng fixture nến UTC và chính sách Gói 3.
+## Kiểm tra đồng bộ & hồi quy (Peer-Path Check)
+- Rà soát đồng bộ toàn bộ điểm chuyển `Decimal -> str` trên 6 file trong `execution/` (`models.py`, `sizing.py`, `manager.py`, `position_manager.py`, `okx_private.py`, `__init__.py`), bảo đảm cả lệnh Entry, 3 chân TP `G{k}`, `DCA_*`, `BE_SL`, `BE_SL_EMERGENCY`, và snapshot DB/HTTP đều dùng chung `format_decimal_plain`.
+- Rà soát luồng tạo/flush `SignalIntentRequest` tại `_schedule_execution_intent` (`_execute_pass3b_entry`, `_flush_pending_advice_inserts_for_asset`, `_flush_one_deferred_capital_ts`).
+- Pre-Audit Gate đạt 100%: `python -m pytest -q` -> `317 passed in 93.62s`, `git diff --check` -> mã thoát `0`.
 
 ## File đã thay đổi
+- `execution/models.py`
+- `execution/sizing.py`
+- `execution/__init__.py`
+- `execution/okx_private.py`
+- `execution/store.py`
+- `execution/manager.py`
+- `execution/position_manager.py`
 - `engine.py`
-- `test_engine.py`
+- `test_execution_hotfix.py`
 - `handoff/REPORT.md`
 
-*(Lưu ý: `PROJECT_ARCHITECTURE.md`, `handoff/TASK.md`, và `scripts/run_loop.sh` là các thay đổi chưa commit có sẵn trong working tree trước khi bắt đầu Round 1; Executor không chạm vào các file này và không stage vào commit của Executor).*
-
 ## Cách kiểm tra / lệnh đã chạy và kết quả
-- `python -m pytest -q` → **`96 passed in 12.67s`** (toàn bộ 89 tests regression hiện có + 7 test mới cho Gói 1–4 đều pass 100%).
-- Cập nhật assertion `GET /api/config` tại `test_engine.py:1780` từ `405` sang `200` (kiểm tra cờ boolean `discord_configured` và không lộ secret) theo đúng yêu cầu Gói 4 (`TASK.md:70`), và gắn logger `"indicator"` cho `TestOutcomeTrackerCandidateCheckLog` để pass ổn định trên cả `pytest` lẫn `unittest`.
+- `python -m pytest -q test_execution_hotfix.py test_execution_phase1.py` -> `32 passed in 13.13s`
+- `python -m pytest -q` -> `317 passed in 93.62s` (`0` failed, `0` skipped)
+- `git diff --check` -> mã thoát `0`
 
 ## Chưa làm / hạn chế / chưa test
-- Chưa chạy integration test trực tiếp với Discord Webhook thật hoặc TwelveData live API thật (đã kiểm thử bằng local `aiohttp.test_utils.TestServer` thật cho HTTP `204`, `429`, timeout và timezone UTC).
-- Giữ class `TelegramDispatcher` như lớp tương thích ngược để không phá vỡ các test bảo mật `TestWPSecurity` hiện có, trong khi `IndicatorOrchestrator` và `DiskWatchdog` sử dụng `DiscordNotifier` làm kênh chính.
+- Không có (mọi hạng mục trong `handoff/TASK.md` đều đã triển khai và kiểm chứng).
 
 ## Câu hỏi cho người giám sát
 - Không có.
