@@ -208,7 +208,7 @@ class ExecutionConfig:
             ),
             Decimal("0.15"),
         )
-        if max_pullback <= Decimal("0"):
+        if max_pullback < Decimal("0"):
             max_pullback = Decimal("0.15")
         stale_sec = max(0, _parse_int(e.get("EXECUTION_STALE_SEC", c.get("EXECUTION_STALE_SEC", 900)), 900))
         reconcile_sec = max(1, _parse_int(e.get("EXECUTION_RECONCILE_SEC", c.get("EXECUTION_RECONCILE_SEC", 30)), 30))

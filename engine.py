@@ -9190,10 +9190,17 @@ HTML_DASHBOARD = r"""<!DOCTYPE html>
       const errEl = document.getElementById('execSumErr');
       bar.style.display = 'block';
       if (modeEl) {
-        const modeTxt = String(es.mode || 'OFF');
-        const reconTxt = es.enabled && modeTxt === 'TESTNET'
-          ? (es.startup_reconciled ? 'Reconciled' : 'Chưa Reconcile')
-          : (es.enabled ? 'Active' : 'Disabled');
+        const modeTxt = String(es.mode || 'OFF').toUpperCase();
+        let reconTxt = 'Disabled';
+        if (modeTxt === 'OFF' || !es.enabled) {
+          reconTxt = 'Disabled';
+        } else if (modeTxt === 'TESTNET') {
+          reconTxt = es.startup_reconciled ? 'Reconciled' : 'Chưa Reconcile';
+        } else if (modeTxt === 'SHADOW') {
+          reconTxt = 'Shadow';
+        } else {
+          reconTxt = 'Chặn đặt lệnh (Fail-Closed)';
+        }
         const ksTxt = es.kill_switch ? ' · KILL_SWITCH ON' : '';
         modeEl.textContent = `${modeTxt} (${reconTxt}${ksTxt})`;
       }

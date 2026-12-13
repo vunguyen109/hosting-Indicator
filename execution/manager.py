@@ -592,19 +592,24 @@ class ExecutionManager:
 
         if _is_order_not_found(q_resp):
             if intent.status in (IntentStatus.SUBMITTING.value, IntentStatus.ORDER_UNKNOWN.value):
+                safe_51603_msg = self._safe_error_msg(q_resp.s_msg or q_resp.msg)
                 self.store.transition_intent_and_order(
                     signal_key=intent.signal_key,
                     new_status=IntentStatus.REJECTED_EXCHANGE.value,
                     reason_code="ORDER_NOT_FOUND_ON_EXCHANGE",
                     event_type="RECONCILE_ORDER_NOT_FOUND",
                     now_ts=now_ts,
-                    details={"prior_status": intent.status, "cl_ord_id": order.cl_ord_id},
+                    details={"prior_status": intent.status, "cl_ord_id": order.cl_ord_id, "okx_code": "51603", "okx_msg": safe_51603_msg},
                     order_updates={
                         "exchange_state": "not_found",
                         "last_error_code": "51603",
-                        "last_error_msg": self._safe_error_msg(q_resp.s_msg or q_resp.msg),
+                        "last_error_msg": safe_51603_msg,
                     },
                     allowed_from_statuses=(IntentStatus.SUBMITTING.value, IntentStatus.ORDER_UNKNOWN.value),
+                )
+                logger.error(
+                    f"[Execution.TESTNET] REJECTED_EXCHANGE [{intent.signal_key}] "
+                    f"reason=ORDER_NOT_FOUND_ON_EXCHANGE cl_ord_id={order.cl_ord_id} code=51603 msg={safe_51603_msg}"
                 )
                 return _RECON_UPDATED
 

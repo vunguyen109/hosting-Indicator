@@ -746,9 +746,11 @@ class ExecutionStore:
                     if st in active_set:
                         active_slot_count += cnt
                 err_row = conn.execute(
-                    f"SELECT signal_key, status, reason_code, updated_at_ts "
-                    f"FROM execution_intents WHERE status IN ({placeholders}) "
-                    f"ORDER BY updated_at_ts DESC, id DESC LIMIT 1;",
+                    f"SELECT ei.signal_key, ei.status, ei.reason_code, ei.updated_at_ts "
+                    f"FROM execution_intents ei WHERE ei.status IN ({placeholders}) "
+                    f"ORDER BY ei.updated_at_ts DESC, "
+                    f"COALESCE((SELECT MAX(d.id) FROM execution_decisions d WHERE d.signal_key = ei.signal_key AND d.status = ei.status), 0) DESC, "
+                    f"ei.id DESC LIMIT 1;",
                     err_statuses,
                 ).fetchone()
                 if err_row is not None:

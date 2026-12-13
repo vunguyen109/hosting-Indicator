@@ -342,9 +342,132 @@ class ExecutionHotfixTests(unittest.TestCase):
             self.assertIn("executionSummaryBar", html_resp.text)
             self.assertIn("renderExecutionSummary", html_resp.text)
             self.assertIn("errEl.textContent =", html_resp.text)
+            self.assertIn("Chặn đặt lệnh (Fail-Closed)", html_resp.text)
+            self.assertNotIn("? 'Active'", html_resp.text)
+
+            # Verify renderExecutionSummary labels in Node when available (never emit 'LIVE (Active)' / 'INVALID (Active)')
+            import shutil
+            import subprocess
+            node_bin = shutil.which("node")
+            if node_bin:
+                start_idx = html_resp.text.index("function renderExecutionSummary(es) {")
+                end_idx = html_resp.text.index("\n    function renderPerformance(data) {", start_idx)
+                fn_src = html_resp.text[start_idx:end_idx]
+                js_probe = fn_src + """
+function testRender(es) {
+  const els = {
+    executionSummaryBar: { style: {} },
+    execSumMode: { textContent: '' },
+    execSumSlots: { textContent: '' },
+    execSumCounts: { textContent: '' },
+    execSumErr: { style: {}, textContent: '' }
+  };
+  global.document = { getElementById: (id) => els[id] || null };
+  renderExecutionSummary(es);
+  return { mode: els.execSumMode.textContent, slots: els.execSumSlots.textContent, err: els.execSumErr.textContent };
+}
+console.log(JSON.stringify({
+  live: testRender({ mode: 'LIVE', enabled: true }),
+  invalid: testRender({ mode: 'INVALID', enabled: true }),
+  shadow: testRender({ mode: 'SHADOW', enabled: true, active_slot_count: 1, status_counts: {} }),
+  testnet: testRender({ mode: 'TESTNET', enabled: true, startup_reconciled: true, active_slot_count: 0, status_counts: {} }),
+  off: testRender({ mode: 'OFF', enabled: false })
+}));
+"""
+                proc = subprocess.run([node_bin, "-e", js_probe], capture_output=True, text=True, timeout=15)
+                self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+                rendered = json.loads(proc.stdout)
+                self.assertIn("Chặn đặt lệnh", rendered["live"]["mode"])
+                self.assertNotIn("Active", rendered["live"]["mode"])
+                self.assertIn("Chặn đặt lệnh", rendered["invalid"]["mode"])
+                self.assertNotIn("Active", rendered["invalid"]["mode"])
+                self.assertIn("Shadow", rendered["shadow"]["mode"])
+                self.assertIn("Reconciled", rendered["testnet"]["mode"])
+                self.assertIn("Disabled", rendered["off"]["mode"])
             await mgr.close()
 
         asyncio.run(_run_scenario())
+
+    def test_r2_51603_reconcile_logs_error_and_same_second_last_error_tiebreak(self) -> None:
+        creds = _make_demo_credentials()
+        exchange = FakeOKXDemoExchange(creds=creds, pos_mode="net_mode")
+        cfg = _make_testnet_config(self.db_path, mode="TESTNET", equity_usdt="100.0")
+
+        async def _run():
+            okx_pub, _ = _make_offline_okx_client(clock=self.clock)
+            priv = OKXPrivateClient(creds, simulated=True, requester=exchange, clock=self.clock)
+            mgr = ExecutionManager(cfg, okx_client=okx_pub, private_client=priv, clock=self.clock)
+            await mgr.reconcile_on_startup()
+
+            # 1) Create BTC intent in ORDER_UNKNOWN at t=1700003700 via ambiguous place error
+            orig_place = priv.place_order
+
+            async def _ambig_place(*args, **kwargs):
+                return OKXApiResponse(ok=False, code="51016", msg="Transport ambiguous", s_code="51016", s_msg="Transport ambiguous", data=[], transport_error=True)
+
+            priv.place_order = _ambig_place
+            res_btc = await mgr.on_signal_intent(
+                SignalIntentRequest(
+                    asset="BTC",
+                    timeframe="1h",
+                    direction="BUY",
+                    entry_type="now",
+                    signal_candle_ts=1_700_003_600,
+                    planned_entry=Decimal("44642.3"),
+                )
+            )
+            priv.place_order = orig_place
+            self.assertEqual(res_btc.status, IntentStatus.ORDER_UNKNOWN.value)
+
+            # 2) In the SAME second, ETH gets REJECTED_PREFLIGHT (higher intent id than BTC!)
+            res_eth = await mgr.on_signal_intent(
+                SignalIntentRequest(
+                    asset="ETH",
+                    timeframe="1h",
+                    direction="BUY",
+                    entry_type="now",
+                    signal_candle_ts=1_700_003_600,
+                    planned_entry=Decimal("2000"),
+                )
+            )
+            self.assertEqual(res_eth.status, IntentStatus.REJECTED_PREFLIGHT.value)
+
+            # 3) In the SAME second, OKX returns 51603 for BTC during reconciliation -> logs ERROR (secret redacted)
+            async def _not_found_51603(*args, **kwargs):
+                return OKXApiResponse(
+                    ok=False,
+                    code="51603",
+                    msg=f"Order does not exist {creds.api_secret}",
+                    s_code="51603",
+                    s_msg=f"Order does not exist {creds.api_secret}",
+                    data=[],
+                )
+
+            with patch.object(priv, "get_order", side_effect=_not_found_51603):
+                with self.assertLogs("IndicatorEngine.Execution.Manager", level="ERROR") as logs_51603:
+                    await mgr.reconcile_and_process_cancellations()
+
+            btc_after = mgr.store.get_intent_by_signal_key(res_btc.signal_key)
+            self.assertIsNotNone(btc_after)
+            self.assertEqual(btc_after.status, IntentStatus.REJECTED_EXCHANGE.value)
+            self.assertEqual(btc_after.reason_code, "ORDER_NOT_FOUND_ON_EXCHANGE")
+
+            joined_51603 = "\n".join(logs_51603.output)
+            self.assertIn(res_btc.signal_key, joined_51603)
+            self.assertIn("51603", joined_51603)
+            self.assertIn("[REDACTED]", joined_51603)
+            self.assertNotIn(creds.api_secret, joined_51603)
+
+            # last_error must reflect the newer BTC 51603 decision (NOT older ETH intent in the same second)
+            summary = mgr.get_status_summary()
+            self.assertIsNotNone(summary["last_error"])
+            self.assertEqual(summary["last_error"]["signal_key"], res_btc.signal_key)
+            self.assertEqual(summary["last_error"]["reason_code"], "ORDER_NOT_FOUND_ON_EXCHANGE")
+            self.assertEqual(summary["last_error"]["okx_code"], "51603")
+            self.assertNotIn(creds.api_secret, summary["last_error"]["okx_msg"])
+            await mgr.close()
+
+        asyncio.run(_run())
 
     def test_r3_wait_pullback_basis_uses_reference_price_and_engine_wiring(self) -> None:
         cfg = ExecutionConfig.from_config_and_env(
@@ -519,7 +642,7 @@ class ExecutionHotfixTests(unittest.TestCase):
             self.assertEqual(btc_orders[0]["ordType"], "limit")
             self.assertEqual(btc_orders[0]["px"], "46000")
 
-            # B) Flush Path 1 (_flush_pending_advice_inserts_for_asset): WTI now at 83.30 -> 90 contracts ("90")
+            # B) Flush Path 1 (_flush_pending_advice_inserts_for_asset): distinct entry_price=83.30 vs candle.close=83.40 -> 90 contracts ("90") & basis_ref_price="83.4"
             adv_wti_now = TradeAdvice(
                 action="BUY",
                 confidence="Cao",
@@ -528,7 +651,7 @@ class ExecutionHotfixTests(unittest.TestCase):
                 entry_price=83.30,
                 take_profit_1=84.13,
             )
-            c_wti = Candle(ts=ts_0, open=83.0, high=83.6, low=82.9, close=83.30)
+            c_wti = Candle(ts=ts_0, open=83.0, high=83.6, low=82.9, close=83.40)
             orch._bufs["WTI"]["1h"].push(c_wti)
             orch._pending_advice_inserts[("WTI", "1h")] = (ts_0, adv_wti_now)
             with orch._capture_execution_batch() as batch_b:
@@ -545,6 +668,17 @@ class ExecutionHotfixTests(unittest.TestCase):
             self.assertEqual(len(wti_orders), 4)  # 1 ENTRY + 3 TP reduceOnly legs
             for b in wti_orders:
                 self.assertFalse(_has_sci_notation(b))
+            import sqlite3 as _sq3
+            conn_wti = _sq3.connect(e2e_db)
+            try:
+                wti_det_row = conn_wti.execute(
+                    "SELECT details_json FROM execution_decisions WHERE signal_key = ? AND event_type = 'INTENT_APPROVED' ORDER BY id DESC LIMIT 1;",
+                    ("WTI:1h:1700003600:BUY",),
+                ).fetchone()
+            finally:
+                conn_wti.close()
+            self.assertIsNotNone(wti_det_row)
+            self.assertEqual(json.loads(wti_det_row[0])["basis_ref_price"], "83.4")
 
             # C) Flush Path 2 (_flush_one_deferred_capital_ts):
             # - ETH now with planned_entry=1413.66 matching okx_mid, but candle.close=1520 (>7% basis) -> REJECTED_BASIS_EXCEEDED
@@ -588,6 +722,52 @@ class ExecutionHotfixTests(unittest.TestCase):
             await mgr_e2e.close()
 
         asyncio.run(_run_e2e_engine_testnet())
+
+    def test_r3_zero_max_pullback_pct_from_cfg_and_env(self) -> None:
+        cfg_zero = ExecutionConfig.from_config_and_env(
+            {"EXECUTION_MODE": "SHADOW", "EXECUTION_DB_PATH": self.db_path, "execution_max_pullback_pct": "0", "EXECUTION_STALE_SEC": 900},
+            env={},
+        )
+        env_zero = ExecutionConfig.from_config_and_env(
+            {"EXECUTION_MODE": "SHADOW", "EXECUTION_DB_PATH": self.db_path, "EXECUTION_STALE_SEC": 900},
+            env={"EXECUTION_MAX_PULLBACK_PCT": "0"},
+        )
+        self.assertEqual(cfg_zero.max_pullback_pct, Decimal("0"))
+        self.assertEqual(env_zero.max_pullback_pct, Decimal("0"))
+
+        async def _run_zero():
+            okx_pub, _ = _make_offline_okx_client(clock=self.clock)
+            mgr = ExecutionManager(env_zero, okx_client=okx_pub, clock=self.clock)
+            # ETH okx_mid is 1413.65; 0% offset passes, 3% offset rejected
+            ok_exact = await mgr.on_signal_intent(
+                SignalIntentRequest(
+                    asset="ETH",
+                    timeframe="1h",
+                    direction="BUY",
+                    entry_type="wait_pullback",
+                    signal_candle_ts=1_700_003_600,
+                    planned_entry=Decimal("1413.65"),
+                    reference_price=Decimal("1413.65"),
+                )
+            )
+            self.assertEqual(ok_exact.status, IntentStatus.SHADOW_PENDING.value)
+
+            rej_3pct = await mgr.on_signal_intent(
+                SignalIntentRequest(
+                    asset="BTC",
+                    timeframe="1h",
+                    direction="SELL",
+                    entry_type="wait_pullback",
+                    signal_candle_ts=1_700_003_600,
+                    planned_entry=Decimal("46000"),
+                    reference_price=Decimal("44642.3"),
+                )
+            )
+            self.assertEqual(rej_3pct.status, IntentStatus.SHADOW_REJECTED.value)
+            self.assertEqual(rej_3pct.reason_code, "REJECTED_PULLBACK_OUT_OF_RANGE")
+            await mgr.close()
+
+        asyncio.run(_run_zero())
 
     def test_r1_position_manager_no_scientific_notation_on_round_ten_contracts(self) -> None:
         creds = _make_demo_credentials()
