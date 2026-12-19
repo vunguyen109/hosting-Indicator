@@ -1,0 +1,577 @@
+"""Offline deterministic tests for Phase 4 Execution Gateway (`EXECUTION_MODE=LIVE` & OKXPublicClient fix)."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import shutil
+import subprocess
+import tempfile
+import unittest
+from decimal import Decimal
+from pathlib import Path
+from typing import Any, Mapping
+from unittest.mock import patch
+
+import engine
+from execution import (
+    ExecutionConfig,
+    ExecutionManager,
+    ExecutionMode,
+    IntentStatus,
+    OKXApiResponse,
+    OKXCredentials,
+    OKXPrivateClient,
+    OKXPublicClient,
+    SignalIntentRequest,
+    TickerSnapshot,
+    extract_usdt_balance_snapshot,
+)
+from execution.okx_specs import OKX_INSTRUMENTS_URL
+from test_execution_phase1 import FakeClock, LIVE_OKX_SPECS, _make_offline_okx_client
+from test_execution_phase2 import FakeOKXDemoExchange
+
+
+def _make_live_creds() -> OKXCredentials:
+    creds = OKXCredentials.from_env(
+        ExecutionMode.LIVE,
+        env={
+            "OKX_LIVE_API_KEY": "live-key-id",
+            "OKX_LIVE_API_SECRET": "live-secret-very-private",
+            "OKX_LIVE_API_PASSPHRASE": "live-pass-very-private",
+        },
+        live_armed=True,
+    )
+    assert creds is not None
+    return creds
+
+
+def _make_live_config(
+    db_path: str,
+    live_armed: bool = True,
+    equity_usdt: str = "100.0",
+    min_equity_usdt: str = "50.0",
+    max_active_positions: str = "3",
+    max_dca: str = "2",
+    kill_switch: bool = False,
+) -> ExecutionConfig:
+    env = {
+        "EXECUTION_MODE": "LIVE",
+        "EXECUTION_LIVE_ARMED": "true" if live_armed else "false",
+        "EXECUTION_DB_PATH": db_path,
+        "EXECUTION_EQUITY_USDT": equity_usdt,
+        "EXECUTION_MIN_EQUITY_USDT": min_equity_usdt,
+        "EXECUTION_MAX_ACTIVE_POSITIONS": max_active_positions,
+        "EXECUTION_MAX_DCA_PER_POSITION": max_dca,
+        "EXECUTION_MAX_BASIS_PCT": "0.02",
+        "EXECUTION_STALE_SEC": "900",
+        "EXECUTION_RECONCILE_SEC": "30",
+        "EXECUTION_KILL_SWITCH": "true" if kill_switch else "false",
+    }
+    return ExecutionConfig.from_config_and_env(
+        {
+            "X5DCA_LEVERAGE": 5,
+            "X5DCA_INITIAL_MARGIN_PCT": 0.15,
+            "X5DCA_MAX_ACTIVE_POSITIONS": 5,
+            "X5DCA_DCA_MARGIN_LOSS_TRIGGER": 0.80,
+            "X5DCA_DCA_NOTIONAL_PCT": 0.25,
+            "TRACK_PENDING_EXPIRY_CANDLES": {"1h": 5, "4h": 5},
+        },
+        env=env,
+    )
+
+
+class FakeOKXLiveExchange(FakeOKXDemoExchange):
+    """Stateful OKX V5 Live REST simulator asserting absence of `x-simulated-trading` header."""
+
+    def __init__(self, creds: OKXCredentials, pos_mode: str = "net_mode", acct_lv: str = "2") -> None:
+        super().__init__(creds=creds, pos_mode=pos_mode)
+        self.acct_lv: str | None = acct_lv
+        self.usdt_avail = "100.0"
+        self.usdt_eq = "100.0"
+        self.seen_sim_headers: list[str | None] = []
+
+    async def handle_request(
+        self,
+        method: str,
+        url: str,
+        headers: Mapping[str, str],
+        body_str: str,
+    ) -> tuple[int, Any]:
+        # Capture header check before delegating (strip simulated check mismatch)
+        self.seen_sim_headers.append(headers.get("x-simulated-trading"))
+        if headers.get("x-simulated-trading") is not None:
+            return 400, {"code": "50119", "msg": "unexpected simulated header on LIVE", "data": []}
+
+        # Override account/config and account/balance to test acctLv and independent equity vs availBal
+        if method.upper() == "GET" and "/api/v5/account/config" in url:
+            self.requests.append({"method": method, "url": url, "headers": dict(headers), "body": body_str})
+            fault = self._pop_fault("GET:/api/v5/account/config")
+            if isinstance(fault, BaseException):
+                raise fault
+            if isinstance(fault, tuple):
+                return fault
+            if callable(fault):
+                res = fault(method, "/api/v5/account/config", {}, {})
+                if res is not None:
+                    return res
+            row: dict[str, Any] = {"posMode": self.pos_mode}
+            if self.acct_lv is not None:
+                row["acctLv"] = self.acct_lv
+            return 200, {"code": "0", "msg": "", "data": [row]}
+
+        if method.upper() == "GET" and "/api/v5/account/balance" in url:
+            self.requests.append({"method": method, "url": url, "headers": dict(headers), "body": body_str})
+            fault = self._pop_fault("GET:/api/v5/account/balance")
+            if isinstance(fault, BaseException):
+                raise fault
+            if isinstance(fault, tuple):
+                return fault
+            if callable(fault):
+                res = fault(method, "/api/v5/account/balance", {}, {})
+                if res is not None:
+                    return res
+            return 200, {
+                "code": "0",
+                "msg": "",
+                "data": [
+                    {
+                        "totalEq": self.usdt_eq,
+                        "details": [
+                            {
+                                "ccy": "USDT",
+                                "availBal": self.usdt_avail,
+                                "eq": self.usdt_eq,
+                            }
+                        ],
+                    }
+                ],
+            }
+
+        # Reuse parent logic for order/algo/position endpoints with a temporary simulated header bypass
+        patched_headers = dict(headers)
+        patched_headers["x-simulated-trading"] = "1"
+        return await super().__call__(method, url, patched_headers, body_str)
+
+
+class _FakeAiohttpResp:
+    def __init__(self, payload: dict[str, Any], status: int = 200) -> None:
+        self.status = status
+        self._payload = payload
+
+    async def json(self, content_type: Any = None) -> dict[str, Any]:
+        return self._payload
+
+    async def __aenter__(self) -> _FakeAiohttpResp:
+        return self
+
+    async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> bool:
+        return False
+
+
+class _FakeAiohttpSession:
+    def __init__(self, payload: dict[str, Any]) -> None:
+        self.closed = False
+        self.calls: list[dict[str, Any]] = []
+        self._payload = payload
+
+    def get(self, url: str, params: Any = None, headers: Any = None, timeout: Any = None) -> _FakeAiohttpResp:
+        self.calls.append({"url": url, "params": params, "headers": headers})
+        return _FakeAiohttpResp(self._payload)
+
+
+class Phase4LiveExecutionTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.db_path = str(Path(self._tmp.name) / "live_exec.db")
+        self.clock = FakeClock(1_700_003_600.0)
+        self.creds = _make_live_creds()
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def _build_live_manager(
+        self,
+        *,
+        live_armed: bool = True,
+        min_equity_usdt: str = "50.0",
+        max_active_positions: str = "3",
+        max_dca: str = "2",
+        acct_lv: str = "2",
+        pos_mode: str = "net_mode",
+        kill_switch: bool = False,
+        db_path: str | None = None,
+    ) -> tuple[ExecutionManager, FakeOKXLiveExchange]:
+        cfg = _make_live_config(
+            db_path or self.db_path,
+            live_armed=live_armed,
+            min_equity_usdt=min_equity_usdt,
+            max_active_positions=max_active_positions,
+            max_dca=max_dca,
+            kill_switch=kill_switch,
+        )
+        exchange = FakeOKXLiveExchange(self.creds, pos_mode=pos_mode, acct_lv=acct_lv)
+        pub_client, _ = _make_offline_okx_client(self.clock)
+        priv_client = (
+            OKXPrivateClient(
+                self.creds,
+                simulated=False,
+                allow_live=True,
+                requester=exchange.handle_request,
+                clock=self.clock,
+            )
+            if live_armed
+            else None
+        )
+        mgr = ExecutionManager(
+            cfg,
+            okx_client=pub_client,
+            private_client=priv_client,
+            clock=self.clock,
+        )
+        return mgr, exchange
+
+    def test_r1_public_client_simulated_headers_and_ct_mult(self) -> None:
+        async def _run() -> None:
+            demo_pub = OKXPublicClient(simulated=True)
+            live_pub = OKXPublicClient(simulated=False)
+            self.assertTrue(demo_pub.is_simulated)
+            self.assertEqual(demo_pub.request_headers, {"x-simulated-trading": "1"})
+            self.assertFalse(live_pub.is_simulated)
+            self.assertEqual(live_pub.request_headers, {})
+
+            # Verify actual session.get receives header strictly for simulated=True
+            payload = {"code": "0", "data": [LIVE_OKX_SPECS["BRENT"]]}
+            demo_sess = _FakeAiohttpSession(payload)
+            live_sess = _FakeAiohttpSession(payload)
+            demo_pub.attach_session(demo_sess)  # type: ignore[arg-type]
+            live_pub.attach_session(live_sess)  # type: ignore[arg-type]
+
+            await demo_pub._get_json(OKX_INSTRUMENTS_URL)
+            await live_pub._get_json(OKX_INSTRUMENTS_URL)
+            self.assertEqual(demo_sess.calls[0]["headers"], {"x-simulated-trading": "1"})
+            self.assertIsNone(live_sess.calls[0]["headers"])
+
+            # Verify parse_instrument multiplies ctVal * ctMult and rejects invalid ctMult
+            raw_mult = dict(LIVE_OKX_SPECS["BRENT"], ctVal="0.01", ctMult="10")
+            parsed = OKXPublicClient.parse_instrument(raw_mult)
+            assert parsed is not None
+            self.assertEqual(parsed.ct_val, Decimal("0.10"))
+
+            raw_default = dict(LIVE_OKX_SPECS["BRENT"], ctVal="0.01")
+            raw_default.pop("ctMult", None)
+            parsed_def = OKXPublicClient.parse_instrument(raw_default)
+            assert parsed_def is not None
+            self.assertEqual(parsed_def.ct_val, Decimal("0.01"))
+
+            for bad_mult in ("0", "-1", "abc"):
+                raw_bad = dict(LIVE_OKX_SPECS["BRENT"], ctMult=bad_mult)
+                self.assertIsNone(OKXPublicClient.parse_instrument(raw_bad))
+
+            # Verify ExecutionManager passes simulated flag to auto-created OKXPublicClient
+            t_cfg = ExecutionConfig.from_config_and_env({"EXECUTION_MODE": "TESTNET", "EXECUTION_DB_PATH": str(Path(self._tmp.name) / "t.db")}, env={})
+            l_cfg = _make_live_config(str(Path(self._tmp.name) / "l.db"))
+            s_cfg = ExecutionConfig.from_config_and_env({"EXECUTION_MODE": "SHADOW", "EXECUTION_DB_PATH": str(Path(self._tmp.name) / "s.db")}, env={})
+            t_mgr = ExecutionManager(t_cfg, clock=self.clock, env={})
+            l_mgr = ExecutionManager(l_cfg, clock=self.clock, env={})
+            s_mgr = ExecutionManager(s_cfg, clock=self.clock, env={})
+            assert t_mgr.okx_client is not None and l_mgr.okx_client is not None and s_mgr.okx_client is not None
+            self.assertTrue(t_mgr.okx_client.is_simulated)
+            self.assertFalse(l_mgr.okx_client.is_simulated)
+            self.assertFalse(s_mgr.okx_client.is_simulated)
+            await t_mgr.close()
+            await l_mgr.close()
+            await s_mgr.close()
+
+        asyncio.run(_run())
+
+    def test_r2_credentials_isolation_arming_gate_and_balance_helper(self) -> None:
+        async def _run() -> None:
+            mixed_env = {
+                "OKX_API_KEY": "legacy-key",
+                "OKX_API_SECRET": "legacy-secret",
+                "OKX_API_PASSPHRASE": "legacy-pass",
+                "OKX_DEMO_API_KEY": "demo-key",
+                "OKX_DEMO_API_SECRET": "demo-secret",
+                "OKX_DEMO_API_PASSPHRASE": "demo-pass",
+                "OKX_LIVE_API_KEY": "live-key-only",
+                "OKX_LIVE_API_SECRET": "live-secret-only",
+                "OKX_LIVE_API_PASSPHRASE": "live-pass-only",
+            }
+            # LIVE unarmed MUST return None even when OKX_LIVE_* exist
+            self.assertIsNone(OKXCredentials.from_env(ExecutionMode.LIVE, env=mixed_env, live_armed=False))
+            # LIVE armed MUST ignore OKX_DEMO_* and OKX_API_*
+            live_c = OKXCredentials.from_env(ExecutionMode.LIVE, env=mixed_env, live_armed=True)
+            assert live_c is not None
+            self.assertEqual(live_c.api_key, "live-key-only")
+            self.assertIsNone(
+                OKXCredentials.from_env(
+                    ExecutionMode.LIVE,
+                    env={k: v for k, v in mixed_env.items() if not k.startswith("OKX_LIVE_")},
+                    live_armed=True,
+                )
+            )
+
+            # OKXPrivateClient fails closed without allow_live=True
+            with self.assertRaises(RuntimeError):
+                OKXPrivateClient(self.creds, simulated=False)
+            with self.assertRaises(RuntimeError):
+                OKXPrivateClient(self.creds, simulated=False, allow_live=False)
+
+            # Cross-mode client attachment rejected
+            pub_client, _ = _make_offline_okx_client(self.clock)
+            sim_priv = OKXPrivateClient(self.creds, simulated=True, clock=self.clock)
+            live_priv = OKXPrivateClient(self.creds, simulated=False, allow_live=True, clock=self.clock)
+            with self.assertRaises(ValueError):
+                ExecutionManager(_make_live_config(self.db_path), okx_client=pub_client, private_client=sim_priv, clock=self.clock)
+            with self.assertRaises(ValueError):
+                ExecutionManager(
+                    ExecutionConfig.from_config_and_env({"EXECUTION_MODE": "TESTNET", "EXECUTION_DB_PATH": self.db_path}, env={}),
+                    okx_client=pub_client,
+                    private_client=live_priv,
+                    clock=self.clock,
+                )
+
+            # Unarmed LIVE ExecutionManager stays fail-closed
+            unarmed_mgr, _ = self._build_live_manager(live_armed=False, db_path=str(Path(self._tmp.name) / "unarmed.db"))
+            self.assertFalse(unarmed_mgr.is_live)
+            self.assertFalse(unarmed_mgr.is_exchange_mode)
+            self.assertIsNone(unarmed_mgr.private_client)
+            rej = await unarmed_mgr.on_signal_intent(
+                SignalIntentRequest("BTC", "1h", "BUY", "now", 1_700_003_600, Decimal("44642.3"))
+            )
+            assert rej is not None
+            self.assertEqual(rej.status, IntentStatus.SHADOW_REJECTED.value)
+            self.assertEqual(rej.reason_code, "REJECTED_MODE_NOT_ENABLED")
+
+            # SSOT balance snapshot extractor
+            ok_resp = OKXApiResponse(
+                ok=True, code="0", msg="", s_code="", s_msg="",
+                data=[{"totalEq": "98.5", "details": [{"ccy": "USDT", "availBal": "60.25", "eq": "97.10"}]}],
+            )
+            self.assertEqual(extract_usdt_balance_snapshot(ok_resp), (Decimal("60.25"), Decimal("97.10")))
+            fb_resp = OKXApiResponse(
+                ok=True, code="0", msg="", s_code="", s_msg="",
+                data=[{"totalEq": "88.0", "details": [{"ccy": "USDT", "availBal": "40.0"}]}],
+            )
+            self.assertEqual(extract_usdt_balance_snapshot(fb_resp), (Decimal("40.0"), Decimal("88.0")))
+            bad_resp = OKXApiResponse(
+                ok=True, code="0", msg="", s_code="", s_msg="",
+                data=[{"totalEq": "", "details": [{"ccy": "USDT", "availBal": "40.0"}]}],
+            )
+            self.assertIsNone(extract_usdt_balance_snapshot(bad_resp))
+            await unarmed_mgr.close()
+
+        asyncio.run(_run())
+
+    def test_r3_startup_guards_min_equity_and_acct_lv(self) -> None:
+        async def _run() -> None:
+            # 1) min_equity_usdt <= 0 fails startup and rejects new intents
+            m0, ex0 = self._build_live_manager(min_equity_usdt="0", db_path=str(Path(self._tmp.name) / "m0.db"))
+            self.assertFalse(await m0.reconcile_on_startup())
+            rej0 = await m0.on_signal_intent(
+                SignalIntentRequest("BTC", "1h", "BUY", "now", 1_700_003_600, Decimal("44642.3"))
+            )
+            assert rej0 is not None
+            self.assertEqual(rej0.reason_code, "REJECTED_LIVE_CONFIG_INVALID")
+            self.assertEqual(ex0.requests, [])
+
+            # 2) acctLv == "1" (Simple Spot) blocked
+            m1, _ = self._build_live_manager(acct_lv="1", db_path=str(Path(self._tmp.name) / "m1.db"))
+            self.assertFalse(await m1.reconcile_on_startup())
+
+            # 3) missing acctLv blocked in LIVE
+            m_none, _ = self._build_live_manager(acct_lv="2", db_path=str(Path(self._tmp.name) / "mn.db"))
+            # Force None acctLv on exchange
+            m_none_ex = FakeOKXLiveExchange(self.creds, pos_mode="net_mode", acct_lv="2")
+            m_none_ex.acct_lv = None
+            m_none.private_client = OKXPrivateClient(
+                self.creds, simulated=False, allow_live=True, requester=m_none_ex.handle_request, clock=self.clock
+            )
+            self.assertFalse(await m_none.reconcile_on_startup())
+
+            # 4) acctLv == "2" succeeds and sends NO x-simulated-trading header
+            m2, ex2 = self._build_live_manager(acct_lv="2", db_path=str(Path(self._tmp.name) / "m2.db"))
+            self.assertTrue(await m2.reconcile_on_startup())
+            self.assertTrue(all(h is None for h in ex2.seen_sim_headers))
+            summary = m2.get_status_summary()
+            self.assertTrue(summary["live_armed"])
+            self.assertEqual(summary["acct_lv"], "2")
+            self.assertEqual(summary["min_equity_usdt"], "50")
+            self.assertEqual(summary["last_equity_usdt"], "100")
+            self.assertFalse(summary["equity_floor_breached"])
+
+            for m in (m0, m1, m_none, m2):
+                await m.close()
+
+        asyncio.run(_run())
+
+    def test_r3_pre_entry_guards_and_max_3_slots(self) -> None:
+        async def _run() -> None:
+            mgr, ex = self._build_live_manager(min_equity_usdt="50", max_active_positions="3")
+            self.assertTrue(await mgr.reconcile_on_startup())
+
+            # 1) Equity below floor -> REJECTED_EQUITY_FLOOR (no set_leverage / place_order)
+            ex.usdt_eq = "49.5"
+            ex.usdt_avail = "49.5"
+            r_floor = await mgr.on_signal_intent(
+                SignalIntentRequest("BTC", "1h", "BUY", "now", 1_700_003_600, Decimal("44642.3"))
+            )
+            assert r_floor is not None
+            self.assertEqual(r_floor.status, IntentStatus.REJECTED_PREFLIGHT.value)
+            self.assertEqual(r_floor.reason_code, "REJECTED_EQUITY_FLOOR")
+            self.assertTrue(mgr.get_status_summary()["equity_floor_breached"])
+            self.assertEqual(ex.leverage_settings, {})
+            self.assertEqual(ex.orders, {})
+
+            # 2) Equity ok, availBal insufficient for entry margin * 1.05 -> REJECTED_INSUFFICIENT_BALANCE
+            ex.usdt_eq = "100.0"
+            ex.usdt_avail = "10.0"
+            r_bal = await mgr.on_signal_intent(
+                SignalIntentRequest("ETH", "1h", "BUY", "now", 1_700_003_600, Decimal("1413.70"))
+            )
+            assert r_bal is not None
+            self.assertEqual(r_bal.reason_code, "REJECTED_INSUFFICIENT_BALANCE")
+            self.assertEqual(ex.orders, {})
+
+            # 3) Balance API error -> REJECTED_BALANCE_UNAVAILABLE
+            ex.queue_fault("GET:/api/v5/account/balance", asyncio.TimeoutError("bal down"))
+            r_err = await mgr.on_signal_intent(
+                SignalIntentRequest("XAU", "1h", "BUY", "now", 1_700_003_600, Decimal("3795.9"))
+            )
+            assert r_err is not None
+            self.assertEqual(r_err.reason_code, "REJECTED_BALANCE_UNAVAILABLE")
+
+            # 4) Sufficient balance -> 3 entries placed (fresh signal keys), 4th blocked by EXECUTION_MAX_ACTIVE_POSITIONS=3
+            ex.usdt_eq = "100.0"
+            ex.usdt_avail = "100.0"
+            for asset, px in (("BTC", "44642.3"), ("ETH", "1413.70"), ("XAU", "3795.9")):
+                ok_int = await mgr.on_signal_intent(
+                    SignalIntentRequest(asset, "1h", "BUY", "now", 1_700_003_601, Decimal(px))
+                )
+                assert ok_int is not None
+                self.assertEqual(ok_int.status, IntentStatus.FILLED.value)
+            r_slot = await mgr.on_signal_intent(
+                SignalIntentRequest("XAG", "1h", "BUY", "now", 1_700_003_601, Decimal("46.32"))
+            )
+            assert r_slot is not None
+            self.assertEqual(r_slot.status, IntentStatus.REJECTED_PREFLIGHT.value)
+            self.assertEqual(r_slot.reason_code, "REJECTED_MAX_SLOTS")
+            self.assertTrue(all(h is None for h in ex.seen_sim_headers))
+            await mgr.close()
+
+        asyncio.run(_run())
+
+    def test_r3_dca_blocked_at_equity_floor_while_tp1_be_sl_preserved(self) -> None:
+        async def _run() -> None:
+            mgr, ex = self._build_live_manager(min_equity_usdt="50", max_active_positions="3")
+            self.assertTrue(await mgr.reconcile_on_startup())
+
+            btc = await mgr.on_signal_intent(
+                SignalIntentRequest("BTC", "1h", "BUY", "now", 1_700_003_600, Decimal("44642.3"))
+            )
+            assert btc is not None and btc.status == IntentStatus.FILLED.value
+            assert mgr.store is not None
+
+            # Drop equity below floor (45 < 50) while leaving enough availBal so only equity floor triggers
+            ex.usdt_eq = "45.0"
+            ex.usdt_avail = "40.0"
+
+            # Feed a closed candle dropping -18% (beyond -16% DCA1 trigger at 5x/-80%)
+            drop_ts = 1_700_007_200
+            mgr.on_closed_candle(
+                "BTC",
+                "1h",
+                drop_ts,
+                latest_advice_validity_status="fresh",
+                candle_ohlc=(44642.0, 44650.0, 36000.0, 37000.0),
+            )
+            await mgr.reconcile_and_process_cancellations()
+
+            # DCA_1 MUST NOT be placed, event DCA_REJECTED_EQUITY_FLOOR MUST be recorded
+            self.assertIsNone(mgr.store.get_order_by_role(btc.signal_key, "DCA_1"))
+            self.assertTrue(mgr.get_status_summary()["equity_floor_breached"])
+            decisions = mgr.store.list_decisions(btc.signal_key)
+            self.assertTrue(any(d.event_type == "DCA_REJECTED_EQUITY_FLOOR" for d in decisions))
+
+            # Protective TP1 fill MUST STILL lock DCA and place BE_SL while equity < 50
+            tp1 = mgr.store.get_order_by_role(btc.signal_key, "TP1_G0")
+            assert tp1 is not None
+            ex.simulate_order_fill(tp1.cl_ord_id, fill_sz=tp1.sz, fill_px=tp1.px)
+            with patch.object(
+                mgr.okx_client,
+                "get_ticker",
+                return_value=TickerSnapshot("BTC-USDT-SWAP", Decimal("45090.0"), Decimal("45092.0"), Decimal("45091.0"), self.clock.now),
+            ):
+                await mgr.reconcile_and_process_cancellations()
+
+            btc_after = mgr.store.get_intent_by_signal_key(btc.signal_key)
+            assert btc_after is not None and btc_after.position_state is not None
+            self.assertTrue(btc_after.position_state.get("dca_locked"))
+            be_sl = mgr.store.get_order_by_role(btc.signal_key, "BE_SL")
+            assert be_sl is not None and be_sl.exchange_state == "live"
+            await mgr.close()
+
+        asyncio.run(_run())
+
+    def test_r3_dashboard_render_execution_summary_live_states(self) -> None:
+        node_bin = shutil.which("node")
+        if not node_bin:
+            self.skipTest("node binary not available")
+
+        async def _run() -> None:
+            mgr, ex = self._build_live_manager(min_equity_usdt="50")
+            self.assertTrue(await mgr.reconcile_on_startup())
+            orch = type("_StubOrch", (), {"execution_manager": mgr})()
+            srv = engine.DashboardServer(orch, "127.0.0.1", 0)
+            html_resp = await srv.handle_index(None)
+            assert html_resp.text is not None
+            start_idx = html_resp.text.index("function renderExecutionSummary(es) {")
+            end_idx = html_resp.text.index("\n    function renderPerformance(data) {", start_idx)
+            fn_src = html_resp.text[start_idx:end_idx]
+            js_probe = fn_src + """
+function testRender(es) {
+  const els = {
+    executionSummaryBar: { style: {} },
+    execSumMode: { textContent: '' },
+    execSumSlots: { textContent: '' },
+    execSumCounts: { textContent: '' },
+    execSumErr: { style: {}, textContent: '' }
+  };
+  global.document = { getElementById: (id) => els[id] || null };
+  renderExecutionSummary(es);
+  return { mode: els.execSumMode.textContent, slots: els.execSumSlots.textContent };
+}
+console.log(JSON.stringify({
+  unarmed: testRender({ mode: 'LIVE', enabled: true, live_armed: false, startup_reconciled: false }),
+  armed_pending: testRender({ mode: 'LIVE', enabled: true, live_armed: true, startup_reconciled: false }),
+  armed_ok: testRender({ mode: 'LIVE', enabled: true, live_armed: true, startup_reconciled: true }),
+  floor_tripped: testRender({ mode: 'LIVE', enabled: true, live_armed: true, startup_reconciled: true, equity_floor_breached: true }),
+}));
+"""
+            proc = subprocess.run([node_bin, "-e", js_probe], capture_output=True, text=True, timeout=15)
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+            out = json.loads(proc.stdout)
+            self.assertIn("Chặn đặt lệnh (Fail-Closed)", out["unarmed"]["mode"])
+            self.assertIn("Armed · Chưa Reconcile", out["armed_pending"]["mode"])
+            self.assertIn("Armed · Reconciled", out["armed_ok"]["mode"])
+            self.assertIn("EQUITY FLOOR TRIPPED", out["floor_tripped"]["mode"])
+            await mgr.close()
+
+        asyncio.run(_run())
+
+    def test_r4_orchestrator_uses_is_exchange_mode_for_live_reconcile(self) -> None:
+        async def _run() -> None:
+            mgr, ex = self._build_live_manager(min_equity_usdt="50")
+            orch = object.__new__(engine.Orchestrator)
+            orch.execution_manager = mgr
+            await orch._reconcile_execution_if_exchange()
+            self.assertTrue(mgr._startup_reconciled)
+            self.assertTrue(all(h is None for h in ex.seen_sim_headers))
+            await mgr.close()
+
+        asyncio.run(_run())
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -12,7 +12,12 @@ from execution.models import (
     ExecutionOrder,
     make_client_order_id,
 )
-from execution.okx_private import OKXApiResponse, OKXPrivateClient, redact_okx_secrets
+from execution.okx_private import (
+    OKXApiResponse,
+    OKXPrivateClient,
+    extract_usdt_balance_snapshot,
+    redact_okx_secrets,
+)
 from execution.okx_specs import OKXPublicClient
 from execution.sizing import (
     build_tp_ladder_for_position,
@@ -1291,15 +1296,30 @@ class PositionLifecycleManager:
 
             # 1) Fetch USDT balance BEFORE final live TP1 gate [Major 1]
             bal_resp = await self.private_client.get_balance("USDT")
-            if not bal_resp.ok or not bal_resp.data:
+            bal_snap = extract_usdt_balance_snapshot(bal_resp)
+            if bal_snap is None:
                 all_verified = False
                 break
-            avail_usdt = Decimal("0")
-            for item in bal_resp.data[0].get("details", []):
-                if str(item.get("ccy", "") or "").strip().upper() == "USDT":
-                    avail_usdt = parse_non_negative_decimal(item.get("availBal")) or Decimal("0")
-                    break
-            req_margin = ((dca_qty * exec_ref_px * spec.ct_val) / self.config.leverage) * Decimal("1.05")
+            avail_usdt, equity_usdt = bal_snap
+            if self.config.min_equity_usdt > Decimal("0") and equity_usdt < self.config.min_equity_usdt:
+                self.store.merge_position_state(
+                    intent.signal_key,
+                    updates={"dca_trigger_reset": False},
+                    remove_candle_ts=c_ts,
+                    now_ts=int(self._clock()),
+                    event_type="DCA_REJECTED_EQUITY_FLOOR",
+                    details={
+                        "equity_usdt": format_decimal_plain(equity_usdt),
+                        "min_equity_usdt": format_decimal_plain(self.config.min_equity_usdt),
+                    },
+                )
+                logger.warning(
+                    f"[Execution.{self.config.mode.value}] DCA_REJECTED_EQUITY_FLOOR [{intent.signal_key}] "
+                    f"equity={format_decimal_plain(equity_usdt)} min_equity={format_decimal_plain(self.config.min_equity_usdt)}"
+                )
+                any_updated = True
+                continue
+            req_margin = ((dca_qty * exec_ref_px * spec.ct_val) / self.config.leverage) * self.config.entry_margin_buffer_mult
             if avail_usdt < req_margin:
                 self.store.merge_position_state(
                     intent.signal_key,

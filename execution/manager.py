@@ -1,4 +1,4 @@
-"""Single Source of Truth orchestrator for Execution Gateway (Phase 2: OFF -> SHADOW -> TESTNET)."""
+"""Single Source of Truth orchestrator for Execution Gateway (OFF -> SHADOW -> TESTNET -> LIVE)."""
 
 from __future__ import annotations
 
@@ -21,7 +21,13 @@ from execution.models import (
     make_signal_key,
     timeframe_rank,
 )
-from execution.okx_private import OKXApiResponse, OKXCredentials, OKXPrivateClient, redact_okx_secrets
+from execution.okx_private import (
+    OKXApiResponse,
+    OKXCredentials,
+    OKXPrivateClient,
+    extract_usdt_balance_snapshot,
+    redact_okx_secrets,
+)
 from execution.okx_specs import OKXPublicClient
 from execution.position_manager import (
     RECON_UNVERIFIED as _RECON_UNVERIFIED,
@@ -112,6 +118,10 @@ class ExecutionManager:
         self.private_client: Optional[OKXPrivateClient] = None
         self._startup_reconciled: bool = False
         self._pos_mode: Optional[str] = None
+        self._acct_lv: Optional[str] = None
+        self._last_equity_usdt: Optional[Decimal] = None
+        self._last_avail_usdt: Optional[Decimal] = None
+        self._equity_floor_breached: bool = False
         self._configured_leverage: set[tuple[str, Optional[str], str]] = set()
         self._reconcile_halted_assets: set[str] = set()
 
@@ -123,18 +133,30 @@ class ExecutionManager:
         else:
             db_target = self.config.db_path or "signal_tracker.db"
             self.store = store or ExecutionStore(db_target)
-            self.okx_client = okx_client or OKXPublicClient(clock=self._clock)
+            self.okx_client = okx_client or OKXPublicClient(
+                clock=self._clock,
+                simulated=(self.config.mode == ExecutionMode.TESTNET),
+            )
             self._sim_cfg = self.config.to_x5_sim_config()
             self.position_manager: Optional[PositionLifecycleManager] = None
-            if self.config.mode == ExecutionMode.TESTNET:
+            if self.is_exchange_mode:
                 if private_client is not None:
+                    if self.is_live and getattr(private_client, "_simulated", True):
+                        raise ValueError("Cannot attach simulated OKXPrivateClient in LIVE mode")
+                    if self.is_testnet and not getattr(private_client, "_simulated", True):
+                        raise ValueError("Cannot attach non-simulated OKXPrivateClient in TESTNET mode")
                     self.private_client = private_client
                 else:
-                    creds = credentials or OKXCredentials.from_env(self.config.mode, env=env)
+                    creds = credentials or OKXCredentials.from_env(
+                        self.config.mode,
+                        env=env,
+                        live_armed=self.config.live_armed,
+                    )
                     if creds is not None:
                         self.private_client = OKXPrivateClient(
                             creds,
-                            simulated=True,
+                            simulated=self.is_testnet,
+                            allow_live=self.is_live,
                             base_url=self.config.okx_base_url,
                             clock=self._clock,
                         )
@@ -154,6 +176,14 @@ class ExecutionManager:
     @property
     def is_testnet(self) -> bool:
         return self.config.mode == ExecutionMode.TESTNET
+
+    @property
+    def is_live(self) -> bool:
+        return self.config.mode == ExecutionMode.LIVE and bool(self.config.live_armed)
+
+    @property
+    def is_exchange_mode(self) -> bool:
+        return self.is_testnet or self.is_live
 
     def _get_lock(self) -> asyncio.Lock:
         if self._async_lock is None:
@@ -190,8 +220,8 @@ class ExecutionManager:
         )
 
     async def reconcile_on_startup(self) -> bool:
-        """Fetch OKX Demo posMode and synchronize persisted state before permitting new TESTNET entries."""
-        if not self.is_enabled or not self.is_testnet or self.store is None:
+        """Fetch OKX account config and synchronize persisted state before permitting new exchange entries."""
+        if not self.is_enabled or not self.is_exchange_mode or self.store is None:
             return True
         async with self._get_lock():
             return await self._startup_sync_locked()
@@ -205,7 +235,7 @@ class ExecutionManager:
             "closed_positions": 0,
             "halted_assets": [],
         }
-        if not self.is_enabled or not self.is_testnet or self.store is None:
+        if not self.is_enabled or not self.is_exchange_mode or self.store is None:
             return summary
         async with self._get_lock():
             if not self._startup_reconciled:
@@ -219,34 +249,57 @@ class ExecutionManager:
             return summary
 
     async def _startup_sync_locked(self, summary: Optional[dict[str, Any]] = None) -> bool:
+        mode_tag = self.config.mode.value
+        if self.is_live and self.config.min_equity_usdt <= Decimal("0"):
+            self._startup_reconciled = False
+            logger.error(f"[Execution.{mode_tag}] Startup reconciliation failed: EXECUTION_MIN_EQUITY_USDT must be > 0 in LIVE mode.")
+            return False
+
         if self.private_client is None or not self.private_client.has_credentials:
             self._startup_reconciled = False
-            logger.error("[Execution.TESTNET] Startup reconciliation failed: missing OKX_DEMO_* credentials.")
+            cred_hint = "OKX_LIVE_*" if self.is_live else "OKX_DEMO_*"
+            logger.error(f"[Execution.{mode_tag}] Startup reconciliation failed: missing {cred_hint} credentials.")
             return False
 
         cfg_resp = await self.private_client.get_account_config()
         if not cfg_resp.ok or not cfg_resp.data:
             self._startup_reconciled = False
             logger.warning(
-                f"[Execution.TESTNET] Failed to load OKX account config: code={cfg_resp.code} msg={self._safe_error_msg(cfg_resp.msg)}"
+                f"[Execution.{mode_tag}] Failed to load OKX account config: code={cfg_resp.code} msg={self._safe_error_msg(cfg_resp.msg)}"
             )
             return False
 
         pos_mode = str(cfg_resp.data[0].get("posMode", "") or "").strip().lower()
         if pos_mode not in ("net_mode", "long_short_mode"):
             self._startup_reconciled = False
-            logger.warning(f"[Execution.TESTNET] Unsupported OKX posMode={pos_mode!r}; blocking new entries.")
+            logger.warning(f"[Execution.{mode_tag}] Unsupported OKX posMode={pos_mode!r}; blocking new entries.")
+            return False
+
+        acct_lv = str(cfg_resp.data[0].get("acctLv", "") or "").strip()
+        if self.is_live:
+            if acct_lv not in ("2", "3", "4"):
+                self._startup_reconciled = False
+                logger.error(
+                    f"[Execution.{mode_tag}] Unsupported OKX acctLv={acct_lv!r}; LIVE requires margin mode ('2','3','4')."
+                )
+                return False
+        elif acct_lv and acct_lv not in ("2", "3", "4"):
+            self._startup_reconciled = False
+            logger.warning(
+                f"[Execution.{mode_tag}] Unsupported OKX acctLv={acct_lv!r}; blocking new entries."
+            )
             return False
 
         self._pos_mode = pos_mode
+        self._acct_lv = acct_lv or None
         self._configured_leverage.clear()
         sync_ok = await self._reconcile_exchange_locked(summary=summary)
         self._startup_reconciled = bool(sync_ok)
         if not sync_ok:
-            logger.warning("[Execution.TESTNET] Startup exchange reconciliation incomplete; waiting for retry.")
+            logger.warning(f"[Execution.{mode_tag}] Startup exchange reconciliation incomplete; waiting for retry.")
         else:
             logger.info(
-                f"[Execution.TESTNET] Startup reconciliation succeeded (posMode={pos_mode}, halted_assets={sorted(self._reconcile_halted_assets)})."
+                f"[Execution.{mode_tag}] Startup reconciliation succeeded (posMode={pos_mode}, acctLv={self._acct_lv}, halted_assets={sorted(self._reconcile_halted_assets)})."
             )
         return self._startup_reconciled
 
@@ -415,11 +468,43 @@ class ExecutionManager:
 
         newly_halted = halted - self._reconcile_halted_assets
         cleared = self._reconcile_halted_assets - halted
+        mode_tag = self.config.mode.value
         for a in sorted(newly_halted):
-            logger.error(f"[Execution.TESTNET] Untracked exchange position/order detected for {a}; halting new entries.")
+            logger.error(f"[Execution.{mode_tag}] Untracked exchange position/order detected for {a}; halting new entries.")
         for a in sorted(cleared):
-            logger.info(f"[Execution.TESTNET] Untracked exchange drift cleared for {a}; resuming entries.")
+            logger.info(f"[Execution.{mode_tag}] Untracked exchange drift cleared for {a}; resuming entries.")
         self._reconcile_halted_assets = halted
+
+        # Step 4 (after cancel/TP/BE_SL/cleanup): refresh USDT balance & equity floor telemetry
+        if self.is_live or self.config.min_equity_usdt > Decimal("0"):
+            bal_resp = await self.private_client.get_balance("USDT")
+            bal_snap = extract_usdt_balance_snapshot(bal_resp)
+            if bal_snap is None:
+                if self.is_live:
+                    all_verified = False
+                logger.warning(
+                    f"[Execution.{mode_tag}] Balance snapshot unavailable during reconcile: code={bal_resp.code} msg={self._safe_error_msg(bal_resp.msg)}"
+                )
+            else:
+                avail_usdt, equity_usdt = bal_snap
+                self._last_avail_usdt = avail_usdt
+                self._last_equity_usdt = equity_usdt
+                was_breached = self._equity_floor_breached
+                now_breached = (
+                    self.config.min_equity_usdt > Decimal("0")
+                    and equity_usdt < self.config.min_equity_usdt
+                )
+                self._equity_floor_breached = now_breached
+                if now_breached and not was_breached:
+                    logger.warning(
+                        f"[Execution.{mode_tag}] EQUITY FLOOR TRIPPED: equity={format_decimal_plain(equity_usdt)} "
+                        f"< min_equity={format_decimal_plain(self.config.min_equity_usdt)}; blocking new entries & DCA."
+                    )
+                elif was_breached and not now_breached:
+                    logger.info(
+                        f"[Execution.{mode_tag}] Equity floor recovered: equity={format_decimal_plain(equity_usdt)} "
+                        f">= min_equity={format_decimal_plain(self.config.min_equity_usdt)}."
+                    )
         return all_verified
 
     async def _process_single_cancellation_locked(self, intent: ExecutionIntent) -> str:
@@ -608,7 +693,7 @@ class ExecutionManager:
                     allowed_from_statuses=(IntentStatus.SUBMITTING.value, IntentStatus.ORDER_UNKNOWN.value),
                 )
                 logger.error(
-                    f"[Execution.TESTNET] REJECTED_EXCHANGE [{intent.signal_key}] "
+                    f"[Execution.{self.config.mode.value}] REJECTED_EXCHANGE [{intent.signal_key}] "
                     f"reason=ORDER_NOT_FOUND_ON_EXCHANGE cl_ord_id={order.cl_ord_id} code=51603 msg={safe_51603_msg}"
                 )
                 return _RECON_UPDATED
@@ -811,7 +896,7 @@ class ExecutionManager:
         )
         reject_status = (
             IntentStatus.REJECTED_PREFLIGHT.value
-            if self.config.mode == ExecutionMode.TESTNET
+            if self.is_exchange_mode
             else IntentStatus.SHADOW_REJECTED.value
         )
 
@@ -840,11 +925,15 @@ class ExecutionManager:
                 )
             return intent
 
-        # Fail-closed when LIVE or INVALID mode is configured in Phase 2
-        if self.config.mode not in (ExecutionMode.SHADOW, ExecutionMode.TESTNET):
+        # Fail-closed when LIVE is unarmed or INVALID mode is configured
+        if self.config.mode != ExecutionMode.SHADOW and not self.is_exchange_mode:
             return _reject(
                 "REJECTED_MODE_NOT_ENABLED",
-                {"configured_mode": self.config.raw_mode, "phase": 2},
+                {
+                    "configured_mode": self.config.raw_mode,
+                    "live_armed": bool(self.config.live_armed),
+                    "phase": 4,
+                },
                 status_override=IntentStatus.SHADOW_REJECTED.value,
             )
 
@@ -856,9 +945,14 @@ class ExecutionManager:
         if asset_norm not in self.config.assets or asset_norm not in OKX_SWAP_SYMBOLS:
             return _reject("REJECTED_ASSET_NOT_ENABLED", {"asset": asset_norm})
 
-        if self.config.mode == ExecutionMode.TESTNET:
+        if self.is_exchange_mode:
+            if self.is_live and self.config.min_equity_usdt <= Decimal("0"):
+                return _reject(
+                    "REJECTED_LIVE_CONFIG_INVALID",
+                    {"min_equity_usdt": format_decimal_plain(self.config.min_equity_usdt)},
+                )
             if self.private_client is None or not self.private_client.has_credentials:
-                return _reject("REJECTED_MISSING_CREDENTIALS", {"mode": "TESTNET"})
+                return _reject("REJECTED_MISSING_CREDENTIALS", {"mode": self.config.mode.value})
             if not self._startup_reconciled:
                 return _reject("REJECTED_RECONCILE_REQUIRED", {"startup_reconciled": False})
             if asset_norm in self._reconcile_halted_assets:
@@ -1034,7 +1128,7 @@ class ExecutionManager:
                 )
             return intent
 
-        return await self._submit_testnet_entry_locked(
+        return await self._submit_exchange_entry_locked(
             request=request,
             plan=plan,
             entry_norm=entry_norm,
@@ -1044,7 +1138,7 @@ class ExecutionManager:
             decision_now_ts=decision_now_ts,
         )
 
-    async def _submit_testnet_entry_locked(
+    async def _submit_exchange_entry_locked(
         self,
         request: SignalIntentRequest,
         plan: OrderPlan,
@@ -1056,6 +1150,93 @@ class ExecutionManager:
     ) -> ExecutionIntent:
         assert self.store is not None and self.private_client is not None
         signal_key = request.signal_key
+        mode_tag = self.config.mode.value
+
+        # Pre-entry balance & equity floor guard (before set_leverage and SUBMITTING)
+        if self.is_live or self.config.min_equity_usdt > Decimal("0"):
+            bal_resp = await self.private_client.get_balance("USDT")
+            bal_snap = extract_usdt_balance_snapshot(bal_resp)
+            bal_now_ts = int(self._clock())
+            if bal_snap is None:
+                safe_bal_msg = self._safe_error_msg(bal_resp.s_msg or bal_resp.msg)
+                intent, _ = self.store.record_intent_with_slot_check(
+                    request=request,
+                    proposed_status=IntentStatus.REJECTED_PREFLIGHT.value,
+                    reason_code="REJECTED_BALANCE_UNAVAILABLE",
+                    order_plan=None,
+                    details={
+                        **decision_details,
+                        "inst_id": plan.inst_id,
+                        "okx_code": bal_resp.s_code or bal_resp.code or "INVALID_BALANCE",
+                        "okx_msg": safe_bal_msg,
+                    },
+                    max_active_positions=self.config.max_active_positions,
+                    now_ts=bal_now_ts,
+                    pending_bar_limit=effective_bar_limit,
+                    reject_status=IntentStatus.REJECTED_PREFLIGHT.value,
+                )
+                logger.warning(
+                    f"[Execution.{mode_tag}] {intent.status} [{signal_key}] "
+                    f"reason=REJECTED_BALANCE_UNAVAILABLE inst={plan.inst_id} msg={safe_bal_msg}"
+                )
+                return intent
+
+            avail_usdt, equity_usdt = bal_snap
+            self._last_avail_usdt = avail_usdt
+            self._last_equity_usdt = equity_usdt
+            if self.config.min_equity_usdt > Decimal("0") and equity_usdt < self.config.min_equity_usdt:
+                self._equity_floor_breached = True
+                intent, _ = self.store.record_intent_with_slot_check(
+                    request=request,
+                    proposed_status=IntentStatus.REJECTED_PREFLIGHT.value,
+                    reason_code="REJECTED_EQUITY_FLOOR",
+                    order_plan=None,
+                    details={
+                        **decision_details,
+                        "inst_id": plan.inst_id,
+                        "equity_usdt": format_decimal_plain(equity_usdt),
+                        "min_equity_usdt": format_decimal_plain(self.config.min_equity_usdt),
+                        "avail_usdt": format_decimal_plain(avail_usdt),
+                    },
+                    max_active_positions=self.config.max_active_positions,
+                    now_ts=bal_now_ts,
+                    pending_bar_limit=effective_bar_limit,
+                    reject_status=IntentStatus.REJECTED_PREFLIGHT.value,
+                )
+                logger.warning(
+                    f"[Execution.{mode_tag}] {intent.status} [{signal_key}] "
+                    f"reason=REJECTED_EQUITY_FLOOR equity={format_decimal_plain(equity_usdt)} "
+                    f"min_equity={format_decimal_plain(self.config.min_equity_usdt)}"
+                )
+                return intent
+
+            self._equity_floor_breached = False
+            required_margin = (plan.entry_notional_usdt / plan.leverage) * self.config.entry_margin_buffer_mult
+            if avail_usdt < required_margin:
+                intent, _ = self.store.record_intent_with_slot_check(
+                    request=request,
+                    proposed_status=IntentStatus.REJECTED_PREFLIGHT.value,
+                    reason_code="REJECTED_INSUFFICIENT_BALANCE",
+                    order_plan=None,
+                    details={
+                        **decision_details,
+                        "inst_id": plan.inst_id,
+                        "avail_usdt": format_decimal_plain(avail_usdt),
+                        "required_margin_usdt": format_decimal_plain(required_margin),
+                        "equity_usdt": format_decimal_plain(equity_usdt),
+                    },
+                    max_active_positions=self.config.max_active_positions,
+                    now_ts=bal_now_ts,
+                    pending_bar_limit=effective_bar_limit,
+                    reject_status=IntentStatus.REJECTED_PREFLIGHT.value,
+                )
+                logger.warning(
+                    f"[Execution.{mode_tag}] {intent.status} [{signal_key}] "
+                    f"reason=REJECTED_INSUFFICIENT_BALANCE avail={format_decimal_plain(avail_usdt)} "
+                    f"required={format_decimal_plain(required_margin)}"
+                )
+                return intent
+
         pos_side = _resolve_pos_side(self._pos_mode, request.direction)
         lev_str = format_decimal_plain(plan.leverage)
         lev_key = (plan.inst_id, pos_side, lev_str)
@@ -1089,7 +1270,7 @@ class ExecutionManager:
                     reject_status=IntentStatus.REJECTED_PREFLIGHT.value,
                 )
                 logger.error(
-                    f"[Execution.TESTNET] {intent.status} [{signal_key}] "
+                    f"[Execution.{mode_tag}] {intent.status} [{signal_key}] "
                     f"reason=REJECTED_SET_LEVERAGE_FAILED inst={plan.inst_id} code={err_code} msg={safe_lev_msg}"
                 )
                 return intent
@@ -1117,7 +1298,7 @@ class ExecutionManager:
                 reject_status=IntentStatus.REJECTED_PREFLIGHT.value,
             )
             logger.warning(
-                f"[Execution.TESTNET] {intent.status} [{signal_key}] "
+                f"[Execution.{mode_tag}] {intent.status} [{signal_key}] "
                 f"reason=REJECTED_STALE_SIGNAL age_sec={age_sec_val} stale_sec={self.config.stale_sec}"
             )
             return intent
@@ -1155,7 +1336,7 @@ class ExecutionManager:
         if not created_new or intent.status != IntentStatus.SUBMITTING.value:
             if created_new:
                 logger.warning(
-                    f"[Execution.TESTNET] {intent.status} [{signal_key}] reason={intent.reason_code or 'SLOT_REJECTED'}"
+                    f"[Execution.{mode_tag}] {intent.status} [{signal_key}] reason={intent.reason_code or 'SLOT_REJECTED'}"
                 )
             return intent
 
@@ -1175,7 +1356,7 @@ class ExecutionManager:
             err_code = place_resp.s_code or place_resp.code or "TRANSPORT"
             safe_msg = self._safe_error_msg(place_resp.s_msg or place_resp.msg)
             logger.warning(
-                f"[Execution.TESTNET] ORDER_UNKNOWN [{signal_key}] inst={plan.inst_id} "
+                f"[Execution.{mode_tag}] ORDER_UNKNOWN [{signal_key}] inst={plan.inst_id} "
                 f"cl_ord_id={cl_ord_id} code={err_code} msg={safe_msg}"
             )
             updated = self.store.transition_intent_and_order(
@@ -1197,7 +1378,7 @@ class ExecutionManager:
             raw_code = place_resp.s_code or place_resp.code or "REJECTED"
             safe_msg = self._safe_error_msg(place_resp.s_msg or place_resp.msg)
             logger.error(
-                f"[Execution.TESTNET] REJECTED_EXCHANGE [{signal_key}] inst={plan.inst_id} "
+                f"[Execution.{mode_tag}] REJECTED_EXCHANGE [{signal_key}] inst={plan.inst_id} "
                 f"side={side} ord_type={ord_type} sz={sz_str} px={px_str} code={raw_code} msg={safe_msg}"
             )
             updated = self.store.transition_intent_and_order(
@@ -1229,7 +1410,7 @@ class ExecutionManager:
                 order_updates={"ord_id": ord_id_val, "exchange_state": "live"},
             )
             logger.info(
-                f"[Execution.TESTNET] ORDER_PLACED_LIMIT [{signal_key}] inst={plan.inst_id} "
+                f"[Execution.{mode_tag}] ORDER_PLACED_LIMIT [{signal_key}] inst={plan.inst_id} "
                 f"side={side} ord_type={ord_type} px={px_str} sz={sz_str} ord_id={ord_id_val} state=live"
             )
             return updated or intent
@@ -1246,7 +1427,7 @@ class ExecutionManager:
             err_code = q_resp.s_code or q_resp.code or "QUERY_ERROR"
             safe_q_msg = self._safe_error_msg(q_resp.s_msg or q_resp.msg)
             logger.warning(
-                f"[Execution.TESTNET] ORDER_QUERY_UNKNOWN [{signal_key}] inst={plan.inst_id} "
+                f"[Execution.{mode_tag}] ORDER_QUERY_UNKNOWN [{signal_key}] inst={plan.inst_id} "
                 f"cl_ord_id={cl_ord_id} ord_id={ord_id_val} code={err_code} msg={safe_q_msg}"
             )
             updated = self.store.transition_intent_and_order(
@@ -1306,13 +1487,13 @@ class ExecutionManager:
         )
         if new_st == IntentStatus.REJECTED_EXCHANGE.value:
             logger.error(
-                f"[Execution.TESTNET] {ev_type} [{signal_key}] inst={plan.inst_id} "
+                f"[Execution.{mode_tag}] {ev_type} [{signal_key}] inst={plan.inst_id} "
                 f"side={side} ord_type={ord_type} sz={sz_str} px={px_str} "
                 f"reason={r_code} ord_id={order_patch['ord_id']} state={state}"
             )
         else:
             logger.info(
-                f"[Execution.TESTNET] {ev_type} [{signal_key}] inst={plan.inst_id} "
+                f"[Execution.{mode_tag}] {ev_type} [{signal_key}] inst={plan.inst_id} "
                 f"side={side} ord_type={ord_type} sz={sz_str} px={px_str} "
                 f"filled_sz={snap['filled_sz_str']} avg_px={snap['avg_px']} "
                 f"ord_id={order_patch['ord_id']} state={state}"
@@ -1359,7 +1540,7 @@ class ExecutionManager:
                 sim_cfg=self._sim_cfg,
                 allowed_statuses=_SHADOW_CANDLE_STATUSES,
             )
-        if self.config.mode == ExecutionMode.TESTNET:
+        if self.is_exchange_mode:
             return self.store.evaluate_closed_candle(
                 asset=asset,
                 timeframe=timeframe,
@@ -1394,19 +1575,19 @@ class ExecutionManager:
             return None
         if self.config.mode == ExecutionMode.SHADOW:
             allowed: Optional[tuple[str, ...]] = (IntentStatus.SHADOW_PENDING.value,)
-        elif self.config.mode == ExecutionMode.TESTNET:
+        elif self.is_exchange_mode:
             allowed = _TESTNET_CANDLE_STATUSES
         else:
             return None
         return self.store.get_pending_intent(asset, timeframe, allowed_statuses=allowed)
 
     def get_active_candle_intent(self, asset: str, timeframe: str) -> Optional[ExecutionIntent]:
-        """Return active intent needing closed-candle OHLC updates (includes `FILLED` `now` intents in TESTNET)."""
+        """Return active intent needing closed-candle OHLC updates (includes `FILLED` `now` intents in TESTNET/LIVE)."""
         if not self.is_enabled or self.store is None:
             return None
         if self.config.mode == ExecutionMode.SHADOW:
             allowed: Optional[tuple[str, ...]] = _SHADOW_CANDLE_STATUSES
-        elif self.config.mode == ExecutionMode.TESTNET:
+        elif self.is_exchange_mode:
             allowed = _TESTNET_CANDLE_WITH_FILLED_STATUSES
         else:
             return None
@@ -1422,9 +1603,23 @@ class ExecutionManager:
         summary: dict[str, Any] = {
             "mode": self.config.mode.value,
             "enabled": True,
+            "live_armed": bool(self.config.live_armed),
             "kill_switch": bool(self.config.kill_switch),
             "startup_reconciled": bool(self._startup_reconciled),
             "pos_mode": self._pos_mode,
+            "acct_lv": self._acct_lv,
+            "min_equity_usdt": format_decimal_plain(self.config.min_equity_usdt),
+            "last_equity_usdt": (
+                format_decimal_plain(self._last_equity_usdt)
+                if self._last_equity_usdt is not None
+                else None
+            ),
+            "last_avail_usdt": (
+                format_decimal_plain(self._last_avail_usdt)
+                if self._last_avail_usdt is not None
+                else None
+            ),
+            "equity_floor_breached": bool(self._equity_floor_breached),
             "halted_assets": sorted(self._reconcile_halted_assets),
             "summary_available": True,
             "summary_error": None,

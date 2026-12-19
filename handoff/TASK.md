@@ -1,95 +1,90 @@
-# TASK — Hotfix Execution Gateway: Plain Decimal, Reject Logging, Execution Summary & Basis/Pullback Separation
+# TASK — Phase 4: `EXECUTION_MODE=LIVE` (100 USDT, 6 Cặp SWAP, Floor 50 USDT) & Vá `OKXPublicClient`
 
 ## Mục tiêu & Phạm vi (1 Gói Độc lập)
-Khắc phục triệt để 3 lỗi thực tế phát hiện trong dữ liệu production (`/data/signal_tracker.db` từ 06/12–13/12) để đảm bảo Execution Gateway (`EXECUTION_MODE=TESTNET`) gửi lệnh hợp lệ lên OKX V5 Demo ngay sau khi API Key có quyền Trade, đồng thời hiển thị rõ trạng thái trong log & Web UI:
-1. **`[R1]` Diệt triệt để Scientific Notation (`2E+1`, `1.7E+2`, `4.66E+4`, `6E+1`)** bằng chuẩn hóa `format_decimal_plain()` ở cả tầng sizing/order-plan/position-manager lẫn tầng HTTP payload của `OKXPrivateClient`.
-2. **`[R2]` Bật Log cảnh báo/lỗi & thành công trong `ExecutionManager` + xuất `execution_summary` trên `/api/snapshot`** để mọi quyết định reject/error/unknown/submit đều thấy rõ trên console/`app.log` và Web Dashboard mà không cần mở SQLite.
-3. **`[R3]` Tách Basis Check (lệch giá giữa 2 sàn) khỏi khoảng cách Pullback trên `wait_pullback`** bằng trường `reference_price` (`candle.close` nguồn) + trần an toàn pullback `max_pullback_pct` (mặc định `15%`), giữ nguyên 100% tương thích ngược khi `reference_price is None`.
-4. **`[R4]` Bổ sung bộ regression tests đầy đủ cho `[R1]–[R3]`**, bảo toàn 100% `312` tests hiện có và `git diff --check` đạt 0 lỗi.
+Mở khóa an toàn chế độ `EXECUTION_MODE=LIVE` cho tài khoản OKX thực vốn `100 USDT` (6 cặp SWAP: `BTC,ETH,XAU,XAG,WTI,BRENT`), đồng thời vá triệt để bug spec Demo/PROD và bổ sung 3 lớp bảo vệ tiền thật:
+1. **`[R1]` Vá `OKXPublicClient` (`execution/okx_specs.py`)**: gửi header `x-simulated-trading: 1` đúng khi `TESTNET`, bỏ header khi `LIVE`/`SHADOW`, và nhân `ctVal * ctMult` trong `parse_instrument()`.
+2. **`[R2]` Khóa LIVE 2 lớp, cô lập `OKX_LIVE_*`, `simulated=False`, & SSOT Balance Helper**:
+   - `ExecutionConfig`: thêm `live_armed`, `min_equity_usdt`, `entry_margin_buffer_mult`, và cho phép env override `EXECUTION_MAX_ACTIVE_POSITIONS`.
+   - `OKXCredentials.from_env()`: `LIVE` chỉ đọc `OKX_LIVE_*` khi `live_armed=True` (tuyệt đối không đọc `OKX_DEMO_*`/`OKX_API_*`).
+   - `OKXPrivateClient`: hỗ trợ `simulated=False` CHỈ khi `allow_live=True` (vẫn fail-closed raise `RuntimeError` nếu thiếu `allow_live=True`); bỏ hoàn toàn header `x-simulated-trading` khi `simulated=False`.
+   - Helper SSOT `extract_usdt_balance_snapshot(resp)` trích `(avail_usdt, equity_usdt)` dùng chung cho `manager.py` và `position_manager.py`.
+3. **`[R3]` Mở luồng `LIVE` + 3 lớp bảo vệ tiền thật (`manager.py`, `position_manager.py`, `engine.py`, `.env.example`)**:
+   - `is_live` (`mode == LIVE and live_armed`) và `is_exchange_mode` (`is_testnet or is_live`); giữ nguyên fail-closed `REJECTED_MODE_NOT_ENABLED` khi `LIVE` chưa armed.
+   - **Guard 1 (Startup Account Guard)**: `LIVE` bắt buộc `min_equity_usdt > 0` và `acctLv in ("2", "3", "4")` + `posMode in ("net_mode", "long_short_mode")`. `TESTNET` giữ tương thích ngược nếu mock cũ không trả `acctLv`, nhưng chặn nếu `acctLv` hiện diện mà không hợp lệ.
+   - **Guard 2 (Reconcile Balance Telemetry)**: cập nhật `_last_avail_usdt`, `_last_equity_usdt`, `_equity_floor_breached` sau Step 1–3 để không bao giờ cản trở cancel/TP/BE_SL/cleanup.
+   - **Guard 3 (Pre-Entry & DCA Equity Floor Circuit Breaker)**: kiểm tra `equity_usdt >= min_equity_usdt` và `avail_usdt >= required_margin * entry_margin_buffer_mult` trước `set_leverage`/submit ở `LIVE` (hoặc khi `min_equity_usdt > 0`), và chặn DCA mới (`DCA_REJECTED_EQUITY_FLOOR`) khi chạm sàn mà không bao giờ chặn `TP`/`BE_SL`/`BE_SL_EMERGENCY`/cancel/cleanup.
+   - Cập nhật `get_status_summary()`, `engine.py` (`CONFIG`, 7 gate `is_exchange_mode`, `_reconcile_execution_if_exchange`, `renderExecutionSummary()`), và `.env.example`.
+4. **`[R4]` Bộ kiểm thử offline `test_execution_phase4_live.py`**, bảo toàn 100% `319` test hiện có và `git diff --check` đạt `0`.
 
 ---
 
 ## Bất biến Kiến trúc (Invariants — Bắt buộc tuân thủ)
-1. **Zero-Impact `OFF`, Backward-Compatible `SHADOW`, Fail-Closed `LIVE`**:
-   - Khi `EXECUTION_MODE=OFF`, `ExecutionManager` không mở SQLite, không khởi tạo HTTP client, và `get_status_summary()` trả `{"mode": "OFF", "enabled": False}` mà **không mở hoặc đọc file DB**.
-   - `SHADOW` và `LIVE` (fail-closed) giữ nguyên hành vi hiện hành.
-2. **Không sửa toán học & schema ngoài phạm vi**:
-   - Không chỉnh sửa `x5dca_simulation.py`, không thay đổi schema bảng `signal_tracks` / `tracker_meta`, không thay đổi format thông báo Discord/Telegram.
-   - Không mở rộng thêm bảng hay thay đổi `schema_version` trong `execution/store.py` trừ khi thực sự cần thiết (các yêu cầu `[R1]–[R3]` đều có thể thực hiện không cần migration DB mới).
-3. **Bảo mật Secret tuyệt đối**:
-   - Không bao giờ đọc, in, log, trả API hoặc commit `.env`, API key, secret, passphrase, hoặc chữ ký OKX. Mọi thông điệp lỗi sàn/transport phải đi qua `_safe_error_msg()` / `redact_okx_secrets()`.
-4. **Single Source of Truth**:
-   - Tách 1 hàm dùng chung `format_decimal_plain()` tại `execution/sizing.py` (re-export tại `execution/__init__.py`) để toàn bộ `execution/models.py`, `execution/sizing.py`, `execution/manager.py`, `execution/position_manager.py`, và `execution/okx_private.py` dùng thống nhất — tuyệt đối không copy-paste logic format Decimal ở nhiều nơi.
-   - Chuẩn hóa đồng bộ đường truyền `reference_price` ở mọi điểm tạo/flush `SignalIntentRequest` trong `engine.py`.
-5. **Zero Scientific Notation ra OKX**:
-   - Không có bất kỳ chuỗi số học dạng scientific notation (`"E"`/`"e"`) nào trong `OrderPlan.to_json_dict()`, trong `details_json`/`execution_orders`, hoặc trong payload JSON gửi tới OKX (`place_order`, `place_algo_order`, `set_leverage`).
+1. **Zero-Impact `OFF`, Backward-Compatible `SHADOW` & `TESTNET`, Fail-Closed Unarmed `LIVE`**:
+   - `OFF` không mở SQLite, không tạo HTTP client.
+   - `LIVE` không có `EXECUTION_LIVE_ARMED=true` giữ nguyên `private_client = None` và trả `SHADOW_REJECTED` / `REJECTED_MODE_NOT_ENABLED`.
+   - `OKXPrivateClient(creds, simulated=False)` không có `allow_live=True` vẫn raise `RuntimeError`.
+2. **Cô lập tuyệt đối khóa Demo vs Live**:
+   - Không đọc chéo `OKX_DEMO_*` cho `LIVE` hoặc `OKX_LIVE_*`/`OKX_API_*` cho `TESTNET`.
+   - Không cho phép gắn `OKXPrivateClient` simulated vào `ExecutionManager` ở `LIVE` hoặc non-simulated vào `TESTNET`.
+3. **Bảo toàn lệnh bảo vệ khi chạm Equity Floor / Kill-Switch**:
+   - `equity_usdt < min_equity_usdt` CHỈ chặn mở entry mới (`REJECTED_EQUITY_FLOOR`) và DCA mới (`DCA_REJECTED_EQUITY_FLOOR`). TUYỆT ĐỐI không chặn `TP`, `BE_SL`, `BE_SL_EMERGENCY`, hủy lệnh chờ hết hạn/mất hiệu lực, và dọn lệnh sau đóng vị thế.
+4. **Single Source of Truth & Zero Secret Leak**:
+   - Dùng chung `extract_usdt_balance_snapshot()` ở mọi nơi đọc `get_balance("USDT")`.
+   - Dùng chung `is_exchange_mode` ở `manager.py` và `engine.py`.
+   - Không đọc, in, log, trả API, hay commit `.env` hoặc bất kỳ API key/secret/passphrase/signature nào.
+5. **Không đổi schema DB / không sửa code ngoài phạm vi**:
+   - Không thêm migration DB trong `execution/store.py`, không sửa `x5dca_simulation.py`, `AGENTS.md`, `GEMINI.md`, `scripts/`, `PROJECT_ARCHITECTURE.md`, `.env`.
 
 ---
 
 ## Yêu cầu chi tiết (Đánh mã R1, R2, R3, R4 để Auditor trích dẫn)
 
-### `[R1]` Chuẩn hóa Decimal phẳng (`format_decimal_plain`) — loại bỏ Scientific Notation
-- Trong `execution/sizing.py` (và export trong `execution/__init__.py`):
-  - Viết helper `format_decimal_plain(val: Any) -> str`:
-    - Chuyển `val` (`Decimal` / số / chuỗi số hợp lệ) sang chuỗi thập phân phẳng bằng `format(dec, "f")` (KHÔNG dùng `str(dec.normalize())` vì Python trả `"2E+1"` với bội số của 10!).
-    - Nếu có dấu `"."`, cắt bỏ số `"0"` thừa ở cuối phần thập phân và dấu `"."` nếu trống phần thập phân (`"20.00" -> "20"`, `"170.0" -> "170"`, `"46600.0" -> "46600"`, `"0.1500" -> "0.15"`).
-    - Chuẩn hóa `"-0"` thành `"0"`.
-- Áp dụng `format_decimal_plain()` đồng bộ tại:
-  1. `execution/sizing.py`: khi lưu `entry_notional_usdt`, `dca_notional_usdt` hoặc format chuỗi chi tiết trả về trong `build_order_plan()` (lưu ý thuộc tính `Decimal` trong `OrderPlan` vẫn giữ kiểu `Decimal`, chỉ chuẩn hóa khi convert sang chuỗi nếu `Decimal` giữ `2E+1` -> dùng `Decimal(format_decimal_plain(...))` hoặc luôn format bằng `format_decimal_plain()` trong `OrderPlan.to_json_dict()` và các nơi chuyển sang `str`). Khuyến nghị: `floor_to_step()` và `round_to_tick()` giữ trả về `Decimal` sạch không scientific hoặc ở mọi nơi chuyển `Decimal -> str` đều gọi `format_decimal_plain()`! Đặc biệt `OrderPlan.to_json_dict()` trong `execution/models.py` PHẢI dùng `format_decimal_plain()` cho toàn bộ các trường giá, số hợp đồng, notional, và `leverage`.
-  2. `execution/manager.py` & `execution/position_manager.py`: mọi chỗ chuyển `sz`, `px`, `filled_sz`, `be_sl_price`, `last_known_avg_px`, `initial_entry_notional`, `lev_str`, `sl_px`, `tp_px`, `tp_sz`, `dca_qty` sang `str` dùng `format_decimal_plain()`.
-  3. `execution/okx_private.py` (Defense in Depth): ngay trước khi dựng JSON payload trong `set_leverage()` (`lever`), `place_order()` (`sz`, `px`), và `place_algo_order()` (`sz`, `slTriggerPx`, `slOrdPx`), chuẩn hóa qua `format_decimal_plain()` — riêng `slOrdPx` nếu là sentinel `"-1"` (lệnh Market Algo của OKX) thì giữ nguyên `"-1"`.
+### `[R1]` Vá `OKXPublicClient` (`execution/okx_specs.py` & `execution/manager.py`)
+- Thêm `simulated: bool = False`, property `is_simulated`, và property `request_headers` (`{"x-simulated-trading": "1"}` khi `simulated=True`, `{}` khi `False`).
+- `_get_json()` truyền `headers=self.request_headers or None` vào `self._session.get(...)` (giữ nguyên signature `self._fetcher(url, params)`).
+- `parse_instrument()` đọc `ctMult` (mặc định `1` khi thiếu/rỗng; reject nếu `<= 0` hoặc lỗi định dạng) và lưu `ct_val = raw_ct_val * ct_mult`.
+- `ExecutionManager.__init__()` tự tạo `OKXPublicClient(simulated=(self.config.mode == ExecutionMode.TESTNET), clock=self._clock)`.
 
-### `[R2]` Logging minh bạch trong `ExecutionManager` & `execution_summary` trên `/api/snapshot`
-- Trong `execution/manager.py` (dùng logger `IndicatorEngine.Execution.Manager`):
-  1. Trong `_evaluate_signal_intent()`: hàm `_reject(...)` PHẢI ghi `logger.warning(...)` kèm `signal_key`, `reason_code`, và các thông tin tóm tắt an toàn (ví dụ `asset`, `tf`, `basis_pct`, `age_sec`, `signal_price`, `okx_mid`) khi từ chối intent (`REJECTED_PREFLIGHT` / `SHADOW_REJECTED`).
-  2. Trong `_submit_testnet_entry_locked()`:
-     - Khi `set_leverage` lỗi (`REJECTED_SET_LEVERAGE_FAILED`): ghi `logger.error(...)` kèm `signal_key`, `inst_id`, `okx_code`, `okx_msg` (đã qua `_safe_error_msg()`).
-     - Khi `place_order` bị sàn từ chối (`REJECTED_EXCHANGE`): ghi `logger.error(...)` kèm `signal_key`, `inst_id`, `side`, `ord_type`, `sz`, `px`, `okx_code`, `okx_msg` (đã qua `_safe_error_msg()`).
-     - Khi rơi vào trạng thái không rõ (`ORDER_UNKNOWN` / `EXCHANGE_ORDER_UNKNOWN` / `EXCHANGE_MARKET_QUERY_UNKNOWN`): ghi `logger.warning(...)` kèm `signal_key`, `cl_ord_id`, `err_code`, `msg` (đã redact).
-     - Khi đặt lệnh thành công (`OPEN_ORDER` / `FILLED` / `PARTIALLY_FILLED`): ghi `logger.info(...)` kèm `signal_key`, `ord_type`, `ord_id`, `sz`, `px`, `state`.
-  3. Trong `_startup_sync_locked()`: khi `sync_ok` là `True` (hoàn tất reconcile khởi động), ghi `logger.info(f"[Execution.TESTNET] Startup reconciliation succeeded (posMode={pos_mode}).")`.
-- Thêm `ExecutionManager.get_status_summary() -> dict[str, Any]` trong `execution/manager.py`:
-  - Khi `not self.is_enabled` (`OFF`) hoặc `self.store is None`: trả thẳng `{"mode": self.config.mode.value, "enabled": False}` mà **KHÔNG** mở SQLite.
-  - Khi `SHADOW` hoặc `TESTNET`: trả dict gồm `mode`, `enabled` (`True`), `kill_switch`, `startup_reconciled`, `pos_mode`, `halted_assets` (`sorted(self._reconcile_halted_assets)`), `active_slot_count`, `status_counts` (đếm số intent theo `status` từ `execution_intents`), và `last_error` (chứa `{signal_key, status, reason_code, updated_at_ts, okx_code, okx_msg}` từ intent gần nhất bị `REJECTED_EXCHANGE` / `REJECTED_PREFLIGHT` / `ORDER_UNKNOWN`, đã bảo đảm an toàn không chứa secret).
-- Trong `engine.py` (`DashboardServer.handle_snapshot()`):
-  - Bổ sung key `"execution_summary": self.orchestrator.execution_manager.get_status_summary() if getattr(self.orchestrator, "execution_manager", None) is not None else {"mode": "OFF", "enabled": False}` vào payload JSON trả về (chỉ thêm key mới, không sửa các key hiện hữu).
+### `[R2]` Khóa LIVE 2 lớp, cô lập `OKX_LIVE_*`, `simulated=False`, & `extract_usdt_balance_snapshot`
+- `execution/models.py`: thêm `live_armed: bool = False` (`EXECUTION_LIVE_ARMED`), `min_equity_usdt: Decimal = Decimal("0")` (`EXECUTION_MIN_EQUITY_USDT`, âm/lỗi → `0`), `entry_margin_buffer_mult: Decimal = Decimal("1.05")` (`>= 1.0`), và cho phép env override `EXECUTION_MAX_ACTIVE_POSITIONS` (fallback `X5DCA_MAX_ACTIVE_POSITIONS`, `>= 1`).
+- `execution/okx_private.py`:
+  - `OKXCredentials.from_env(mode, env=None, live_armed=False)`: `TESTNET` → `OKX_DEMO_*`; `LIVE` (chỉ khi `live_armed=True`) → `OKX_LIVE_*`.
+  - `OKXPrivateClient(..., simulated=True, allow_live=False)`: raise `RuntimeError` nếu `not simulated and not allow_live`; chỉ gắn header `x-simulated-trading: 1` khi `self._simulated` là `True`.
+  - Thêm `extract_usdt_balance_snapshot(resp: OKXApiResponse) -> Optional[tuple[Decimal, Decimal]]` (re-export tại `execution/__init__.py`).
 
-### `[R3]` Tách Basis Check (lệch sàn) khỏi khoảng cách Pullback trên `wait_pullback`
-- Trong `execution/models.py`:
-  - Thêm field tùy chọn `reference_price: Optional[Decimal] = None` vào `SignalIntentRequest` (giá đóng nến nguồn tại `signal_candle_ts`).
-  - Thêm cấu hình `max_pullback_pct: Decimal = Decimal("0.15")` vào `ExecutionConfig` (đọc từ `cfg["execution_max_pullback_pct"]` hoặc env `EXECUTION_MAX_PULLBACK_PCT`, mặc định `Decimal("0.15")`).
-- Trong `engine.py`:
-  - Cập nhật `_schedule_execution_intent(..., candle_close: Optional[float] = None)`, `_create_track_and_dispatch_advice(..., candle_close: Optional[float] = None)`, và mọi luồng gọi từ `_execute_pass3b_entry` / `_flush_pending_advice_inserts_for_asset` / `_flush_one_deferred_capital_ts`:
-    - Khi có `candle_close` trực tiếp (`next_c.close`), truyền vào `reference_price=Decimal(str(candle_close))`.
-    - Khi flush từ `_pending_advice_inserts` (không giữ `Candle` trực tiếp), tìm trong `self._bufs.get(asset, {}).get(tf)` nến có `int(bc.ts) == int(candle_ts)` để lấy `bc.close` (nếu không tìm thấy thì `reference_price=None` an toàn).
-- Trong `execution/manager.py` (`_evaluate_signal_intent()`):
-  - Xác định `basis_ref_dec`:
-    - Nếu `request.reference_price` được truyền (`not None`): validate hữu hạn `> 0` (nếu không hợp lệ trả `REJECTED_INVALID_SPEC`), dùng `basis_ref_dec = ref_dec` để tính `basis_pct = abs(basis_ref_dec - okx_mid) / okx_mid` và so với `self.config.max_basis_pct` (`REJECTED_BASIS_EXCEEDED`).
-    - Nếu `request.reference_price is None`: giữ nguyên hành vi cũ (`basis_ref_dec = planned_dec`), bảo toàn 100% tương thích ngược với tất cả test hiện có.
-  - Nếu `entry_norm == "wait_pullback"` và `request.reference_price is not None`:
-    - Kiểm tra thêm khoảng cách điểm chờ `planned_dec` so với `okx_mid`: `pullback_pct = abs(planned_dec - okx_mid) / okx_mid`.
-    - Nếu `pullback_pct > self.config.max_pullback_pct` (mặc định `0.15` = 15%): từ chối với reason_code `REJECTED_PULLBACK_OUT_OF_RANGE` kèm chi tiết `signal_price`, `basis_ref_price`, `okx_mid`, `pullback_pct`, `max_pullback_pct`.
-    - Như vậy các lệnh `wait_pullback` có giá đóng nến khớp sàn (`basis_pct <= 1.5%`) và điểm chờ EMA20 hợp lý (ví dụ cách `2.84% <= 15%`) sẽ **được phép đặt Limit** thay vì bị `REJECTED_BASIS_EXCEEDED` chặn oan.
-  - Ghi `basis_ref_price` (qua `format_decimal_plain`) cùng `signal_price` vào `decision_details`.
+### `[R3]` Luồng LIVE + 3 lớp bảo vệ tiền thật (`execution/manager.py`, `execution/position_manager.py`, `engine.py`, `.env.example`)
+- `execution/manager.py`:
+  - Properties `is_live` (`mode == LIVE and live_armed`), `is_exchange_mode` (`is_testnet or is_live`).
+  - Guard chống gắn nhầm `private_client._simulated` sai mode trong `__init__`.
+  - Log prefix động `[Execution.{self.config.mode.value}]` thay cho `[Execution.TESTNET]`.
+  - Guard 1 (`_startup_sync_locked`): `LIVE` yêu cầu `min_equity_usdt > 0` và `acctLv in ("2", "3", "4")`. `TESTNET` giữ tương thích ngược khi thiếu `acctLv`, chặn nếu `acctLv` hiện diện nhưng ngoài `("2", "3", "4")`.
+  - Guard 2 (`_reconcile_exchange_locked`): sau Step 1–3, cập nhật balance telemetry & `_equity_floor_breached` qua `extract_usdt_balance_snapshot()`; nếu lỗi đọc balance ở `LIVE` thì đặt `all_verified = False`.
+  - Guard 3 (`_evaluate_signal_intent` & `_submit_exchange_entry_locked`): chặn `REJECTED_LIVE_CONFIG_INVALID` nếu `LIVE` thiếu `min_equity_usdt > 0`; trước `set_leverage`/submit, gọi `get_balance("USDT")` → `REJECTED_BALANCE_UNAVAILABLE`, `REJECTED_EQUITY_FLOOR`, `REJECTED_INSUFFICIENT_BALANCE`.
+  - `get_status_summary()`: bổ sung `live_armed`, `acct_lv`, `min_equity_usdt`, `last_equity_usdt`, `last_avail_usdt`, `equity_floor_breached`.
+- `execution/position_manager.py`:
+  - `_evaluate_dca_queue` dùng `extract_usdt_balance_snapshot(bal_resp)`; chặn `DCA_REJECTED_EQUITY_FLOOR` khi `min_equity_usdt > 0 and equity_usdt < min_equity_usdt`; giữ nguyên `DCA_REJECTED_INSUFFICIENT_FUNDS`.
+- `engine.py` & `.env.example`:
+  - `CONFIG` bổ sung `EXECUTION_LIVE_ARMED`, `EXECUTION_MIN_EQUITY_USDT`, `EXECUTION_MAX_ACTIVE_POSITIONS`, `EXECUTION_MAX_DCA_PER_POSITION`.
+  - Chuyển toàn bộ gate `is_testnet` / `mode == TESTNET` trong `engine.py` sang `is_exchange_mode`, đổi `_reconcile_execution_if_testnet` → `_reconcile_execution_if_exchange`.
+  - `renderExecutionSummary()` hiển thị đúng `LIVE (Armed · Reconciled)` / `LIVE (Armed · Chưa Reconcile)` / `LIVE (Chặn đặt lệnh (Fail-Closed))` và nối `· EQUITY FLOOR TRIPPED` khi breached.
+  - `.env.example` bổ sung block mẫu cấu hình Phase 4 LIVE & TESTNET (commented).
 
-### `[R4]` Regression Tests & Chất lượng Code
-- Bổ sung file test mới `test_execution_hotfix.py` (hoặc thêm test vào suite `test_execution_phase3.py`) kiểm chứng toàn diện:
-  1. `format_decimal_plain()` và toàn bộ đường đi `build_order_plan` -> `OrderPlan.to_json_dict()` -> `OKXPrivateClient` (`place_order`, `place_algo_order`, `set_leverage`) với các giá trị tròn chục kiểu `XAU` (`20`), `XAG` (`170`, `60`, `50`), `WTI` (`90`), `BTC` (`46600`) — khẳng định **zero `"E"`/`"e"`** trong JSON payload gửi OKX và giữ nguyên sentinel `"-1"` cho `slOrdPx`.
-  2. `ExecutionManager` ghi log `WARNING` khi reject preflight, log `ERROR` (đã redact secret) khi `OKX_50123` / `set_leverage` fail, log `INFO` khi đặt lệnh thành công & startup reconcile OK; `get_status_summary()` hoạt động chính xác cho `OFF` (zero DB), `SHADOW`, và `TESTNET`; `DashboardServer.handle_snapshot()` trả về `execution_summary`.
-  3. `wait_pullback` có `reference_price` khớp `okx_mid` (`basis_pct = 0.2% <= 1.5%`) nhưng `planned_entry` (EMA20) cách `okx_mid` `3%` (`> 1.5%`, `<= 15%`) được phép đặt lệnh `limit`; ngược lại nếu `reference_price` lệch `> 1.5%` vẫn bị `REJECTED_BASIS_EXCEEDED`, nếu `planned_entry` lệch `> 15%` bị `REJECTED_PULLBACK_OUT_OF_RANGE`, và nếu `reference_price is None` vẫn giữ nguyên so `planned_entry` với `max_basis_pct`; kiểm chứng end-to-end luồng `engine.py` truyền `candle.close` vào `reference_price`.
+### `[R4]` Bộ kiểm thử offline `test_execution_phase4_live.py`
+- Kiểm thử toàn diện `[R1]`–`[R3]`: header & `ctMult` của `OKXPublicClient`, khóa 2 lớp & cô lập key & bỏ `x-simulated-trading` ở LIVE, startup guards (`min_equity_usdt`, `acctLv`), pre-entry guards (`equity_floor`, `insufficient_balance`, `balance_unavailable`, `max_active_positions=3`), DCA equity floor (không chặn TP/BE_SL/emergency/cancel/cleanup), `get_status_summary()`, `renderExecutionSummary()` via Node.js, và tích hợp `Orchestrator`.
 
 ---
 
 ## Non-Goals (Không được làm)
-- Không triển khai chế độ `LIVE` (Phase 4) hoặc bỏ cơ chế fail-closed cho `LIVE`.
-- Không chỉnh sửa `AGENTS.md`, `GEMINI.md`, `scripts/`, `.env`, `PROJECT_ARCHITECTURE.md`, `x5dca_simulation.py`.
-- Không thay đổi chiến lược chỉ báo `decide()`, ngưỡng `stale_sec`, hay `X5DCA_MAX_ACTIVE_POSITIONS`.
+- Không gọi API đặt lệnh lên OKX thật trong quá trình code/test.
+- Không đọc, in, sửa, hay commit `.env`.
+- Không sửa `AGENTS.md`, `GEMINI.md`, `scripts/`, `x5dca_simulation.py`, `PROJECT_ARCHITECTURE.md`.
+- Không thay đổi chiến lược chỉ báo `decide()` hay schema DB.
 - Không chạy `git push` hoặc lệnh phá hủy.
 
 ---
 
 ## Definition of Done
-1. Đáp ứng 100% các mục `[R1]`, `[R2]`, `[R3]`, `[R4]` và mọi Bất biến ở trên.
-2. `python -m pytest -q` chạy đạt **100% pass** (toàn bộ `312` test cũ + tất cả test mới, `0` failed, `0` skipped).
+1. Đáp ứng 100% `[R1]`, `[R2]`, `[R3]`, `[R4]` và tất cả Bất biến.
+2. `python -m pytest -q` pass 100% (toàn bộ `319` test cũ + tất cả test mới trong `test_execution_phase4_live.py`, `0` failed, `0` skipped).
 3. `git diff --check` trả mã `0`.
-4. `handoff/REPORT.md` ghi rõ các file/hàm đã sửa, kết quả chạy test thực tế, và `handoff/AUDIT.md` kết luận `VERDICT: APPROVED`.
+4. `handoff/REPORT.md` báo cáo trung thực và `handoff/AUDIT.md` đạt `VERDICT: APPROVED`.

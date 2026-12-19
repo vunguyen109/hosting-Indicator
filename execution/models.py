@@ -157,6 +157,9 @@ class ExecutionConfig:
     reconcile_sec: int = 30
     okx_base_url: str = "https://www.okx.com"
     kill_switch: bool = False
+    live_armed: bool = False
+    min_equity_usdt: Decimal = Decimal("0")
+    entry_margin_buffer_mult: Decimal = Decimal("1.05")
     max_dca_per_position: int = 2
     sl_trigger_px_type: str = "mark"
     assets: tuple[str, ...] = DEFAULT_EXECUTION_ASSETS
@@ -218,6 +221,22 @@ class ExecutionConfig:
             e.get("EXECUTION_KILL_SWITCH", c.get("EXECUTION_KILL_SWITCH", False)),
             default=False,
         )
+        live_armed = parse_bool_flag(
+            e.get("EXECUTION_LIVE_ARMED", c.get("EXECUTION_LIVE_ARMED", False)),
+            default=False,
+        )
+        min_equity_usdt = _parse_decimal(
+            e.get("EXECUTION_MIN_EQUITY_USDT", c.get("EXECUTION_MIN_EQUITY_USDT", "0")),
+            Decimal("0"),
+        )
+        if min_equity_usdt < Decimal("0"):
+            min_equity_usdt = Decimal("0")
+        entry_margin_buffer_mult = _parse_decimal(
+            e.get("EXECUTION_ENTRY_MARGIN_BUFFER_MULT", c.get("EXECUTION_ENTRY_MARGIN_BUFFER_MULT", "1.05")),
+            Decimal("1.05"),
+        )
+        if entry_margin_buffer_mult < Decimal("1.0"):
+            entry_margin_buffer_mult = Decimal("1.0")
         max_dca = max(
             0,
             _parse_int(e.get("EXECUTION_MAX_DCA_PER_POSITION", c.get("EXECUTION_MAX_DCA_PER_POSITION", 2)), 2),
@@ -233,7 +252,16 @@ class ExecutionConfig:
 
         leverage = _parse_decimal(c.get("X5DCA_LEVERAGE", "5.0"), Decimal("5"))
         init_margin = _parse_decimal(c.get("X5DCA_INITIAL_MARGIN_PCT", "0.15"), Decimal("0.15"))
-        max_pos = max(1, _parse_int(c.get("X5DCA_MAX_ACTIVE_POSITIONS", 5), 5))
+        raw_max_pos_env = e.get("EXECUTION_MAX_ACTIVE_POSITIONS")
+        if raw_max_pos_env is not None and str(raw_max_pos_env).strip() != "":
+            raw_max_pos = raw_max_pos_env
+        else:
+            raw_cfg_exec_pos = c.get("EXECUTION_MAX_ACTIVE_POSITIONS")
+            if raw_cfg_exec_pos is not None and str(raw_cfg_exec_pos).strip() != "":
+                raw_max_pos = raw_cfg_exec_pos
+            else:
+                raw_max_pos = c.get("X5DCA_MAX_ACTIVE_POSITIONS", 5)
+        max_pos = max(1, _parse_int(raw_max_pos, 5))
         dca_trig = _parse_decimal(c.get("X5DCA_DCA_MARGIN_LOSS_TRIGGER", "0.80"), Decimal("0.80"))
         dca_pct = _parse_decimal(c.get("X5DCA_DCA_NOTIONAL_PCT", "0.25"), Decimal("0.25"))
 
@@ -258,6 +286,9 @@ class ExecutionConfig:
             reconcile_sec=reconcile_sec,
             okx_base_url=okx_base_url,
             kill_switch=kill_switch,
+            live_armed=live_armed,
+            min_equity_usdt=min_equity_usdt,
+            entry_margin_buffer_mult=entry_margin_buffer_mult,
             max_dca_per_position=max_dca,
             sl_trigger_px_type=sl_trigger_px_type,
             assets=assets,

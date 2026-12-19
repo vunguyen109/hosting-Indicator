@@ -25,6 +25,7 @@ from execution.okx_private import (
     OKXApiResponse,
     OKXCredentials,
     OKXPrivateClient,
+    extract_usdt_balance_snapshot,
     format_okx_timestamp,
     sign_okx_request,
 )
@@ -66,6 +67,7 @@ __all__ = [
     "build_order_plan",
     "build_tp_ladder_for_position",
     "compute_dca_order_qty",
+    "extract_usdt_balance_snapshot",
     "floor_to_step",
     "format_decimal_plain",
     "format_okx_timestamp",

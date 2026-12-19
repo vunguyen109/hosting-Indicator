@@ -44,6 +44,7 @@ class OKXPublicClient:
         clock: Optional[Callable[[], float]] = None,
         spec_ttl_seconds: float = 3600.0,
         timeout_seconds: float = 10.0,
+        simulated: bool = False,
     ) -> None:
         self._session = session
         self._owns_session = False
@@ -51,8 +52,17 @@ class OKXPublicClient:
         self._clock = clock or time.time
         self._spec_ttl_seconds = max(0.0, float(spec_ttl_seconds))
         self._timeout_seconds = max(1.0, float(timeout_seconds))
+        self._simulated = bool(simulated)
         self._spec_cache: dict[str, InstrumentSpec] = {}
         self._spec_cache_ts: float = 0.0
+
+    @property
+    def is_simulated(self) -> bool:
+        return self._simulated
+
+    @property
+    def request_headers(self) -> dict[str, str]:
+        return {"x-simulated-trading": "1"} if self._simulated else {}
 
     def attach_session(self, session: Optional[aiohttp.ClientSession]) -> None:
         """Attach orchestrator's shared ClientSession when initialized."""
@@ -82,9 +92,11 @@ class OKXPublicClient:
             self._owns_session = True
 
         try:
+            headers = self.request_headers or None
             async with self._session.get(
                 url,
                 params=dict(params) if params else None,
+                headers=headers,
                 timeout=aiohttp.ClientTimeout(total=self._timeout_seconds),
             ) as resp:
                 if resp.status != 200:
@@ -101,6 +113,13 @@ class OKXPublicClient:
         inst_id = str(item.get("instId", "") or "").strip()
         if not inst_id:
             return None
+        raw_ct_mult = item.get("ctMult")
+        if raw_ct_mult in (None, ""):
+            ct_mult = Decimal("1")
+        else:
+            ct_mult = _to_decimal(raw_ct_mult)
+            if ct_mult is None or ct_mult <= 0:
+                return None
         ct_val = _to_decimal(item.get("ctVal"))
         min_sz = _to_decimal(item.get("minSz"))
         lot_sz = _to_decimal(item.get("lotSz"))
@@ -114,9 +133,10 @@ class OKXPublicClient:
             or max_lev is None or max_lev <= 0
         ):
             return None
+        effective_ct_val = ct_val * ct_mult
         return InstrumentSpec(
             inst_id=inst_id,
-            ct_val=ct_val,
+            ct_val=effective_ct_val,
             min_sz=min_sz,
             lot_sz=lot_sz,
             tick_sz=tick_sz,

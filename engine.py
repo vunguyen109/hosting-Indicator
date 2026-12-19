@@ -461,14 +461,18 @@ CONFIG = {
     "DISCORD_STARTUP_ALERT_ENABLED": False,
     "DISCORD_DISK_ALERT_ENABLED": False,
 
-    # ---- Execution Gateway (Phase 1: OFF -> SHADOW) -----------------------
-    "EXECUTION_MODE":           os.environ.get("EXECUTION_MODE", "OFF"),
-    "EXECUTION_DB_PATH":        os.environ.get("EXECUTION_DB_PATH", ""),
-    "EXECUTION_EQUITY_USDT":    os.environ.get("EXECUTION_EQUITY_USDT", "100.0"),
-    "EXECUTION_MAX_BASIS_PCT":  os.environ.get("EXECUTION_MAX_BASIS_PCT", "0.015"),
-    "EXECUTION_STALE_SEC":      os.environ.get("EXECUTION_STALE_SEC", "900"),
-    "EXECUTION_KILL_SWITCH":    os.environ.get("EXECUTION_KILL_SWITCH", "false"),
-    "EXECUTION_ASSETS":         DEFAULT_EXECUTION_ASSETS,
+    # ---- Execution Gateway (OFF -> SHADOW -> TESTNET -> LIVE) -------------
+    "EXECUTION_MODE":                 os.environ.get("EXECUTION_MODE", "OFF"),
+    "EXECUTION_LIVE_ARMED":           os.environ.get("EXECUTION_LIVE_ARMED", "false"),
+    "EXECUTION_DB_PATH":              os.environ.get("EXECUTION_DB_PATH", ""),
+    "EXECUTION_EQUITY_USDT":          os.environ.get("EXECUTION_EQUITY_USDT", "100.0"),
+    "EXECUTION_MIN_EQUITY_USDT":      os.environ.get("EXECUTION_MIN_EQUITY_USDT", "0"),
+    "EXECUTION_MAX_ACTIVE_POSITIONS": os.environ.get("EXECUTION_MAX_ACTIVE_POSITIONS", ""),
+    "EXECUTION_MAX_DCA_PER_POSITION": os.environ.get("EXECUTION_MAX_DCA_PER_POSITION", "2"),
+    "EXECUTION_MAX_BASIS_PCT":        os.environ.get("EXECUTION_MAX_BASIS_PCT", "0.015"),
+    "EXECUTION_STALE_SEC":            os.environ.get("EXECUTION_STALE_SEC", "900"),
+    "EXECUTION_KILL_SWITCH":          os.environ.get("EXECUTION_KILL_SWITCH", "false"),
+    "EXECUTION_ASSETS":               DEFAULT_EXECUTION_ASSETS,
 }
 
 
@@ -9196,13 +9200,20 @@ HTML_DASHBOARD = r"""<!DOCTYPE html>
           reconTxt = 'Disabled';
         } else if (modeTxt === 'TESTNET') {
           reconTxt = es.startup_reconciled ? 'Reconciled' : 'Chưa Reconcile';
+        } else if (modeTxt === 'LIVE') {
+          if (es.live_armed) {
+            reconTxt = es.startup_reconciled ? 'Armed · Reconciled' : 'Armed · Chưa Reconcile';
+          } else {
+            reconTxt = 'Chặn đặt lệnh (Fail-Closed)';
+          }
         } else if (modeTxt === 'SHADOW') {
           reconTxt = 'Shadow';
         } else {
           reconTxt = 'Chặn đặt lệnh (Fail-Closed)';
         }
         const ksTxt = es.kill_switch ? ' · KILL_SWITCH ON' : '';
-        modeEl.textContent = `${modeTxt} (${reconTxt}${ksTxt})`;
+        const floorTxt = es.equity_floor_breached ? ' · EQUITY FLOOR TRIPPED' : '';
+        modeEl.textContent = `${modeTxt} (${reconTxt}${ksTxt}${floorTxt})`;
       }
       if (!es.enabled) {
         if (slotsEl) slotsEl.textContent = 'Slots: Tắt';
@@ -10816,7 +10827,7 @@ class IndicatorOrchestrator:
                             tracker_entries[(a, tf)] = (a, tf, uc, False)
                         elif (
                             self.execution_manager is not None
-                            and self.execution_manager.is_testnet
+                            and self.execution_manager.is_exchange_mode
                             and self.execution_manager.get_active_candle_intent(a, tf) is not None
                         ):
                             self._sync_execution_after_closed_candle(
@@ -10896,7 +10907,7 @@ class IndicatorOrchestrator:
                                 if (
                                     (a, tf) not in processed_open
                                     and self.execution_manager is not None
-                                    and self.execution_manager.is_testnet
+                                    and self.execution_manager.is_exchange_mode
                                     and self.execution_manager.get_active_candle_intent(a, tf) is not None
                                 ):
                                     self._sync_execution_after_closed_candle(
@@ -11087,7 +11098,7 @@ class IndicatorOrchestrator:
             if spec is not None:
                 self._replay_synced_and_backfill_portfolio([spec])
             self._flush_deferred_capital_entries()
-        await self._reconcile_execution_if_testnet()
+        await self._reconcile_execution_if_exchange()
 
     async def _init_buffers(self) -> None:
         logger.info("Pre-filling circular buffers with historical data...")
@@ -11951,18 +11962,18 @@ class IndicatorOrchestrator:
                 return True
         return False
 
-    async def _reconcile_execution_if_testnet(self) -> None:
-        """Process pending cancellations and reconcile OKX state when running in TESTNET mode."""
+    async def _reconcile_execution_if_exchange(self) -> None:
+        """Process pending cancellations and reconcile OKX state when running in TESTNET or armed LIVE mode."""
         if (
             self.execution_manager is None
             or not self.execution_manager.is_enabled
-            or self.execution_manager.config.mode != ExecutionMode.TESTNET
+            or not self.execution_manager.is_exchange_mode
         ):
             return
         await self.execution_manager.reconcile_and_process_cancellations()
 
     async def _execution_reconcile_loop(self) -> None:
-        """Periodic reconciliation loop (active only when EXECUTION_MODE=TESTNET)."""
+        """Periodic reconciliation loop (active only when TESTNET or armed LIVE)."""
         if self.execution_manager is None:
             return
         interval = max(1, int(self.execution_manager.config.reconcile_sec))
@@ -11973,7 +11984,7 @@ class IndicatorOrchestrator:
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
-                logger.warning(f"[Execution.TESTNET] Periodic reconcile error: {redact(exc)}")
+                logger.warning(f"[Execution.{self.execution_manager.config.mode.value}] Periodic reconcile error: {redact(exc)}")
 
     async def _flush_ready_execution_batches(self) -> None:
         """Flush parked per-timestamp execution batches once matching 4h Yahoo barriers resolve or expire."""
@@ -11987,7 +11998,7 @@ class IndicatorOrchestrator:
             if not self._has_pending_4h_barrier_for_ts(b_ts, clock_now, stale_sec)
         ]
         if ready_timestamps:
-            await self._reconcile_execution_if_testnet()
+            await self._reconcile_execution_if_exchange()
         for b_ts in ready_timestamps:
             batch = self._deferred_exec_batches_by_ts.pop(b_ts, [])
             if batch:
@@ -12556,7 +12567,7 @@ class IndicatorOrchestrator:
         finally:
             self._pending_exec_4h_fetches.pop(asset, None)
             await self._flush_ready_execution_batches()
-            await self._reconcile_execution_if_testnet()
+            await self._reconcile_execution_if_exchange()
 
     async def _process_portfolio_close(
         self,
@@ -13041,7 +13052,7 @@ class IndicatorOrchestrator:
                                 if (
                                     (a, tf) not in processed_open_live
                                     and self.execution_manager is not None
-                                    and self.execution_manager.is_testnet
+                                    and self.execution_manager.is_exchange_mode
                                     and self.execution_manager.get_active_candle_intent(a, tf) is not None
                                 ):
                                     self._sync_execution_after_closed_candle(
@@ -13093,7 +13104,7 @@ class IndicatorOrchestrator:
                                 unsynced_live.append((int(uc.ts), asset_rank_map.get(a, 0), _tracker_tf_rank(tf), a, tf, uc))
                         elif (
                             self.execution_manager is not None
-                            and self.execution_manager.is_testnet
+                            and self.execution_manager.is_exchange_mode
                             and self.execution_manager.get_active_candle_intent(a, tf) is not None
                             and raw_to_push_by_asset_tf.get((a, tf))
                         ):
@@ -13131,7 +13142,7 @@ class IndicatorOrchestrator:
                 if refresh_tfs_by_asset[a]:
                     self._refresh_published_advice(a, sorted(set(self._bufs.get(a, {}).keys())))
 
-            await self._reconcile_execution_if_testnet()
+            await self._reconcile_execution_if_exchange()
 
             out: dict[str, dict[str, Optional[TradeAdvice]]] = {}
             for a in ordered_assets:
@@ -13399,12 +13410,12 @@ class IndicatorOrchestrator:
         if (
             self.execution_manager is not None
             and self.execution_manager.is_enabled
-            and self.execution_manager.config.mode == ExecutionMode.TESTNET
+            and self.execution_manager.is_exchange_mode
         ):
             await self.execution_manager.reconcile_on_startup()
 
         await self._init_buffers()
-        await self._reconcile_execution_if_testnet()
+        await self._reconcile_execution_if_exchange()
         if (
             self._notifier.is_enabled
             and (
@@ -13427,7 +13438,7 @@ class IndicatorOrchestrator:
         if (
             self.execution_manager is not None
             and self.execution_manager.is_enabled
-            and self.execution_manager.config.mode == ExecutionMode.TESTNET
+            and self.execution_manager.is_exchange_mode
         ):
             tasks.append(asyncio.create_task(self._execution_reconcile_loop(), name="execution_reconcile"))
         tasks.append(asyncio.create_task(

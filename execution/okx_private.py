@@ -1,4 +1,4 @@
-"""Authenticated OKX V5 Demo (simulated) REST client (Phase 2: TESTNET only)."""
+"""Authenticated OKX V5 REST client (TESTNET Demo and armed LIVE modes)."""
 
 from __future__ import annotations
 
@@ -47,17 +47,24 @@ class OKXCredentials:
         cls,
         mode: ExecutionMode,
         env: Optional[Mapping[str, str]] = None,
+        live_armed: bool = False,
     ) -> Optional[OKXCredentials]:
         """
-        Load ONLY isolated OKX_DEMO_* credentials when mode == TESTNET.
-        Never reads OKX_API_* or OKX_LIVE_* variables.
+        Load strictly isolated credentials per mode:
+        - TESTNET: ONLY OKX_DEMO_*
+        - LIVE (only when live_armed=True): ONLY OKX_LIVE_*
+        Never reads OKX_API_* and never mixes Demo and Live keys.
         """
-        if mode != ExecutionMode.TESTNET:
-            return None
         e = os.environ if env is None else env
-        api_key = str(e.get("OKX_DEMO_API_KEY", "") or "").strip()
-        api_secret = str(e.get("OKX_DEMO_API_SECRET", "") or "").strip()
-        passphrase = str(e.get("OKX_DEMO_API_PASSPHRASE", "") or "").strip()
+        if mode == ExecutionMode.TESTNET:
+            prefix = "OKX_DEMO_"
+        elif mode == ExecutionMode.LIVE and bool(live_armed):
+            prefix = "OKX_LIVE_"
+        else:
+            return None
+        api_key = str(e.get(f"{prefix}API_KEY", "") or "").strip()
+        api_secret = str(e.get(f"{prefix}API_SECRET", "") or "").strip()
+        passphrase = str(e.get(f"{prefix}API_PASSPHRASE", "") or "").strip()
         if not api_key or not api_secret or not passphrase:
             return None
         return cls(
@@ -140,11 +147,57 @@ def redact_okx_secrets(
     return clean
 
 
+def _parse_balance_decimal(val: Any) -> Optional[Decimal]:
+    if val is None or isinstance(val, bool):
+        return None
+    s = str(val).strip()
+    if not s:
+        return None
+    try:
+        dec = Decimal(s)
+        if not dec.is_finite() or dec < Decimal("0"):
+            return None
+        return dec
+    except (InvalidOperation, ValueError, TypeError):
+        return None
+
+
+def extract_usdt_balance_snapshot(resp: OKXApiResponse) -> Optional[tuple[Decimal, Decimal]]:
+    """
+    SSOT extractor for OKX `/api/v5/account/balance` USDT snapshot.
+    Returns `(avail_usdt, equity_usdt)` or `None` if response is incomplete/invalid.
+    """
+    if not resp.ok or not resp.data:
+        return None
+    top = resp.data[0]
+    if not isinstance(top, Mapping):
+        return None
+    details = top.get("details")
+    if not isinstance(details, list):
+        return None
+    usdt_item: Optional[Mapping[str, Any]] = None
+    for item in details:
+        if isinstance(item, Mapping) and str(item.get("ccy", "") or "").strip().upper() == "USDT":
+            usdt_item = item
+            break
+    if usdt_item is None:
+        return None
+    avail_usdt = _parse_balance_decimal(usdt_item.get("availBal"))
+    if avail_usdt is None:
+        return None
+    equity_usdt = _parse_balance_decimal(usdt_item.get("eq"))
+    if equity_usdt is None:
+        equity_usdt = _parse_balance_decimal(top.get("totalEq"))
+    if equity_usdt is None:
+        return None
+    return avail_usdt, equity_usdt
+
+
 class OKXPrivateClient:
     """
-    OKX V5 Demo Trading private REST client.
-    Hard-enforces simulated=True (`x-simulated-trading: 1`), allow_redirects=False,
-    and HTTPS for real network transport in Phase 2.
+    OKX V5 private REST client.
+    Fail-closed by default: simulated=False raises RuntimeError unless allow_live=True.
+    Injects `x-simulated-trading: 1` strictly when simulated=True and omits it for LIVE.
     """
 
     def __init__(
@@ -156,17 +209,25 @@ class OKXPrivateClient:
         requester: Optional[PrivateRequester] = None,
         clock: Optional[Callable[[], float]] = None,
         timeout_seconds: float = 10.0,
+        allow_live: bool = False,
     ) -> None:
-        if not simulated:
-            raise RuntimeError("Live OKX trading is disabled in Phase 2")
+        sim_flag = bool(simulated)
+        live_flag = bool(allow_live)
+        if not sim_flag and not live_flag:
+            raise RuntimeError("Live OKX trading requires allow_live=True")
         self._credentials = credentials
-        self._simulated = True
+        self._simulated = sim_flag
+        self._allow_live = live_flag
         self._base_url = (str(base_url or "https://www.okx.com").strip().rstrip("/")) or "https://www.okx.com"
         self._session = session
         self._owns_session = False
         self._requester = requester
         self._clock = clock or time.time
         self._timeout_seconds = max(1.0, float(timeout_seconds))
+
+    @property
+    def is_simulated(self) -> bool:
+        return self._simulated
 
     @property
     def has_credentials(self) -> bool:
@@ -192,13 +253,14 @@ class OKXPrivateClient:
         body_dict: Optional[Mapping[str, Any]] = None,
         body_payload: Optional[Any] = None,
     ) -> OKXApiResponse:
-        if not self._simulated:
-            raise RuntimeError("Live OKX trading is disabled in Phase 3")
+        if not self._simulated and not self._allow_live:
+            raise RuntimeError("Live OKX trading requires allow_live=True")
         if self._credentials is None:
+            mode_label = "OKX Demo" if self._simulated else "OKX Live"
             return OKXApiResponse(
                 ok=False,
                 code="MISSING_CREDENTIALS",
-                msg="OKX Demo credentials are not configured",
+                msg=f"{mode_label} credentials are not configured",
                 s_code="",
                 s_msg="",
                 data=[],
@@ -241,8 +303,9 @@ class OKXPrivateClient:
             "OK-ACCESS-TIMESTAMP": ts_str,
             "OK-ACCESS-PASSPHRASE": self._credentials.passphrase,
             "Content-Type": "application/json",
-            "x-simulated-trading": "1",
         }
+        if self._simulated:
+            headers["x-simulated-trading"] = "1"
         url = f"{self._base_url}{request_path}"
 
         try:
