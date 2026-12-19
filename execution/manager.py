@@ -1610,6 +1610,12 @@ class ExecutionManager:
     def build_signal_key(self, asset: str, timeframe: str, signal_candle_ts: int, direction: str) -> str:
         return make_signal_key(asset, timeframe, signal_candle_ts, direction)
 
+    def has_active_asset_slot(self, asset: str) -> bool:
+        """Return True if `asset` currently holds an active execution slot."""
+        if not self.is_enabled or self.store is None:
+            return False
+        return self.store.has_active_asset_slot(asset, active_statuses=tuple(SLOT_HOLDING_STATUSES))
+
     def get_status_summary(self) -> dict[str, Any]:
         """Read-only execution health/error summary for Web UI snapshot exposure."""
         if not self.is_enabled or self.store is None:

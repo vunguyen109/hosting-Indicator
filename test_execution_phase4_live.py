@@ -694,6 +694,70 @@ console.log(JSON.stringify({
 
         asyncio.run(_run())
 
+    def test_phase42_stream_active_forwards_when_exchange_slot_empty_without_spamming_when_held(self) -> None:
+        async def _run() -> None:
+            tracker_db = str(Path(self._tmp.name) / "tracker_stream_active.db")
+            tracker = engine.SignalOutcomeTracker(db_path=tracker_db)
+            mgr, ex = self._build_live_manager(min_equity_usdt="50", max_active_positions="3")
+            self.assertTrue(await mgr.reconcile_on_startup())
+
+            orch = object.__new__(engine.Orchestrator)
+            orch.outcome_tracker = tracker
+            orch.execution_manager = mgr
+            orch._notifier = None
+            orch._tg = None
+            orch._recent_signals = []
+            orch._recent_signals_by_stream = {}
+            orch._bufs = {}
+            orch._execution_batch_queue = None
+            orch._active_execution_tasks = set()
+            startup_ts = 1_700_000_000
+            orch._startup_history_cutoff_ts = {("BTC", "1h"): startup_ts}
+            orch.dispatch_advice_alert = lambda *a, **kw: None
+
+            # 1) Seed startup Paper PENDING_ENTRY track on BTC 1h at startup_cutoff (no execution intent)
+            adv0 = engine.TradeAdvice(
+                action="BUY",
+                confidence="Cao",
+                confidence_score=4,
+                entry_type="now",
+                entry_price=44642.3,
+                take_profit_1=45088.7,
+            )
+            self.assertTrue(orch._create_track_and_dispatch_advice("BTC", "1h", adv0, candle_ts=startup_ts, candle_close=44642.3))
+            self.assertIn("BTC_1h", tracker._active_tracks)
+            self.assertFalse(mgr.has_active_asset_slot("BTC"))
+
+            def _count_bal_reqs() -> int:
+                return sum(1 for r in ex.requests if "/api/v5/account/balance" in str(r.get("url", r.get("path", ""))))
+
+            # 2) Post-cutoff BTC 1h signal: Paper skips with 'stream_active', execution MUST still fill on LIVE
+            t1 = 1_700_003_600
+            self.clock.now = float(t1 + 5)
+            b0 = _count_bal_reqs()
+            with orch._capture_execution_batch() as batch1:
+                self.assertTrue(orch._create_track_and_dispatch_advice("BTC", "1h", adv0, candle_ts=t1, candle_close=44642.3))
+            self.assertEqual(len(batch1), 1)
+            self.assertEqual(tracker._stream_create_reject_reason[("BTC", "1h")], "stream_active")
+            res1 = await mgr.process_signal_batch(batch1)
+            self.assertEqual(len(res1), 1)
+            self.assertEqual(res1[0].status, IntentStatus.FILLED.value)
+            self.assertTrue(mgr.has_active_asset_slot("BTC"))
+            self.assertEqual(_count_bal_reqs() - b0, 1)
+
+            # 3) Next hour BTC 1h signal while execution ALREADY holds BTC slot -> MUST NOT forward or spam balance API
+            t2 = t1 + 3600
+            self.clock.now = float(t2 + 5)
+            b1 = _count_bal_reqs()
+            with orch._capture_execution_batch() as batch2:
+                self.assertTrue(orch._create_track_and_dispatch_advice("BTC", "1h", adv0, candle_ts=t2, candle_close=44642.3))
+            self.assertEqual(len(batch2), 0)
+            self.assertEqual(_count_bal_reqs() - b1, 0)
+            self.assertEqual(mgr.get_status_summary()["active_slot_count"], 1)
+            await mgr.close()
+
+        asyncio.run(_run())
+
 
 if __name__ == "__main__":
     unittest.main()

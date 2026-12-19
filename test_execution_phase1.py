@@ -157,6 +157,9 @@ def _make_offline_okx_client(clock: FakeClock, overrides: dict | None = None):
 def _make_shadow_config(db_path: str, **kwargs) -> ExecutionConfig:
     env = {
         "EXECUTION_MODE": str(kwargs.pop("mode", "SHADOW")),
+        "EXECUTION_LIVE_ARMED": "1" if kwargs.pop("live_armed", False) else "0",
+        "EXECUTION_MAX_ACTIVE_POSITIONS": str(kwargs.pop("max_active_positions", 5)),
+        "EXECUTION_MIN_EQUITY_USDT": str(kwargs.pop("min_equity_usdt", "0")),
         "EXECUTION_DB_PATH": db_path,
         "EXECUTION_EQUITY_USDT": str(kwargs.pop("equity", "100.0")),
         "EXECUTION_MAX_BASIS_PCT": str(kwargs.pop("max_basis_pct", "0.015")),
@@ -636,7 +639,10 @@ class TestExecutionPhase1(unittest.IsolatedAsyncioTestCase):
         clean_env = dict(os.environ)
         clean_env["EXECUTION_MODE"] = "SHADOW"
         clean_env.pop("EXECUTION_DB_PATH", None)
-        with patch.dict(os.environ, clean_env, clear=True):
+        with (
+            patch.dict(os.environ, clean_env, clear=True),
+            patch.dict(engine.CONFIG, {"EXECUTION_DB_PATH": ""}, clear=False),
+        ):
             orch_fallback = engine.IndicatorOrchestrator(outcome_tracker=injected_tracker)
             self.assertEqual(
                 os.path.abspath(orch_fallback.execution_manager.config.db_path),

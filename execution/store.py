@@ -878,6 +878,29 @@ class ExecutionStore:
             finally:
                 conn.close()
 
+    def has_active_asset_slot(
+        self,
+        asset: str,
+        active_statuses: Sequence[str] = tuple(SLOT_HOLDING_STATUSES),
+    ) -> bool:
+        """Read-only check whether `asset` currently holds an active slot in `execution_intents`."""
+        self.ensure_initialized()
+        statuses = tuple(sorted(set(active_statuses)))
+        if not statuses:
+            return False
+        asset_norm = str(asset or "").strip().upper()
+        placeholders = ",".join("?" for _ in statuses)
+        with self._lock:
+            conn = self._connect()
+            try:
+                row = conn.execute(
+                    f"SELECT 1 FROM execution_intents WHERE asset = ? AND status IN ({placeholders}) LIMIT 1;",
+                    (asset_norm, *statuses),
+                ).fetchone()
+                return row is not None
+            finally:
+                conn.close()
+
     def list_decisions(self, signal_key: Optional[str] = None) -> list[ExecutionDecision]:
         self.ensure_initialized()
         with self._lock:

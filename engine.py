@@ -12217,13 +12217,17 @@ class IndicatorOrchestrator:
                 self._schedule_execution_intent(
                     asset, tf, advice, created_tr, int(candle_ts), candle_close=candle_close
                 )
-            elif getattr(self.outcome_tracker, "_stream_create_reject_reason", {}).get((asset, tf)) in (
-                "portfolio_gate",
-                "concurrent_same_asset",
-            ):
-                self._schedule_execution_intent(
-                    asset, tf, advice, None, int(candle_ts), candle_close=candle_close
-                )
+            else:
+                reject_reason = getattr(self.outcome_tracker, "_stream_create_reject_reason", {}).get((asset, tf))
+                if reject_reason in ("portfolio_gate", "concurrent_same_asset") or (
+                    reject_reason == "stream_active"
+                    and self.execution_manager is not None
+                    and self.execution_manager.is_enabled
+                    and not self.execution_manager.has_active_asset_slot(asset)
+                ):
+                    self._schedule_execution_intent(
+                        asset, tf, advice, None, int(candle_ts), candle_close=candle_close
+                    )
         return True
 
     def dispatch_advice_alert(
