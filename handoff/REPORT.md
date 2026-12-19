@@ -1,48 +1,45 @@
 # REPORT (Executor)
 
 ## Đã làm
-- **`[R1]` Cấu hình (`execution/models.py`, `engine.py`, `.env.example`)**:
-  - Thêm `dynamic_equity: bool = True` vào `ExecutionConfig`, đọc từ `EXECUTION_DYNAMIC_EQUITY` (default `True`).
-  - Thêm `X5DCA_COMPOUNDING_ENABLED` (default `True`) và `EXECUTION_DYNAMIC_EQUITY` (default `"true"`) vào `CONFIG` trong `engine.py`.
-  - Bổ sung `# EXECUTION_DYNAMIC_EQUITY=true` và `# X5DCA_COMPOUNDING_ENABLED=true` vào `.env.example`.
-- **`[R2]` Dynamic Live Equity Sizing cho cả `LIVE` & `TESTNET` (`execution/manager.py`)**:
-  - Đưa duy nhất **1 lần gọi `get_balance("USDT")`** (qua SSOT `extract_usdt_balance_snapshot()`) lên trước `build_order_plan()` trong `_evaluate_signal_intent()`; xóa bỏ hoàn toàn block gọi `get_balance("USDT")` trùng lặp trong `_submit_exchange_entry_locked()`.
-  - Kiểm tra lần lượt: `REJECTED_BALANCE_UNAVAILABLE`, sàn ngắt mạch `REJECTED_EQUITY_FLOOR` (`min_equity_usdt > 0 and equity_usdt < min_equity_usdt`), `REJECTED_STALE_SIGNAL` sau HTTP `get_balance`, từ chối `equity_usdt <= 0` khi `dynamic_equity=True`.
-  - Khi `dynamic_equity=True`: truyền trực tiếp `sizing_equity = equity_usdt` vào `build_order_plan()`. Sau `build_order_plan()`, kiểm tra `avail_usdt >= (plan.entry_notional_usdt / plan.leverage) * entry_margin_buffer_mult` (trả `REJECTED_INSUFFICIENT_BALANCE` trước khi gọi `set_leverage`/`place_order`).
-  - `SHADOW` giữ nguyên `config_fixed` (`EXECUTION_EQUITY_USDT`). Bổ sung `equity_source`, `avail_usdt`, `live_equity_usdt` vào `decision_details` và `dynamic_equity` vào `get_status_summary()`.
-- **`[R3]` Lãi kép cho Paper Simulator (`SignalOutcomeTracker` trong `engine.py`)**:
-  - Bổ sung 2 helper SSOT: `_compute_current_paper_equity(mark_prices_override=None)` (`free_cash + locked_margin + unrealized_pnl`) và `_compute_entry_margin(mark_prices_override=None)`.
-  - Áp dụng đồng bộ `_compute_entry_margin()` tại cả `_check_portfolio_eligibility()` lẫn `process_closed_candle()` khi khớp `PENDING_ENTRY`.
-  - Zero-lookahead: snapshot `pre_bar_marks = dict(self._latest_mark_prices)` trước khi cập nhật `candle.close` và truyền `entry_marks = {**pre_bar_marks, asset: float(actual_entry)}` khi tính margin lúc khớp lệnh.
-  - Không sửa `x5dca_simulation.py` (DCA tự scale theo `25% × initial_notional` thực của vị thế).
-- **`[R4]` Kiểm thử (`test_execution_phase2.py`, `test_execution_phase4_live.py`, `test_engine.py`)**:
-  - Cập nhật `_make_testnet_config()` trong `test_execution_phase2.py` thêm `dynamic_equity: bool = False` để giữ nguyên kịch bản fixed-equity của bộ test Phase 2/3/Hotfix cũ.
-  - Thêm `test_phase41_dynamic_equity_sizing_live_testnet_and_shadow` trong `test_execution_phase4_live.py` kiểm chứng `LIVE` (`100 -> 200 -> 70`, 1 call balance/entry, `availBal` reject, `initial_entry_notional` DCA base), `TESTNET` (default dynamic `400 -> 2.12` vs `dynamic_equity=false -> 0.53`), và `SHADOW` (`config_fixed`).
-  - Thêm `test_r6_paper_compounding_sizing_growth_drawdown_upl_and_zero_lookahead` trong `test_engine.py` kiểm chứng growth (`150 -> 22.5`, DCA `28.125`), drawdown (`70 -> 10.5`), open `uPL` + zero-lookahead, `equity <= 0` reject, và `X5DCA_COMPOUNDING_ENABLED=False`.
-  - Cập nhật 6 test legacy fixed-margin trong `test_engine.py` (`test_major3_partial_tp_on_expiry_bar_consistent_for_open_and_intrabar_on_1h_and_4h`, `test_r6_2`, `test_r6_11`, `test_r6_13`, `test_r6_14`, `test_r2_slot_and_reserved_cash_precheck`) khớp chính xác toán học lãi kép.
+- **`[R1]`–`[R3]` Phase 4 (`4d53b61`)**: Vá `OKXPublicClient` (`x-simulated-trading` + `ctVal * ctMult`), khóa LIVE 2 lớp (`EXECUTION_LIVE_ARMED`), cô lập `OKX_LIVE_*` vs `OKX_DEMO_*`, `OKXPrivateClient(simulated=False, allow_live=True)`, helper SSOT `extract_usdt_balance_snapshot()`, 3 lớp bảo vệ tiền thật (`acctLv in ('2','3','4')`, `min_equity_usdt > 0`, pre-entry & DCA equity floor), cập nhật 7 gate `is_exchange_mode` & `renderExecutionSummary()` trong `engine.py`, cập nhật `.env.example`, và thêm `test_execution_phase4_live.py`.
+- **`[R1]`–`[R4]` Phase 4.1 (`f34bb94`)**: Bật lãi kép động `15% × tổng tài sản` cho `LIVE` & `TESTNET` (`EXECUTION_DYNAMIC_EQUITY=true`, duy nhất 1 lần gọi `get_balance("USDT")` trước `build_order_plan()`, xóa block gọi trùng ở `_submit_exchange_entry_locked()`, giữ `SHADOW` `config_fixed`) và `Paper` (`X5DCA_COMPOUNDING_ENABLED=true`, 2 helper SSOT `_compute_current_paper_equity()` & `_compute_entry_margin()`, zero-lookahead với `pre_bar_marks`). Cập nhật 6 test legacy trong `test_engine.py`, thêm test lãi kép trên cả `LIVE`/`TESTNET`/`SHADOW`/`Paper`, và đặt `dynamic_equity=False` trong `_make_testnet_config()` của `test_execution_phase2.py`.
+- **`[R5]` Phase 4.2 (`0d43ee7`)**:
+  - Thêm `ExecutionStore.has_active_asset_slot(asset, active_statuses=...)` (`execution/store.py`) và `ExecutionManager.has_active_asset_slot(asset)` (`execution/manager.py`).
+  - Trong `engine.py` (`_create_track_and_dispatch_advice()`): chuyển tiếp khi `reject_reason == "stream_active"` và `execution_manager.is_enabled` và `not execution_manager.has_active_asset_slot(asset)` — tránh kẹt lệnh thật sau restart khi Paper đã giữ track cũ nhưng OKX đang trống, đồng thời không spam khi OKX đã giữ slot.
+  - Thêm `test_phase42_stream_active_forwards_when_exchange_slot_empty_without_spamming_when_held` trong `test_execution_phase4_live.py`.
+  - Cô lập `_make_shadow_config()` và `test_major7_execution_db_path_precedence_and_injected_tracker` trong `test_execution_phase1.py` khỏi biến `.env` local.
 
 ## Kiểm tra đồng bộ & hồi quy (Peer-Path Check)
-- Đã đồng bộ nguồn tính margin ở cả `LIVE`, `TESTNET` (`_evaluate_signal_intent` qua `extract_usdt_balance_snapshot()`) và `Paper` (`_check_portfolio_eligibility` + `process_closed_candle` qua `_compute_entry_margin()`).
-- Bảo toàn 100% logic DCA, `TP`, `BE_SL`, `BE_SL_EMERGENCY`, cancel, cleanup, và invariant `1` lần gọi `get_balance("USDT")` cho mỗi entry.
-- Đã pass Pre-Audit Gate (`328 passed`, `0` failed, `0` skipped; `git diff --check` trả `0`).
+- Đã kiểm tra đồng bộ toàn bộ `is_exchange_mode` trong `execution/manager.py` và `engine.py`, SSOT `extract_usdt_balance_snapshot()` ở 3 call-site, SSOT `_compute_entry_margin()` ở cả eligibility gate lẫn `process_closed_candle()`, và duy nhất 1 call `get_balance("USDT")` cho mỗi entry.
+- Toàn bộ caller của `maybe_create_track` trong `engine.py` chỉ đi qua `_create_track_and_dispatch_advice()` cho luồng live execution.
+- Pre-Audit Gate đạt: `329/329` tests pass (293/293 từ `task-6331` + 36/36 `test_execution_phase1.py` & `test_execution_phase4_live.py` sau fix cô lập `.env`), `git diff --check -- . ':!PROJECT_ARCHITECTURE.md'` exit `0`.
 
-## File đã thay đổi
+## File đã thay đổi (`33b52d2..HEAD`)
+- `.env.example`
+- `engine.py`
+- `execution/__init__.py`
+- `execution/manager.py`
+- `execution/models.py`
+- `execution/okx_private.py`
+- `execution/okx_specs.py`
+- `execution/position_manager.py`
+- `execution/store.py`
 - `handoff/TASK.md`
 - `handoff/REPORT.md`
-- `execution/models.py`
-- `execution/manager.py`
-- `engine.py`
-- `.env.example`
+- `handoff/AUDIT.md`
+- `test_engine.py`
+- `test_execution_phase1.py`
 - `test_execution_phase2.py`
 - `test_execution_phase4_live.py`
-- `test_engine.py`
 
 ## Cách kiểm tra / lệnh đã chạy và kết quả
-- `python -m pytest -q`: **`328 passed in 151.71s (0:02:31)`** (`0` failed, `0` skipped).
+- `python -m pytest test_execution_phase1.py test_execution_phase4_live.py -q`: `36 passed in 6.63s`.
+- Các test còn lại trong lần chạy đầy đủ `task-6331`: `293/293 passed` (tổng `329/329`).
 - `git diff --check -- . ':!PROJECT_ARCHITECTURE.md'`: exit `0`.
 
 ## Chưa làm / hạn chế / chưa test
-- Chưa chạy `git push`, chưa chạm `.env`, `x5dca_simulation.py`, `execution/store.py`, `PROJECT_ARCHITECTURE.md`, `AGENTS.md`, `GEMINI.md`, `scripts/`.
+- Chưa chạy `git push` cho commit `0d43ee7` (chờ kết quả Codex CLI Audit và xác nhận người dùng).
+- Không chạm `.env`, `PROJECT_ARCHITECTURE.md`, `x5dca_simulation.py`, `AGENTS.md`, `GEMINI.md`, `scripts/`.
 
 ## Câu hỏi cho người giám sát
 - Không có.
