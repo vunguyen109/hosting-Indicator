@@ -937,6 +937,9 @@ class ExecutionStore:
                 return False, "DB contains active exchange intents without owner_mode; refusing SHADOW access"
             return True, ""
 
+        if exp not in ("TESTNET", "LIVE"):
+            return False, f"Unsupported execution mode={exp}"
+
         ph_sh = ",".join("?" for _ in active_shadow_statuses)
         hit_sh = conn.execute(
             f"SELECT 1 FROM execution_intents WHERE status IN ({ph_sh}) LIMIT 1;",
@@ -944,6 +947,14 @@ class ExecutionStore:
         ).fetchone()
         if hit_sh is not None:
             return False, f"DB contains active SHADOW intents without owner_mode; refusing {exp} access"
+
+        ph_active_ex = ",".join("?" for _ in active_exchange_statuses)
+        hit_active_ex = conn.execute(
+            f"SELECT 1 FROM execution_intents WHERE status IN ({ph_active_ex}) LIMIT 1;",
+            active_exchange_statuses,
+        ).fetchone()
+        if hit_active_ex is not None:
+            return False, f"DB contains active exchange intents without owner_mode='{exp}'; refusing {exp} access"
 
         if exp == "LIVE":
             ph_ex = ",".join("?" for _ in all_exchange_statuses)
@@ -968,11 +979,10 @@ class ExecutionStore:
     def claim_mode_owner(self, expected_mode: str, now_ts: Optional[int] = None) -> tuple[bool, str]:
         """Verify mode ownership read-only first, then atomically stamp `execution_owner_mode` on allowed DB."""
         exp = str(expected_mode or "").strip().upper()
+        if exp not in ("SHADOW", "TESTNET", "LIVE"):
+            return False, f"Refusing to claim DB owner for invalid mode={exp}"
         if os.path.exists(self.db_path):
-            try:
-                ok_ro, err_ro = self.check_mode_owner(exp)
-            except sqlite3.Error as exc:
-                return False, f"DB owner check failed: {exc}"
+            ok_ro, err_ro = self.check_mode_owner(exp)
             if not ok_ro:
                 return False, err_ro
         self.ensure_initialized()

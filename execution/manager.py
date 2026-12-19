@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import sqlite3
 import time
 from decimal import Decimal, InvalidOperation
 from typing import Any, Callable, Mapping, Optional, Sequence
@@ -78,6 +79,14 @@ _TESTNET_CANDLE_WITH_FILLED_STATUSES: tuple[str, ...] = (
 )
 
 
+def _is_transient_sqlite_error(exc: BaseException) -> bool:
+    """Return True for transient SQLite contention/IO errors that should retry next cycle."""
+    if not isinstance(exc, sqlite3.OperationalError):
+        return False
+    msg = str(exc).lower()
+    return any(tok in msg for tok in ("locked", "busy", "timeout", "i/o"))
+
+
 def _resolve_pos_side(pos_mode: Optional[str], direction: str) -> Optional[str]:
     if str(pos_mode or "").strip().lower() == "long_short_mode":
         return "long" if str(direction).strip().upper() == "BUY" else "short"
@@ -125,7 +134,8 @@ class ExecutionManager:
         self._equity_floor_breached: bool = False
         self._configured_leverage: set[tuple[str, Optional[str], str]] = set()
         self._reconcile_halted_assets: set[str] = set()
-        self._db_owner_ok: bool = True
+        self._db_owner_confirmed_mismatch: bool = False
+        self._db_owner_claimed: bool = False
         self._db_owner_error: Optional[str] = None
 
         if self.config.mode == ExecutionMode.OFF:
@@ -136,16 +146,24 @@ class ExecutionManager:
         else:
             db_target = self.config.db_path or "signal_tracker.db"
             self.store = store or ExecutionStore(db_target)
-            try:
-                ok_owner, owner_err = self.store.check_mode_owner(self.config.mode.value)
-            except Exception as exc:
-                ok_owner, owner_err = False, f"DB owner check failed: {exc}"
-            if not ok_owner:
-                self._db_owner_ok = False
-                self._db_owner_error = owner_err
-                logger.error(
-                    f"[Execution.{self.config.mode.value}] Refusing shared/mismatched DB {db_target!r}: {owner_err}"
-                )
+            if self.config.mode == ExecutionMode.SHADOW or self.is_exchange_mode:
+                try:
+                    ok_owner, owner_err = self.store.check_mode_owner(self.config.mode.value)
+                except Exception as exc:
+                    if _is_transient_sqlite_error(exc):
+                        ok_owner, owner_err = True, None
+                        self._db_owner_error = f"Transient DB owner check error: {exc}"
+                        logger.warning(
+                            f"[Execution.{self.config.mode.value}] Transient DB owner check error on {db_target!r}; will retry: {exc}"
+                        )
+                    else:
+                        ok_owner, owner_err = False, f"DB owner check failed: {exc}"
+                if not ok_owner:
+                    self._db_owner_confirmed_mismatch = True
+                    self._db_owner_error = owner_err
+                    logger.error(
+                        f"[Execution.{self.config.mode.value}] Refusing shared/mismatched DB {db_target!r}: {owner_err}"
+                    )
             self.okx_client = okx_client or OKXPublicClient(
                 clock=self._clock,
                 simulated=(self.config.mode == ExecutionMode.TESTNET),
@@ -197,6 +215,14 @@ class ExecutionManager:
     @property
     def is_exchange_mode(self) -> bool:
         return self.is_testnet or self.is_live
+
+    @property
+    def _is_valid_active_mode(self) -> bool:
+        return self.config.mode == ExecutionMode.SHADOW or self.is_exchange_mode
+
+    @property
+    def _db_owner_ok(self) -> bool:
+        return not self._db_owner_confirmed_mismatch
 
     def _get_lock(self) -> asyncio.Lock:
         if self._async_lock is None:
@@ -261,24 +287,69 @@ class ExecutionManager:
             summary["halted_assets"] = sorted(self._reconcile_halted_assets)
             return summary
 
+    def _verify_db_owner_for_hook(self) -> bool:
+        """Read-only ownership gate for candle/summary/intent hooks (never claims owner, never writes foreign DB)."""
+        if self.store is None or not self._is_valid_active_mode:
+            return False
+        if self._db_owner_confirmed_mismatch:
+            return False
+        if self._db_owner_claimed:
+            return True
+        try:
+            ok_owner, owner_err = self.store.check_mode_owner(self.config.mode.value)
+        except Exception as exc:
+            if _is_transient_sqlite_error(exc):
+                self._db_owner_error = f"Transient DB owner check error: {exc}"
+                logger.warning(
+                    f"[Execution.{self.config.mode.value}] Transient DB owner check error; skipping hook: {exc}"
+                )
+                return False
+            self._db_owner_confirmed_mismatch = True
+            self._db_owner_error = f"DB owner check failed: {exc}"
+            self._startup_reconciled = False
+            logger.error(f"[Execution.{self.config.mode.value}] DB mode ownership check failed: {exc}")
+            return False
+        if not ok_owner:
+            self._db_owner_confirmed_mismatch = True
+            self._db_owner_error = owner_err
+            self._startup_reconciled = False
+            logger.error(f"[Execution.{self.config.mode.value}] DB mode ownership mismatch: {owner_err}")
+            return False
+        self._db_owner_error = None
+        return True
+
     def _ensure_db_owner_claimed(self) -> bool:
         """Verify/claim DB ownership atomically before any reconcile or write."""
-        if self.store is None:
+        if self.store is None or not self._is_valid_active_mode:
             return False
-        if not self._db_owner_ok:
+        if self._db_owner_confirmed_mismatch:
             return False
         try:
             ok_owner, owner_err = self.store.claim_mode_owner(self.config.mode.value, now_ts=int(self._clock()))
         except Exception as exc:
-            ok_owner, owner_err = False, f"DB owner claim failed: {exc}"
+            self._startup_reconciled = False
+            if _is_transient_sqlite_error(exc):
+                self._db_owner_error = f"Transient DB owner claim error: {exc}"
+                logger.warning(
+                    f"[Execution.{self.config.mode.value}] Transient SQLite error during DB owner claim; will retry: {exc}"
+                )
+                return False
+            self._db_owner_confirmed_mismatch = True
+            self._db_owner_error = f"DB owner claim failed: {exc}"
+            logger.error(
+                f"[Execution.{self.config.mode.value}] DB mode ownership mismatch: {self._db_owner_error}"
+            )
+            return False
         if not ok_owner:
-            self._db_owner_ok = False
+            self._db_owner_confirmed_mismatch = True
             self._db_owner_error = owner_err
             self._startup_reconciled = False
             logger.error(
                 f"[Execution.{self.config.mode.value}] DB mode ownership mismatch: {owner_err}"
             )
             return False
+        self._db_owner_claimed = True
+        self._db_owner_error = None
         return True
 
     def _active_mode_slot_statuses(self) -> tuple[str, ...]:
@@ -925,6 +996,26 @@ class ExecutionManager:
         signal_key = request.signal_key
         tf_norm = str(request.timeframe or "").strip().lower()
 
+        # Fail-closed when LIVE is unarmed or INVALID mode is configured (never claim or mutate DB)
+        if not self._is_valid_active_mode:
+            logger.warning(
+                f"[Execution.{self.config.mode.value}] SHADOW_REJECTED [{signal_key}] "
+                f"reason=REJECTED_MODE_NOT_ENABLED configured_mode={self.config.raw_mode!r} live_armed={bool(self.config.live_armed)}"
+            )
+            return ExecutionIntent(
+                signal_key=signal_key,
+                asset=str(request.asset).strip().upper(),
+                timeframe=tf_norm,
+                direction=str(request.direction).strip().upper(),
+                entry_type=str(request.entry_type).strip().lower(),
+                signal_candle_ts=int(request.signal_candle_ts),
+                planned_entry=str(request.planned_entry),
+                status=IntentStatus.SHADOW_REJECTED.value,
+                reason_code="REJECTED_MODE_NOT_ENABLED",
+                created_at_ts=now_ts,
+                updated_at_ts=now_ts,
+            )
+
         # Fail-closed when DB belongs to another mode (never mutate foreign DB)
         if not self._db_owner_ok:
             logger.error(
@@ -944,12 +1035,13 @@ class ExecutionManager:
                 updated_at_ts=now_ts,
             )
 
-        # [R2/R3] Fast idempotency check: duplicate replay/restart returns existing intent without HTTP or DB writes
-        existing = self.store.get_intent_by_signal_key(signal_key)
-        if existing is not None:
-            return existing
-
-        if not self._ensure_db_owner_claimed():
+        # Fail-closed if DB became owned by another mode (or transient SQLite lock) before reading existing intent
+        if not self._verify_db_owner_for_hook():
+            rej_code = (
+                "REJECTED_DB_MODE_MISMATCH"
+                if self._db_owner_confirmed_mismatch
+                else "REJECTED_DB_UNAVAILABLE"
+            )
             return ExecutionIntent(
                 signal_key=signal_key,
                 asset=str(request.asset).strip().upper(),
@@ -959,7 +1051,32 @@ class ExecutionManager:
                 signal_candle_ts=int(request.signal_candle_ts),
                 planned_entry=str(request.planned_entry),
                 status=IntentStatus.REJECTED_PREFLIGHT.value,
-                reason_code="REJECTED_DB_MODE_MISMATCH",
+                reason_code=rej_code,
+                created_at_ts=now_ts,
+                updated_at_ts=now_ts,
+            )
+
+        # [R2/R3] Fast idempotency check: duplicate replay/restart returns existing intent without HTTP or DB writes
+        existing = self.store.get_intent_by_signal_key(signal_key)
+        if existing is not None:
+            return existing
+
+        if not self._ensure_db_owner_claimed():
+            rej_code = (
+                "REJECTED_DB_MODE_MISMATCH"
+                if self._db_owner_confirmed_mismatch
+                else "REJECTED_DB_UNAVAILABLE"
+            )
+            return ExecutionIntent(
+                signal_key=signal_key,
+                asset=str(request.asset).strip().upper(),
+                timeframe=tf_norm,
+                direction=str(request.direction).strip().upper(),
+                entry_type=str(request.entry_type).strip().lower(),
+                signal_candle_ts=int(request.signal_candle_ts),
+                planned_entry=str(request.planned_entry),
+                status=IntentStatus.REJECTED_PREFLIGHT.value,
+                reason_code=rej_code,
                 created_at_ts=now_ts,
                 updated_at_ts=now_ts,
             )
@@ -1224,18 +1341,19 @@ class ExecutionManager:
                     decision_ts=bal_now_ts,
                 )
 
+            if equity_usdt <= Decimal("0"):
+                return _reject(
+                    "REJECTED_INSUFFICIENT_BALANCE",
+                    {
+                        "inst_id": spec.inst_id,
+                        "avail_usdt": format_decimal_plain(avail_usdt),
+                        "equity_usdt": format_decimal_plain(equity_usdt),
+                        "reason": "non_positive_live_equity",
+                    },
+                    decision_ts=bal_now_ts,
+                )
+
             if self.config.dynamic_equity:
-                if equity_usdt <= Decimal("0"):
-                    return _reject(
-                        "REJECTED_INSUFFICIENT_BALANCE",
-                        {
-                            "inst_id": spec.inst_id,
-                            "avail_usdt": format_decimal_plain(avail_usdt),
-                            "equity_usdt": format_decimal_plain(equity_usdt),
-                            "reason": "non_positive_live_equity",
-                        },
-                        decision_ts=bal_now_ts,
-                    )
                 sizing_equity = equity_usdt
                 equity_source = "exchange_live"
 
@@ -1631,6 +1749,8 @@ class ExecutionManager:
         """
         if not self.is_enabled or self.store is None:
             return []
+        if not self._verify_db_owner_for_hook():
+            return []
         if self.config.mode == ExecutionMode.SHADOW:
             return self.store.evaluate_closed_candle(
                 asset=asset,
@@ -1666,6 +1786,8 @@ class ExecutionManager:
         """
         if self.config.mode != ExecutionMode.SHADOW or self.store is None:
             return None
+        if not self._verify_db_owner_for_hook():
+            return None
         return self.store.close_shadow_intent(
             signal_key=signal_key,
             reason=reason,
@@ -1674,6 +1796,8 @@ class ExecutionManager:
 
     def get_pending_intent(self, asset: str, timeframe: str) -> Optional[ExecutionIntent]:
         if not self.is_enabled or self.store is None:
+            return None
+        if not self._verify_db_owner_for_hook():
             return None
         if self.config.mode == ExecutionMode.SHADOW:
             allowed: Optional[tuple[str, ...]] = (IntentStatus.SHADOW_PENDING.value,)
@@ -1686,6 +1810,8 @@ class ExecutionManager:
     def get_active_candle_intent(self, asset: str, timeframe: str) -> Optional[ExecutionIntent]:
         """Return active intent needing closed-candle OHLC updates (includes `FILLED` `now` intents in TESTNET/LIVE)."""
         if not self.is_enabled or self.store is None:
+            return None
+        if not self._verify_db_owner_for_hook():
             return None
         if self.config.mode == ExecutionMode.SHADOW:
             allowed: Optional[tuple[str, ...]] = _SHADOW_CANDLE_STATUSES
@@ -1702,7 +1828,7 @@ class ExecutionManager:
         """Return True if `asset` holds an active mode-scoped slot (fail-closed True on DB error or mode mismatch)."""
         if not self.is_enabled or self.store is None:
             return False
-        if not self._db_owner_ok:
+        if not self._verify_db_owner_for_hook():
             return True
         try:
             return self.store.has_active_asset_slot(
@@ -1749,6 +1875,15 @@ class ExecutionManager:
             "status_counts": {},
             "last_error": None,
         }
+        if not self._verify_db_owner_for_hook():
+            summary["db_owner_ok"] = bool(self._db_owner_ok)
+            summary["db_owner_error"] = self._db_owner_error
+            summary["summary_available"] = False
+            summary["summary_error"] = self._db_owner_error or "DB ownership unverified"
+            summary["active_slot_count"] = None
+            summary["status_counts"] = None
+            summary["last_error"] = None
+            return summary
         try:
             store_summary = self.store.get_status_summary(active_statuses=tuple(SLOT_HOLDING_STATUSES))
             last_err = store_summary.get("last_error")

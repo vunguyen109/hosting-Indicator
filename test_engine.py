@@ -11016,7 +11016,7 @@ class TestX5DCAEngineIntegration(unittest.TestCase):
                 return st1h, round(tr_m1.free_cash, 8)
 
             self.assertEqual(_run_shared_close("live"), _run_shared_close("replay"))
-            self.assertEqual(_run_shared_close("live"), (TrackStatus.OPEN.value, 85.8257498))
+            self.assertEqual(_run_shared_close("live"), (TrackStatus.OPEN.value, 85.98417531))
 
             # Major 1 Scenario B: Unsynced XAU tail bar at T runs chronologically BEFORE synced BTC close at T+3600
             def _run_unsynced_vs_sync():
@@ -11171,7 +11171,7 @@ class TestX5DCAEngineIntegration(unittest.TestCase):
             res_live_b = _run_case("live", True)
             res_rep_a = _run_case("replay", False)
             res_rep_b = _run_case("replay", True)
-            self.assertEqual(res_live_a, (TrackStatus.OPEN.value, TrackStatus.CLOSED_TP3.value, 25.75465439))
+            self.assertEqual(res_live_a, (TrackStatus.OPEN.value, TrackStatus.CLOSED_TP3.value, 25.91307991))
             self.assertEqual(res_live_b, res_live_a)
             self.assertEqual(res_rep_a, res_live_a)
             self.assertEqual(res_rep_b, res_live_a)
@@ -11200,6 +11200,57 @@ class TestX5DCAEngineIntegration(unittest.TestCase):
             wiped_res = _run_tp1_restart(True)
             self.assertEqual(intact_res, (TrackStatus.PARTIAL_TP1.value, 0.45, 91.25644))
             self.assertEqual(wiped_res, intact_res)
+
+    def test_r6_15_open_bar_snapshot_zero_lookahead_without_manual_marks(self):
+        """[R4] Open-bar equity snapshot prevents close/TP/pre-bar-mark leakage across direct, backfill, live, and deferred paths."""
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            adv = TradeAdvice(
+                action="BUY",
+                confidence="Cao",
+                confidence_score=4,
+                entry_type="now",
+                entry_price=100.0,
+                take_profit_1=101.0,
+            )
+
+            # 1) Direct tracker + unsynced backfill at same ts (BTC close 90/100/110 MUST NOT change ETH margin)
+            bf_margins = []
+            for btc_close in (90.0, 100.0, 110.0):
+                t = SignalOutcomeTracker(db_path=os.path.join(tmp_dir, f"bf_{int(btc_close)}.db"))
+                t.maybe_create_track("BTC", "1h", adv, candle_ts=1000)
+                t.maybe_create_track("ETH", "1h", adv, candle_ts=1000)
+                t.process_closed_candle("BTC", "1h", Candle(ts=4600, open=100.0, high=115.0, low=90.0, close=btc_close))
+                t.backfill_active_tracks("ETH", "1h", [Candle(ts=4600, open=100.0, high=102.0, low=98.0, close=100.0)])
+                r_e = t._active_tracks["ETH_1h"]
+                bf_margins.append(round(r_e.initial_margin, 6))
+            self.assertEqual(bf_margins, [14.994375, 14.994375, 14.994375])
+
+            # 2) Pre-existing BTC mark (90/100/110) before both BTC & ETH fill 'now' at 100 MUST NOT leak into ETH margin
+            pm_margins = []
+            for pre_mark in (90.0, 100.0, 110.0):
+                t = SignalOutcomeTracker(db_path=os.path.join(tmp_dir, f"pm_{int(pre_mark)}.db"))
+                t.process_closed_candle("BTC", "1h", Candle(ts=1000, open=pre_mark, high=pre_mark, low=pre_mark, close=pre_mark))
+                t.maybe_create_track("BTC", "1h", adv, candle_ts=1000)
+                t.maybe_create_track("ETH", "1h", adv, candle_ts=1000)
+                t.process_closed_candle("BTC", "1h", Candle(ts=4600, open=100.0, high=102.0, low=98.0, close=100.0))
+                t.process_closed_candle("ETH", "1h", Candle(ts=4600, open=100.0, high=102.0, low=98.0, close=100.0))
+                pm_margins.append(round(t._active_tracks["ETH_1h"].initial_margin, 6))
+            self.assertEqual(pm_margins, [14.994375, 14.994375, 14.994375])
+
+            # 3) Pre-existing OPEN BTC hitting TP (high=104.0 vs 100.8) and varying close (90/100/100.8) at ts=8200
+            # MUST NOT change ETH entry margin at open of ts=8200 (both direct and deferred flush!)
+            tp_margins = []
+            for btc_high, btc_close in ((100.8, 90.0), (100.8, 100.0), (100.8, 100.8), (104.0, 100.0)):
+                t = SignalOutcomeTracker(db_path=os.path.join(tmp_dir, f"tp_{int(btc_high*10)}_{int(btc_close*10)}.db"))
+                t.maybe_create_track("BTC", "1h", adv, candle_ts=1000)
+                t.process_closed_candle("BTC", "1h", Candle(ts=4600, open=100.0, high=100.5, low=99.5, close=100.0))
+                t.maybe_create_track("ETH", "1h", adv, candle_ts=4600)
+                # Open BTC evaluated first at ts=8200
+                t.process_closed_candle("BTC", "1h", Candle(ts=8200, open=100.0, high=btc_high, low=90.0, close=btc_close))
+                # ETH filled at open of ts=8200 (simulating Pass 3b or deferred flush after Pass 3a)
+                r_eth = t.process_closed_candle("ETH", "1h", Candle(ts=8200, open=100.0, high=101.0, low=99.0, close=100.0))
+                tp_margins.append(round(r_eth.initial_margin, 6))
+            self.assertEqual(tp_margins, [14.994375, 14.994375, 14.994375, 14.994375])
 
 
 class TestX5DcaUiAndDiscordAlerts(unittest.TestCase):

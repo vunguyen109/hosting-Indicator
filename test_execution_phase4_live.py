@@ -976,6 +976,228 @@ console.log(JSON.stringify({
 
         asyncio.run(_run())
 
+    def test_codex_r2_majors_1_2_4_5_regressions(self) -> None:
+        import sqlite3
+        from unittest.mock import patch as _patch
+        from execution import ExecutionStore
+
+        async def _run() -> None:
+            t_pub, _ = _make_offline_okx_client(self.clock)
+            demo_creds = OKXCredentials.from_env(
+                ExecutionMode.TESTNET,
+                env={"OKX_DEMO_API_KEY": "dk", "OKX_DEMO_API_SECRET": "ds", "OKX_DEMO_API_PASSPHRASE": "dp"},
+            )
+            assert demo_creds is not None
+
+            # --- Major 1a: Foreign-mode manager hooks NEVER read/write DB or leak summary ---
+            for owner_mode, foreign_mode in (("LIVE", "TESTNET"), ("TESTNET", "LIVE")):
+                db_p = str(Path(self._tmp.name) / f"iso_{owner_mode}_{foreign_mode}.db")
+                if owner_mode == "LIVE":
+                    own_mgr, own_ex = self._build_live_manager(db_path=db_p, min_equity_usdt="50")
+                else:
+                    own_ex = FakeOKXDemoExchange(creds=demo_creds, pos_mode="net_mode")
+                    own_priv = OKXPrivateClient(demo_creds, simulated=True, requester=own_ex, clock=self.clock)
+                    own_mgr = ExecutionManager(
+                        ExecutionConfig.from_config_and_env(
+                            {"EXECUTION_MODE": "TESTNET", "EXECUTION_DB_PATH": db_p, "EXECUTION_EQUITY_USDT": "100.0"},
+                            env={"EXECUTION_DYNAMIC_EQUITY": "false"},
+                        ),
+                        okx_client=t_pub,
+                        private_client=own_priv,
+                        clock=self.clock,
+                    )
+                self.assertTrue(await own_mgr.reconcile_on_startup())
+                btc = await own_mgr.on_signal_intent(
+                    SignalIntentRequest("BTC", "1h", "BUY", "now", 1_700_003_600, Decimal("44642.3"))
+                )
+                assert btc is not None and btc.status == IntentStatus.FILLED.value
+                before_intent = own_mgr.store.get_intent_by_signal_key(btc.signal_key)
+                before_orders = len(own_mgr.store.list_orders(btc.signal_key))
+                assert before_intent is not None
+                await own_mgr.close()
+
+                if foreign_mode == "LIVE":
+                    for_mgr, _ = self._build_live_manager(db_path=db_p, min_equity_usdt="50")
+                else:
+                    for_ex = FakeOKXDemoExchange(creds=demo_creds, pos_mode="net_mode")
+                    for_priv = OKXPrivateClient(demo_creds, simulated=True, requester=for_ex, clock=self.clock)
+                    for_mgr = ExecutionManager(
+                        ExecutionConfig.from_config_and_env(
+                            {"EXECUTION_MODE": "TESTNET", "EXECUTION_DB_PATH": db_p, "EXECUTION_EQUITY_USDT": "100.0"},
+                            env={"EXECUTION_DYNAMIC_EQUITY": "false"},
+                        ),
+                        okx_client=t_pub,
+                        private_client=for_priv,
+                        clock=self.clock,
+                    )
+                self.assertFalse(for_mgr._db_owner_ok)
+                self.assertFalse(await for_mgr.reconcile_on_startup())
+                # All hooks must refuse touching/leaking foreign DB (including via orchestrator wrapper)
+                orch = object.__new__(engine.Orchestrator)
+                orch.execution_manager = for_mgr
+                orch.outcome_tracker = None
+                orch._latest_indicators = {}
+                orch._sync_execution_after_closed_candle(
+                    "BTC", "1h", 1_700_007_200, None, None, candle_ohlc=(44642.3, 44700.0, 35000.0, 36000.0)
+                )
+                self.assertEqual(for_mgr.on_closed_candle("BTC", "1h", 1_700_007_200, "fresh", (44642.3, 44700.0, 35000.0, 36000.0)), [])
+                self.assertIsNone(for_mgr.on_shadow_track_closed(btc.signal_key))
+                self.assertIsNone(for_mgr.get_pending_intent("BTC", "1h"))
+                self.assertIsNone(for_mgr.get_active_candle_intent("BTC", "1h"))
+                self.assertTrue(for_mgr.has_active_asset_slot("BTC"))
+                f_sum = for_mgr.get_status_summary()
+                self.assertFalse(f_sum["db_owner_ok"])
+                self.assertFalse(f_sum["summary_available"])
+                self.assertIsNone(f_sum["active_slot_count"])
+                self.assertIsNone(f_sum["status_counts"])
+                self.assertIsNone(f_sum["last_error"])
+
+                # Verify foreign hooks did NOT mutate last_evaluated_candle_ts, position_state, or orders
+                after_intent = own_mgr.store.get_intent_by_signal_key(btc.signal_key)
+                assert after_intent is not None
+                self.assertEqual(after_intent.last_evaluated_candle_ts, before_intent.last_evaluated_candle_ts)
+                self.assertEqual(after_intent.position_state, before_intent.position_state)
+                self.assertEqual(len(own_mgr.store.list_orders(btc.signal_key)), before_orders)
+                await for_mgr.close()
+
+            # --- Major 1b: Unowned DB with active FILLED row MUST be rejected by BOTH TESTNET and LIVE ---
+            unowned_db = str(Path(self._tmp.name) / "unowned_filled.db")
+            u_store = ExecutionStore(unowned_db)
+            u_store.record_intent_with_slot_check(
+                SignalIntentRequest("BTC", "1h", "BUY", "now", 1_700_003_600, Decimal("44642.3")),
+                proposed_status=IntentStatus.FILLED.value,
+                reason_code=None,
+                order_plan=None,
+                details={},
+                max_active_positions=5,
+                now_ts=1_700_003_600,
+            )
+            u_ex = FakeOKXDemoExchange(creds=demo_creds, pos_mode="net_mode")
+            u_priv = OKXPrivateClient(demo_creds, simulated=True, requester=u_ex, clock=self.clock)
+            u_tn_mgr = ExecutionManager(
+                ExecutionConfig.from_config_and_env(
+                    {"EXECUTION_MODE": "TESTNET", "EXECUTION_DB_PATH": unowned_db, "EXECUTION_EQUITY_USDT": "100.0"},
+                    env={"EXECUTION_DYNAMIC_EQUITY": "false"},
+                ),
+                okx_client=t_pub,
+                private_client=u_priv,
+                clock=self.clock,
+            )
+            self.assertFalse(u_tn_mgr._db_owner_ok)
+            self.assertFalse(await u_tn_mgr.reconcile_on_startup())
+            conn_u = sqlite3.connect(unowned_db)
+            try:
+                owner_row = conn_u.execute("SELECT value FROM execution_meta WHERE key='execution_owner_mode';").fetchone()
+                status_row = conn_u.execute("SELECT status FROM execution_intents WHERE asset='BTC';").fetchone()
+            finally:
+                conn_u.close()
+            self.assertIsNone(owner_row)
+            self.assertEqual(status_row[0], IntentStatus.FILLED.value)
+            await u_tn_mgr.close()
+
+            # --- Major 2: TESTNET fixed equity blocks equity_usdt <= 0 BEFORE build_order_plan/leverage/orders ---
+            for eq_val, avail_val in (("0", "0"), ("0", "100")):
+                z_db = str(Path(self._tmp.name) / f"tn_eq0_{avail_val}.db")
+                z_ex = FakeOKXDemoExchange(creds=demo_creds, pos_mode="net_mode")
+                z_ex.usdt_avail = avail_val
+                z_priv = OKXPrivateClient(demo_creds, simulated=True, requester=z_ex, clock=self.clock)
+                z_mgr = ExecutionManager(
+                    ExecutionConfig.from_config_and_env(
+                        {"EXECUTION_MODE": "TESTNET", "EXECUTION_DB_PATH": z_db, "EXECUTION_EQUITY_USDT": "100.0"},
+                        env={"EXECUTION_DYNAMIC_EQUITY": "false", "EXECUTION_MIN_EQUITY_USDT": "0"},
+                    ),
+                    okx_client=t_pub,
+                    private_client=z_priv,
+                    clock=self.clock,
+                )
+                self.assertTrue(await z_mgr.reconcile_on_startup())
+                z_ex.queue_fault(
+                    "GET:/api/v5/account/balance",
+                    (
+                        200,
+                        {
+                            "code": "0",
+                            "msg": "",
+                            "data": [{"totalEq": eq_val, "details": [{"ccy": "USDT", "eq": eq_val, "availBal": avail_val}]}],
+                        },
+                    ),
+                )
+                with _patch("execution.manager.build_order_plan") as spy_plan:
+                    r_eq0 = await z_mgr.on_signal_intent(
+                        SignalIntentRequest("BTC", "1h", "BUY", "now", 1_700_003_600, Decimal("44642.3"))
+                    )
+                    self.assertEqual(spy_plan.call_count, 0)
+                assert r_eq0 is not None and r_eq0.reason_code == "REJECTED_INSUFFICIENT_BALANCE"
+                self.assertEqual(z_ex.orders, {})
+                self.assertFalse(any("set-leverage" in str(r.get("url", r.get("path", ""))) for r in z_ex.requests))
+                await z_mgr.close()
+
+            # --- Major 4: One-time transient SQLite OperationalError does NOT permanently poison _db_owner_ok ---
+            tr_db = str(Path(self._tmp.name) / "transient_lock.db")
+            tr_mgr, tr_ex = self._build_live_manager(db_path=tr_db, min_equity_usdt="50")
+            self.assertTrue(await tr_mgr.reconcile_on_startup())
+            self.clock.now = float(1_700_003_605)
+            lim = await tr_mgr.on_signal_intent(
+                SignalIntentRequest("BTC", "1h", "BUY", "wait_pullback", 1_700_003_600, Decimal("44000.0"), reference_price=Decimal("44642.3"))
+            )
+            assert lim is not None and lim.status == IntentStatus.OPEN_ORDER.value
+            tr_mgr.on_closed_candle("BTC", "1h", 1_700_007_200, "INVALIDATED", (44600.0, 44700.0, 44500.0, 44600.0))
+            assert tr_mgr.store.get_intent_by_signal_key(lim.signal_key).status == IntentStatus.CANCEL_PENDING.value
+
+            # Simulate restart where first claim_mode_owner hits transient OperationalError("database is locked")
+            tr_mgr._startup_reconciled = False
+            tr_mgr._db_owner_claimed = False
+            orig_claim = tr_mgr.store.claim_mode_owner
+            hit_once = {"n": 0}
+
+            def _flaky_claim(mode: str, now_ts=None):
+                if hit_once["n"] == 0:
+                    hit_once["n"] += 1
+                    raise sqlite3.OperationalError("database is locked")
+                return orig_claim(mode, now_ts=now_ts)
+
+            with _patch.object(tr_mgr.store, "claim_mode_owner", side_effect=_flaky_claim):
+                res_lock = await tr_mgr.reconcile_and_process_cancellations()
+                self.assertFalse(res_lock["reconciled"])
+                self.assertTrue(tr_mgr._db_owner_ok)
+                # Next cycle MUST recover automatically and complete CANCEL_PENDING -> CANCELLED_INVALIDATED
+                res_recover = await tr_mgr.reconcile_and_process_cancellations()
+                self.assertTrue(res_recover["reconciled"])
+                self.assertTrue(tr_mgr._db_owner_ok)
+            self.assertEqual(
+                tr_mgr.store.get_intent_by_signal_key(lim.signal_key).status,
+                IntentStatus.CANCELLED_INVALIDATED.value,
+            )
+            await tr_mgr.close()
+
+            # --- Major 5: Invalid mode (SHADWO) NEVER claims DB owner; fixing to SHADOW works on same DB ---
+            inv_db = str(Path(self._tmp.name) / "invalid_then_shadow.db")
+            inv_cfg = ExecutionConfig.from_config_and_env(
+                {"EXECUTION_MODE": "SHADWO", "EXECUTION_DB_PATH": inv_db, "EXECUTION_EQUITY_USDT": "100.0"},
+                env={},
+            )
+            inv_mgr = ExecutionManager(inv_cfg, okx_client=t_pub, clock=self.clock)
+            r_inv = await inv_mgr.on_signal_intent(
+                SignalIntentRequest("BTC", "1h", "BUY", "now", 1_700_003_600, Decimal("44642.3"))
+            )
+            assert r_inv is not None and r_inv.reason_code == "REJECTED_MODE_NOT_ENABLED"
+            self.assertEqual(inv_mgr.store.claim_mode_owner("INVALID")[0], False)
+            await inv_mgr.close()
+
+            sh_cfg = ExecutionConfig.from_config_and_env(
+                {"EXECUTION_MODE": "SHADOW", "EXECUTION_DB_PATH": inv_db, "EXECUTION_EQUITY_USDT": "100.0"},
+                env={},
+            )
+            sh_mgr = ExecutionManager(sh_cfg, okx_client=t_pub, clock=self.clock)
+            self.assertTrue(sh_mgr._db_owner_ok)
+            r_sh = await sh_mgr.on_signal_intent(
+                SignalIntentRequest("ETH", "1h", "BUY", "now", 1_700_003_600, Decimal("1413.70"))
+            )
+            assert r_sh is not None and r_sh.status == IntentStatus.SHADOW_APPROVED.value
+            await sh_mgr.close()
+
+        asyncio.run(_run())
+
 
 if __name__ == "__main__":
     unittest.main()

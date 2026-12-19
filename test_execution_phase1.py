@@ -615,13 +615,28 @@ class TestExecutionPhase1(unittest.IsolatedAsyncioTestCase):
         env["DOTENV_PATH"] = str(Path(self._tmp.name) / "nonexistent.env")
         env["TRACKER_DB_PATH"] = str(Path(self._tmp.name) / "subproc_tracker.db")
         env["LOG_FILE"] = str(Path(self._tmp.name) / "subproc.log")
+        repo_dir = os.path.dirname(os.path.abspath(__file__))
+        snippet = "\n".join([
+            "import builtins, os",
+            f"blocked = {{os.path.normcase(os.path.abspath('.env')), os.path.normcase(os.path.abspath(os.path.join({repo_dir!r}, '.env')))}}",
+            "orig_exists = os.path.exists",
+            "orig_open = builtins.open",
+            "def _chk_exists(p):",
+            "    if isinstance(p, (str, bytes, os.PathLike)) and os.path.normcase(os.path.abspath(os.fspath(p))) in blocked:",
+            "        return False",
+            "    return orig_exists(p)",
+            "def _chk_open(file, *a, **kw):",
+            "    if isinstance(file, (str, bytes, os.PathLike)) and os.path.normcase(os.path.abspath(os.fspath(file))) in blocked:",
+            "        raise AssertionError(f'Attempted to open real dotenv: {file!r}')",
+            "    return orig_open(file, *a, **kw)",
+            "os.path.exists = _chk_exists",
+            "builtins.open = _chk_open",
+            "import engine",
+            "assert engine.IndicatorOrchestrator.__name__ == 'IndicatorOrchestrator'",
+        ])
         proc = subprocess.run(
-            [
-                sys.executable,
-                "-c",
-                "import engine; assert engine.IndicatorOrchestrator.__name__ == 'IndicatorOrchestrator'",
-            ],
-            cwd=os.path.dirname(os.path.abspath(__file__)),
+            [sys.executable, "-c", snippet],
+            cwd=repo_dir,
             env=env,
             capture_output=True,
             text=True,

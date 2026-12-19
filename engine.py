@@ -2519,6 +2519,7 @@ class SignalOutcomeTracker:
         self._init_ok: bool = False
         self._latest_mark_prices: dict[str, float] = {}
         self._latest_mark_ts: dict[str, int] = {}
+        self._open_bar_snapshots_by_ts: dict[int, dict[str, Any]] = {}
         self._cached_metrics_key: Optional[tuple] = None
         self._last_lifecycle_events: list[dict] = []
         self._ensure_initialized()
@@ -3371,6 +3372,104 @@ class SignalOutcomeTracker:
         TrackStatus.PARTIAL_TP2.value,
     )
 
+    def _get_or_create_open_bar_snapshot(self, candle_ts: int) -> dict[str, Any]:
+        """Capture pre-bar valuation state (marks, free_cash, open positions) once per candle timestamp."""
+        c_ts = int(candle_ts)
+        existing = self._open_bar_snapshots_by_ts.get(c_ts)
+        if existing is not None:
+            return existing
+        later_ts = min((k for k in self._open_bar_snapshots_by_ts if k > c_ts), default=None)
+        if later_ts is not None:
+            src = self._open_bar_snapshots_by_ts[later_ts]
+            snap: dict[str, Any] = {
+                "free_cash": float(src["free_cash"]),
+                "last_known_free_cash": float(self.free_cash),
+                "marks": dict(src["marks"]),
+                "open_positions": {k: dict(v) for k, v in src["open_positions"].items()},
+                "filled_entries": {},
+                "entry_fees_paid": 0.0,
+            }
+        else:
+            open_statuses = (
+                TrackStatus.OPEN.value,
+                TrackStatus.PARTIAL_TP1.value,
+                TrackStatus.PARTIAL_TP2.value,
+            )
+            open_positions: dict[str, dict[str, Any]] = {}
+            for tr in self._active_tracks.values():
+                if tr.status not in open_statuses:
+                    continue
+                open_positions[str(tr.track_id)] = {
+                    "asset": str(tr.asset).upper(),
+                    "direction": str(tr.direction),
+                    "margin_balance": float(tr.margin_balance or 0.0),
+                    "qty": float(tr.qty or 0.0),
+                    "avg_entry": float(tr.avg_entry or tr.actual_entry or 0.0),
+                }
+            snap = {
+                "free_cash": float(self.free_cash),
+                "last_known_free_cash": float(self.free_cash),
+                "marks": dict(self._latest_mark_prices),
+                "open_positions": open_positions,
+                "filled_entries": {},
+                "entry_fees_paid": 0.0,
+            }
+        self._open_bar_snapshots_by_ts[c_ts] = snap
+        while len(self._open_bar_snapshots_by_ts) > 512:
+            oldest_ts = min(self._open_bar_snapshots_by_ts.keys())
+            self._open_bar_snapshots_by_ts.pop(oldest_ts, None)
+        return snap
+
+    def _compute_open_bar_snapshot_equity(
+        self,
+        snap: dict[str, Any],
+        mark_prices_override: Optional[Mapping[str, float]] = None,
+    ) -> float:
+        """Compute zero-lookahead open-bar equity from snapshot, syncing only external free_cash overrides."""
+        if abs(float(self.free_cash) - float(snap["last_known_free_cash"])) > 1e-12:
+            snap["free_cash"] = float(self.free_cash)
+            snap["last_known_free_cash"] = float(self.free_cash)
+            snap["entry_fees_paid"] = 0.0
+            snap["filled_entries"] = {}
+            open_statuses = (
+                TrackStatus.OPEN.value,
+                TrackStatus.PARTIAL_TP1.value,
+                TrackStatus.PARTIAL_TP2.value,
+            )
+            snap["open_positions"] = {
+                str(tr.track_id): {
+                    "asset": str(tr.asset).upper(),
+                    "direction": str(tr.direction),
+                    "margin_balance": float(tr.margin_balance or 0.0),
+                    "qty": float(tr.qty or 0.0),
+                    "avg_entry": float(tr.avg_entry or tr.actual_entry or 0.0),
+                }
+                for tr in self._active_tracks.values()
+                if tr.status in open_statuses
+            }
+        marks = snap["marks"] if mark_prices_override is None else mark_prices_override
+        total_eq = float(snap["free_cash"]) - float(snap["entry_fees_paid"])
+        for pos_snap in snap["open_positions"].values():
+            m_bal = float(pos_snap["margin_balance"])
+            q_val = float(pos_snap["qty"])
+            avg_e = float(pos_snap["avg_entry"])
+            total_eq += m_bal
+            if q_val > 0.0 and avg_e > 0.0:
+                raw_mp = marks.get(pos_snap["asset"], avg_e)
+                try:
+                    mp = float(raw_mp)
+                    if not math.isfinite(mp) or mp <= 0.0:
+                        mp = avg_e
+                except (TypeError, ValueError):
+                    mp = avg_e
+                if pos_snap["direction"] == "BUY":
+                    total_eq += q_val * (mp - avg_e)
+                else:
+                    total_eq += q_val * (avg_e - mp)
+        if not math.isfinite(total_eq) or total_eq <= 0.0:
+            return 0.0
+        return total_eq
+
     def _compute_current_paper_equity(self, mark_prices_override: Optional[Mapping[str, float]] = None) -> float:
         """Compute current Paper total equity = free_cash + locked_margin + unrealized_pnl across open tracks."""
         marks = self._latest_mark_prices if mark_prices_override is None else mark_prices_override
@@ -3986,8 +4085,8 @@ class SignalOutcomeTracker:
             self._stream_write_failed[(asset, timeframe)] = True
             return None
 
-        # Snapshot pre-bar marks BEFORE updating with candle.close so entry sizing stays zero-lookahead
-        pre_bar_marks = dict(self._latest_mark_prices)
+        # Snapshot open-bar state (marks, free_cash, open positions) BEFORE updating candle.close
+        open_bar_snap = self._get_or_create_open_bar_snapshot(int(candle.ts))
         if int(candle.ts) >= self._latest_mark_ts.get(asset, -1):
             prev_mark = self._latest_mark_prices.get(asset)
             new_mark = float(candle.close)
@@ -4096,10 +4195,19 @@ class SignalOutcomeTracker:
                     ):
                         sim.positions[other_tr.track_id] = self._track_to_x5_position(other_tr)
 
-                base_marks = pre_bar_marks if entry_marks_override is None else entry_marks_override
-                entry_marks = dict(base_marks)
-                entry_marks[str(asset).upper()] = float(actual_entry)
-                entry_margin = self._compute_entry_margin(mark_prices_override=entry_marks)
+                if bool(self.config.get("X5DCA_COMPOUNDING_ENABLED", True)):
+                    margin_pct = float(self._sim_cfg.INITIAL_MARGIN_PCT)
+                    if margin_pct > 0.0:
+                        eq_open = self._compute_open_bar_snapshot_equity(
+                            open_bar_snap,
+                            mark_prices_override=entry_marks_override,
+                        )
+                        raw_margin = eq_open * margin_pct
+                        entry_margin = raw_margin if (math.isfinite(raw_margin) and raw_margin > 0.0) else 0.0
+                    else:
+                        entry_margin = 0.0
+                else:
+                    entry_margin = self._compute_entry_margin()
                 if entry_margin <= 0.0:
                     track.actual_entry = None
                     track.status = TrackStatus.EXPIRED.value
@@ -4142,6 +4250,13 @@ class SignalOutcomeTracker:
                 # Entry-bar suppression: never evaluate DCA/SL/Liq/TP on the same bar as entry fill
                 res = _commit_or_rollback(finish=False, persist_free_cash=True)
                 if res is not None:
+                    open_bar_snap["filled_entries"][str(track.track_id)] = {
+                        "asset": str(asset).upper(),
+                        "actual_entry": float(actual_entry),
+                        "entry_fee": float(pos.ledger.fees_paid_by_account),
+                    }
+                    open_bar_snap["entry_fees_paid"] = float(open_bar_snap["entry_fees_paid"]) + float(pos.ledger.fees_paid_by_account)
+                    open_bar_snap["last_known_free_cash"] = float(self.free_cash)
                     logger.info(f"[Tracker] Track {track.track_id[:8]} filled Entry @ {track.actual_entry}")
                 return res
 
@@ -4283,6 +4398,7 @@ class SignalOutcomeTracker:
             def _commit_with_events(finish: bool) -> Optional[SignalTrack]:
                 res = _commit_or_rollback(finish=finish, persist_free_cash=True)
                 if res is not None:
+                    open_bar_snap["last_known_free_cash"] = float(self.free_cash)
                     self._last_lifecycle_events = pending_events
                 return res
 
@@ -10912,13 +11028,7 @@ class IndicatorOrchestrator:
                     )
 
                     # 3a. Evaluate OPEN / PARTIAL_TP exits & lifecycles FIRST across all assets & TFs at ts_step
-                    # Snapshot open-bar marks BEFORE any asset at ts_step updates _latest_mark_prices with candle.close
-                    replay_marks_raw = (
-                        getattr(self.outcome_tracker, "_latest_mark_prices", None)
-                        if self.outcome_tracker is not None
-                        else None
-                    )
-                    replay_step_open_marks = dict(replay_marks_raw) if isinstance(replay_marks_raw, dict) else None
+                    # SignalOutcomeTracker automatically maintains per-timestamp open-bar snapshots across live/replay/backfill/deferred
                     processed_open: set[tuple[str, str]] = set()
                     if self.outcome_tracker:
                         for a, tf, bar_c, is_sync in ordered_tracker_items:
@@ -10996,30 +11106,12 @@ class IndicatorOrchestrator:
                             if (a, tf) not in processed_open:
                                 if is_sync:
                                     pre_pb = self.outcome_tracker._active_tracks.get(f"{a}_{tf}")
-                                    if replay_step_open_marks is not None:
-                                        self.outcome_tracker.process_closed_candle(
-                                            asset=a,
-                                            timeframe=tf,
-                                            candle=bar_c,
-                                            latest_advice=step_advices.get((a, tf)),
-                                            entry_marks_override=replay_step_open_marks,
-                                        )
-                                    else:
-                                        self.outcome_tracker.process_closed_candle(
-                                            asset=a,
-                                            timeframe=tf,
-                                            candle=bar_c,
-                                            latest_advice=step_advices.get((a, tf)),
-                                        )
-                                    after_pb = self.outcome_tracker._active_tracks.get(f"{a}_{tf}")
-                                    if (
-                                        replay_step_open_marks is not None
-                                        and after_pb is not None
-                                        and after_pb.status == TrackStatus.OPEN.value
-                                        and after_pb.actual_entry
-                                        and (pre_pb is None or pre_pb.status == TrackStatus.PENDING_ENTRY.value)
-                                    ):
-                                        replay_step_open_marks[str(a).upper()] = float(after_pb.actual_entry)
+                                    self.outcome_tracker.process_closed_candle(
+                                        asset=a,
+                                        timeframe=tf,
+                                        candle=bar_c,
+                                        latest_advice=step_advices.get((a, tf)),
+                                    )
                                     self._consume_tracker_lifecycle_events()
                                     if self.outcome_tracker._stream_write_failed.get((a, tf), False):
                                         halted_tfs_by_asset[a].add(tf)
@@ -12543,15 +12635,6 @@ class IndicatorOrchestrator:
                     candle=next_c,
                     latest_advice=adv_next,
                 )
-            after_tr = self.outcome_tracker._active_tracks.get(f"{a}_{tf}")
-            if (
-                entry_marks_override is not None
-                and after_tr is not None
-                and after_tr.status == TrackStatus.OPEN.value
-                and after_tr.actual_entry
-                and (cur_tr is None or cur_tr.status == TrackStatus.PENDING_ENTRY.value)
-            ):
-                entry_marks_override[str(a).upper()] = float(after_tr.actual_entry)
             if self.outcome_tracker._stream_write_failed.get((a, tf), False):
                 self._consume_tracker_lifecycle_events()
                 if halt_set is not None:
@@ -12614,16 +12697,8 @@ class IndicatorOrchestrator:
             entries,
             key=lambda item: (cfg_order.get(item[0], len(cfg_order)), item[0], _tracker_tf_rank(item[1])),
         )
-        def_marks_raw = (
-            getattr(self.outcome_tracker, "_latest_mark_prices", None)
-            if self.outcome_tracker is not None
-            else None
-        )
-        deferred_open_marks = dict(def_marks_raw) if isinstance(def_marks_raw, dict) else None
         for idx, (a, tf, next_c, adv_next) in enumerate(ordered_entries):
-            if not self._execute_pass3b_entry(
-                a, tf, next_c, adv_next, ts_step=d_ts, entry_marks_override=deferred_open_marks
-            ):
+            if not self._execute_pass3b_entry(a, tf, next_c, adv_next, ts_step=d_ts):
                 pending_entry = self._pending_advice_inserts.get((a, tf))
                 parked_in_pending = pending_entry is not None and int(pending_entry[0]) == int(d_ts)
                 remaining = ordered_entries[idx + 1:] if parked_in_pending else ordered_entries[idx:]
@@ -13130,13 +13205,7 @@ class IndicatorOrchestrator:
                     step_advices[(a, tf)] = adv_next
 
                 # Pass 3a: Open position exits/lifecycles FIRST across ALL assets & timeframes at ts_step
-                # Snapshot open-bar marks BEFORE any asset at ts_step updates _latest_mark_prices with candle.close
-                live_marks_raw = (
-                    getattr(self.outcome_tracker, "_latest_mark_prices", None)
-                    if self.outcome_tracker is not None
-                    else None
-                )
-                live_step_open_marks = dict(live_marks_raw) if isinstance(live_marks_raw, dict) else None
+                # SignalOutcomeTracker automatically maintains per-timestamp open-bar snapshots across live/replay/backfill/deferred
                 processed_open_live: set[tuple[str, str]] = set()
                 if self.outcome_tracker:
                     for a, tf, next_c in step_items_sorted:
@@ -13196,7 +13265,6 @@ class IndicatorOrchestrator:
                             elif not self._execute_pass3b_entry(
                                 a, tf, next_c, adv_next, ts_step,
                                 halt_set=halted_tfs_by_asset[a], db_halt_set=db_halted_tfs_by_asset[a],
-                                entry_marks_override=live_step_open_marks,
                             ):
                                 continue
                         self._last_processed_close_ts[(a, tf)] = ts_step
