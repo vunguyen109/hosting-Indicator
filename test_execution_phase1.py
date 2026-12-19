@@ -612,7 +612,9 @@ class TestExecutionPhase1(unittest.IsolatedAsyncioTestCase):
         env = dict(os.environ)
         env["EXECUTION_MODE"] = "OFF"
         env["EXECUTION_STALE_SEC"] = ""
+        env["DOTENV_PATH"] = str(Path(self._tmp.name) / "nonexistent.env")
         env["TRACKER_DB_PATH"] = str(Path(self._tmp.name) / "subproc_tracker.db")
+        env["LOG_FILE"] = str(Path(self._tmp.name) / "subproc.log")
         proc = subprocess.run(
             [
                 sys.executable,

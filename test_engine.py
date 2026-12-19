@@ -10398,6 +10398,28 @@ class TestX5DCAEngineIntegration(unittest.TestCase):
             r_fix = t_fix.process_closed_candle("BTC", "1h", Candle(ts=4600, open=100.0, high=101.0, low=99.0, close=100.0))
             self.assertAlmostEqual(r_fix.initial_margin, 15.0, places=6)
 
+            # 6) Major 5: Cross-asset zero-lookahead at same ts_step + Minor 1: typing.get_type_hints resolves cleanly
+            import typing
+            typing.get_type_hints(SignalOutcomeTracker._compute_current_paper_equity)
+            typing.get_type_hints(SignalOutcomeTracker._compute_entry_margin)
+            eth_margins = []
+            for btc_close in (90.0, 100.0, 110.0):
+                t_xa = SignalOutcomeTracker(db_path=os.path.join(tmp_dir, f"xa_{int(btc_close)}.db"))
+                t_xa.maybe_create_track("BTC", "1h", adv, candle_ts=1000)
+                t_xa.maybe_create_track("ETH", "1h", adv, candle_ts=1000)
+                step_marks = dict(t_xa._latest_mark_prices)
+                r_b = t_xa.process_closed_candle(
+                    "BTC", "1h", Candle(ts=4600, open=100.0, high=115.0, low=85.0, close=btc_close),
+                    entry_marks_override=step_marks,
+                )
+                step_marks["BTC"] = float(r_b.actual_entry)
+                r_e = t_xa.process_closed_candle(
+                    "ETH", "1h", Candle(ts=4600, open=100.0, high=102.0, low=98.0, close=100.0),
+                    entry_marks_override=step_marks,
+                )
+                eth_margins.append(round(r_e.initial_margin, 6))
+            self.assertEqual(eth_margins, [14.994375, 14.994375, 14.994375])
+
     def test_r6_3_dca_trigger_slippage_max_one_per_candle_hysteresis_and_funds_check(self):
         """[R3] DCA trigger -80% margin, +0.02% slippage, max 1/bar, hysteresis lock/reset, and insufficient cash rejection."""
         with tempfile.TemporaryDirectory() as tmp_dir:

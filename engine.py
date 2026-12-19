@@ -36,7 +36,7 @@ from collections import deque
 from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
 from logging.handlers import RotatingFileHandler
-from typing import Any, Optional
+from typing import Any, Mapping, Optional
 
 # Force stdout/stderr unbuffered mode immediately for cloud container environments (Botkeep/Docker)
 os.environ["PYTHONUNBUFFERED"] = "1"
@@ -3947,6 +3947,7 @@ class SignalOutcomeTracker:
         timeframe: str,
         candle: Candle,
         latest_advice: Optional[TradeAdvice] = None,
+        entry_marks_override: Optional[Mapping[str, float]] = None,
     ) -> Optional[SignalTrack]:
         """
         Evaluate existing track on closed candle using X5DCASimulator mechanics:
@@ -4095,7 +4096,8 @@ class SignalOutcomeTracker:
                     ):
                         sim.positions[other_tr.track_id] = self._track_to_x5_position(other_tr)
 
-                entry_marks = dict(pre_bar_marks)
+                base_marks = pre_bar_marks if entry_marks_override is None else entry_marks_override
+                entry_marks = dict(base_marks)
                 entry_marks[str(asset).upper()] = float(actual_entry)
                 entry_margin = self._compute_entry_margin(mark_prices_override=entry_marks)
                 if entry_margin <= 0.0:
@@ -10166,6 +10168,13 @@ class IndicatorOrchestrator:
             self.execution_manager: Optional[ExecutionManager] = execution_manager
         else:
             tracker_db_fallback = getattr(self.outcome_tracker, "db_path", None) or tracker_db_path
+            raw_exec_mode = str(
+                os.environ.get("EXECUTION_MODE", CONFIG.get("EXECUTION_MODE", "OFF")) or "OFF"
+            ).strip().upper()
+            if tracker_db_fallback and raw_exec_mode in ("TESTNET", "LIVE"):
+                root, ext = os.path.splitext(str(tracker_db_fallback))
+                suffix = "_live" if raw_exec_mode == "LIVE" else "_testnet"
+                tracker_db_fallback = f"{root}{suffix}{ext or '.db'}"
             exec_cfg = ExecutionConfig.from_config_and_env(
                 CONFIG,
                 db_path_override=tracker_db_fallback,
@@ -10903,6 +10912,13 @@ class IndicatorOrchestrator:
                     )
 
                     # 3a. Evaluate OPEN / PARTIAL_TP exits & lifecycles FIRST across all assets & TFs at ts_step
+                    # Snapshot open-bar marks BEFORE any asset at ts_step updates _latest_mark_prices with candle.close
+                    replay_marks_raw = (
+                        getattr(self.outcome_tracker, "_latest_mark_prices", None)
+                        if self.outcome_tracker is not None
+                        else None
+                    )
+                    replay_step_open_marks = dict(replay_marks_raw) if isinstance(replay_marks_raw, dict) else None
                     processed_open: set[tuple[str, str]] = set()
                     if self.outcome_tracker:
                         for a, tf, bar_c, is_sync in ordered_tracker_items:
@@ -10980,12 +10996,30 @@ class IndicatorOrchestrator:
                             if (a, tf) not in processed_open:
                                 if is_sync:
                                     pre_pb = self.outcome_tracker._active_tracks.get(f"{a}_{tf}")
-                                    self.outcome_tracker.process_closed_candle(
-                                        asset=a,
-                                        timeframe=tf,
-                                        candle=bar_c,
-                                        latest_advice=step_advices.get((a, tf)),
-                                    )
+                                    if replay_step_open_marks is not None:
+                                        self.outcome_tracker.process_closed_candle(
+                                            asset=a,
+                                            timeframe=tf,
+                                            candle=bar_c,
+                                            latest_advice=step_advices.get((a, tf)),
+                                            entry_marks_override=replay_step_open_marks,
+                                        )
+                                    else:
+                                        self.outcome_tracker.process_closed_candle(
+                                            asset=a,
+                                            timeframe=tf,
+                                            candle=bar_c,
+                                            latest_advice=step_advices.get((a, tf)),
+                                        )
+                                    after_pb = self.outcome_tracker._active_tracks.get(f"{a}_{tf}")
+                                    if (
+                                        replay_step_open_marks is not None
+                                        and after_pb is not None
+                                        and after_pb.status == TrackStatus.OPEN.value
+                                        and after_pb.actual_entry
+                                        and (pre_pb is None or pre_pb.status == TrackStatus.PENDING_ENTRY.value)
+                                    ):
+                                        replay_step_open_marks[str(a).upper()] = float(after_pb.actual_entry)
                                     self._consume_tracker_lifecycle_events()
                                     if self.outcome_tracker._stream_write_failed.get((a, tf), False):
                                         halted_tfs_by_asset[a].add(tf)
@@ -12482,6 +12516,7 @@ class IndicatorOrchestrator:
         ts_step: int,
         halt_set: Optional[set[str]] = None,
         db_halt_set: Optional[set[str]] = None,
+        entry_marks_override: Optional[dict[str, float]] = None,
     ) -> bool:
         """Run Pass 3b pending-entry fill + new track creation for (a, tf) at `ts_step`. Returns False on SQLite error."""
         live_open_statuses = (
@@ -12493,12 +12528,30 @@ class IndicatorOrchestrator:
             return True
         cur_tr = self.outcome_tracker._active_tracks.get(f"{a}_{tf}")
         if cur_tr is None or cur_tr.status not in live_open_statuses:
-            self.outcome_tracker.process_closed_candle(
-                asset=a,
-                timeframe=tf,
-                candle=next_c,
-                latest_advice=adv_next,
-            )
+            if entry_marks_override is not None:
+                self.outcome_tracker.process_closed_candle(
+                    asset=a,
+                    timeframe=tf,
+                    candle=next_c,
+                    latest_advice=adv_next,
+                    entry_marks_override=entry_marks_override,
+                )
+            else:
+                self.outcome_tracker.process_closed_candle(
+                    asset=a,
+                    timeframe=tf,
+                    candle=next_c,
+                    latest_advice=adv_next,
+                )
+            after_tr = self.outcome_tracker._active_tracks.get(f"{a}_{tf}")
+            if (
+                entry_marks_override is not None
+                and after_tr is not None
+                and after_tr.status == TrackStatus.OPEN.value
+                and after_tr.actual_entry
+                and (cur_tr is None or cur_tr.status == TrackStatus.PENDING_ENTRY.value)
+            ):
+                entry_marks_override[str(a).upper()] = float(after_tr.actual_entry)
             if self.outcome_tracker._stream_write_failed.get((a, tf), False):
                 self._consume_tracker_lifecycle_events()
                 if halt_set is not None:
@@ -12561,8 +12614,16 @@ class IndicatorOrchestrator:
             entries,
             key=lambda item: (cfg_order.get(item[0], len(cfg_order)), item[0], _tracker_tf_rank(item[1])),
         )
+        def_marks_raw = (
+            getattr(self.outcome_tracker, "_latest_mark_prices", None)
+            if self.outcome_tracker is not None
+            else None
+        )
+        deferred_open_marks = dict(def_marks_raw) if isinstance(def_marks_raw, dict) else None
         for idx, (a, tf, next_c, adv_next) in enumerate(ordered_entries):
-            if not self._execute_pass3b_entry(a, tf, next_c, adv_next, ts_step=d_ts):
+            if not self._execute_pass3b_entry(
+                a, tf, next_c, adv_next, ts_step=d_ts, entry_marks_override=deferred_open_marks
+            ):
                 pending_entry = self._pending_advice_inserts.get((a, tf))
                 parked_in_pending = pending_entry is not None and int(pending_entry[0]) == int(d_ts)
                 remaining = ordered_entries[idx + 1:] if parked_in_pending else ordered_entries[idx:]
@@ -13069,6 +13130,13 @@ class IndicatorOrchestrator:
                     step_advices[(a, tf)] = adv_next
 
                 # Pass 3a: Open position exits/lifecycles FIRST across ALL assets & timeframes at ts_step
+                # Snapshot open-bar marks BEFORE any asset at ts_step updates _latest_mark_prices with candle.close
+                live_marks_raw = (
+                    getattr(self.outcome_tracker, "_latest_mark_prices", None)
+                    if self.outcome_tracker is not None
+                    else None
+                )
+                live_step_open_marks = dict(live_marks_raw) if isinstance(live_marks_raw, dict) else None
                 processed_open_live: set[tuple[str, str]] = set()
                 if self.outcome_tracker:
                     for a, tf, next_c in step_items_sorted:
@@ -13128,6 +13196,7 @@ class IndicatorOrchestrator:
                             elif not self._execute_pass3b_entry(
                                 a, tf, next_c, adv_next, ts_step,
                                 halt_set=halted_tfs_by_asset[a], db_halt_set=db_halted_tfs_by_asset[a],
+                                entry_marks_override=live_step_open_marks,
                             ):
                                 continue
                         self._last_processed_close_ts[(a, tf)] = ts_step

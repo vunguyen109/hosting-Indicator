@@ -758,6 +758,224 @@ console.log(JSON.stringify({
 
         asyncio.run(_run())
 
+    def test_codex_r1_majors_1_2_3_4_6_7_8_regressions(self) -> None:
+        import sqlite3
+        from execution import ExecutionStore, is_equity_floor_breached
+
+        async def _run() -> None:
+            # --- Major 8: EXECUTION_MAX_ACTIVE_POSITIONS invalid fallback to X5DCA_MAX_ACTIVE_POSITIONS ---
+            self.assertEqual(ExecutionConfig.from_config_and_env({"X5DCA_MAX_ACTIVE_POSITIONS": 2}, env={"EXECUTION_MAX_ACTIVE_POSITIONS": "bad"}).max_active_positions, 2)
+            self.assertEqual(ExecutionConfig.from_config_and_env({"X5DCA_MAX_ACTIVE_POSITIONS": 2}, env={"EXECUTION_MAX_ACTIVE_POSITIONS": ""}).max_active_positions, 2)
+            self.assertEqual(ExecutionConfig.from_config_and_env({"X5DCA_MAX_ACTIVE_POSITIONS": 2}, env={"EXECUTION_MAX_ACTIVE_POSITIONS": "0"}).max_active_positions, 1)
+            self.assertEqual(ExecutionConfig.from_config_and_env({"X5DCA_MAX_ACTIVE_POSITIONS": 2}, env={"EXECUTION_MAX_ACTIVE_POSITIONS": "4"}).max_active_positions, 4)
+            self.assertEqual(ExecutionConfig.from_config_and_env({"X5DCA_MAX_ACTIVE_POSITIONS": 2}, env={}).max_active_positions, 2)
+
+            # --- Major 7: has_active_asset_slot() strictly read-only (no file creation, no meta upsert, fail-closed on corrupt) ---
+            missing_db = Path(self._tmp.name) / "nonexistent_dir" / "missing.db"
+            s_miss = ExecutionStore(str(missing_db))
+            self.assertFalse(s_miss.has_active_asset_slot("BTC"))
+            self.assertFalse(missing_db.exists())
+            self.assertFalse(missing_db.parent.exists())
+
+            ro_db = str(Path(self._tmp.name) / "ro_meta.db")
+            s_init = ExecutionStore(ro_db)
+            s_init.ensure_initialized()
+            c_before = sqlite3.connect(ro_db)
+            try:
+                ts_before = c_before.execute("SELECT updated_at_ts FROM execution_meta WHERE key='schema_version';").fetchone()[0]
+            finally:
+                c_before.close()
+            import time as _time
+            _time.sleep(0.05)
+            s_reopen = ExecutionStore(ro_db)
+            self.assertFalse(s_reopen.has_active_asset_slot("BTC"))
+            c_after = sqlite3.connect(ro_db)
+            try:
+                ts_after = c_after.execute("SELECT updated_at_ts FROM execution_meta WHERE key='schema_version';").fetchone()[0]
+            finally:
+                c_after.close()
+            self.assertEqual(ts_before, ts_after)
+
+            corrupt_db = str(Path(self._tmp.name) / "corrupt.db")
+            Path(corrupt_db).write_bytes(b"not a valid sqlite database")
+            c_mgr = ExecutionManager(
+                _make_live_config(corrupt_db),
+                okx_client=_make_offline_okx_client(self.clock)[0],
+                clock=self.clock,
+            )
+            self.assertFalse(c_mgr._db_owner_ok)
+            self.assertTrue(c_mgr.has_active_asset_slot("BTC"))
+            await c_mgr.close()
+
+            # --- Major 1: Cross-mode DB ownership isolation (LIVE <-> TESTNET & SHADOW -> LIVE) ---
+            shared_db = str(Path(self._tmp.name) / "shared_mode.db")
+            live_mgr, live_ex = self._build_live_manager(db_path=shared_db, min_equity_usdt="50")
+            self.assertTrue(await live_mgr.reconcile_on_startup())
+            btc_live = await live_mgr.on_signal_intent(
+                SignalIntentRequest("BTC", "1h", "BUY", "now", 1_700_003_600, Decimal("44642.3"))
+            )
+            assert btc_live is not None and btc_live.status == IntentStatus.FILLED.value
+            await live_mgr.close()
+
+            demo_creds = OKXCredentials.from_env(
+                ExecutionMode.TESTNET,
+                env={"OKX_DEMO_API_KEY": "dk", "OKX_DEMO_API_SECRET": "ds", "OKX_DEMO_API_PASSPHRASE": "dp"},
+            )
+            assert demo_creds is not None
+            empty_demo_ex = FakeOKXDemoExchange(creds=demo_creds, pos_mode="net_mode")
+            t_pub, _ = _make_offline_okx_client(self.clock)
+            t_priv = OKXPrivateClient(demo_creds, simulated=True, requester=empty_demo_ex, clock=self.clock)
+            t_cfg_shared = ExecutionConfig.from_config_and_env(
+                {"EXECUTION_MODE": "TESTNET", "EXECUTION_DB_PATH": shared_db, "EXECUTION_EQUITY_USDT": "100.0"},
+                env={"EXECUTION_DYNAMIC_EQUITY": "false"},
+            )
+            t_mgr_shared = ExecutionManager(t_cfg_shared, okx_client=t_pub, private_client=t_priv, clock=self.clock)
+            self.assertFalse(t_mgr_shared._db_owner_ok)
+            self.assertFalse(await t_mgr_shared.reconcile_on_startup())
+            rej_mix = await t_mgr_shared.on_signal_intent(
+                SignalIntentRequest("ETH", "1h", "BUY", "now", 1_700_003_600, Decimal("1413.70"))
+            )
+            assert rej_mix is not None and rej_mix.reason_code == "REJECTED_DB_MODE_MISMATCH"
+            # BTC row from LIVE MUST remain FILLED and untouched
+            assert live_mgr.store is not None
+            self.assertEqual(live_mgr.store.get_intent_by_signal_key(btc_live.signal_key).status, IntentStatus.FILLED.value)
+            await t_mgr_shared.close()
+
+            # SHADOW -> LIVE isolation (no cross-mode slot poisoning)
+            sh_db = str(Path(self._tmp.name) / "sh_owner.db")
+            sh_store = ExecutionStore(sh_db)
+            sh_store.record_intent_with_slot_check(
+                SignalIntentRequest("BTC", "1h", "BUY", "now", 1_700_003_600, Decimal("44642.3")),
+                proposed_status=IntentStatus.SHADOW_APPROVED.value,
+                reason_code=None,
+                order_plan=None,
+                details={},
+                max_active_positions=5,
+                now_ts=1_700_003_600,
+            )
+            live_on_sh, _ = self._build_live_manager(db_path=sh_db, min_equity_usdt="50")
+            self.assertFalse(live_on_sh._db_owner_ok)
+            self.assertFalse(await live_on_sh.reconcile_on_startup())
+            await live_on_sh.close()
+
+            # Mode-scoped default DB fallback in Orchestrator
+            base_trk = str(Path(self._tmp.name) / "trk.db")
+            trk_obj = engine.SignalOutcomeTracker(db_path=base_trk)
+            from unittest.mock import patch as _patch
+            with _patch.dict(engine.CONFIG, {"EXECUTION_DB_PATH": "", "EXECUTION_MODE": "TESTNET", "EXECUTION_LIVE_ARMED": "false"}, clear=False):
+                with _patch.dict("os.environ", {"EXECUTION_DB_PATH": "", "EXECUTION_MODE": "TESTNET"}, clear=False):
+                    o_tn = engine.IndicatorOrchestrator(outcome_tracker=trk_obj)
+                    self.assertTrue(o_tn.execution_manager.config.db_path.endswith("trk_testnet.db"))
+            with _patch.dict(engine.CONFIG, {"EXECUTION_DB_PATH": "", "EXECUTION_MODE": "LIVE", "EXECUTION_LIVE_ARMED": "true"}, clear=False):
+                with _patch.dict("os.environ", {"EXECUTION_DB_PATH": "", "EXECUTION_MODE": "LIVE", "EXECUTION_LIVE_ARMED": "true"}, clear=False):
+                    o_lv = engine.IndicatorOrchestrator(outcome_tracker=trk_obj)
+                    self.assertTrue(o_lv.execution_manager.config.db_path.endswith("trk_live.db"))
+
+            # --- Major 2: TESTNET fixed equity (dynamic_equity=False, min_equity=0) STILL checks balance & telemetry ---
+            tn_bal_db = str(Path(self._tmp.name) / "tn_bal_check.db")
+            tn_ex = FakeOKXDemoExchange(creds=demo_creds, pos_mode="net_mode")
+            tn_ex.usdt_avail = "0.0"
+            tn_priv = OKXPrivateClient(demo_creds, simulated=True, requester=tn_ex, clock=self.clock)
+            tn_cfg = ExecutionConfig.from_config_and_env(
+                {"EXECUTION_MODE": "TESTNET", "EXECUTION_DB_PATH": tn_bal_db, "EXECUTION_EQUITY_USDT": "100.0"},
+                env={"EXECUTION_DYNAMIC_EQUITY": "false", "EXECUTION_MIN_EQUITY_USDT": "0"},
+            )
+            tn_mgr = ExecutionManager(tn_cfg, okx_client=t_pub, private_client=tn_priv, clock=self.clock)
+            self.assertTrue(await tn_mgr.reconcile_on_startup())
+            self.assertEqual(tn_mgr.get_status_summary()["last_avail_usdt"], "0")
+            r_zero = await tn_mgr.on_signal_intent(
+                SignalIntentRequest("BTC", "1h", "BUY", "now", 1_700_003_600, Decimal("44642.3"))
+            )
+            assert r_zero is not None and r_zero.reason_code == "REJECTED_INSUFFICIENT_BALANCE"
+            self.assertEqual(tn_ex.orders, {})
+            tn_ex.queue_fault("GET:/api/v5/account/balance", asyncio.TimeoutError("bal timeout"))
+            r_b_err = await tn_mgr.on_signal_intent(
+                SignalIntentRequest("ETH", "1h", "BUY", "now", 1_700_003_600, Decimal("1413.70"))
+            )
+            assert r_b_err is not None and r_b_err.reason_code == "REJECTED_BALANCE_UNAVAILABLE"
+            tn_ex.usdt_avail = "100.0"
+            r_ok = await tn_mgr.on_signal_intent(
+                SignalIntentRequest("XAU", "1h", "BUY", "now", 1_700_003_600, Decimal("3795.9"))
+            )
+            assert r_ok is not None and r_ok.status == IntentStatus.FILLED.value
+            await tn_mgr.close()
+
+            # --- Major 3: Equity floor uses <= (49.99 blocked, 50.00 blocked, 50.01 allowed & recovered) ---
+            self.assertTrue(is_equity_floor_breached(Decimal("49.99"), Decimal("50")))
+            self.assertTrue(is_equity_floor_breached(Decimal("50"), Decimal("50")))
+            self.assertFalse(is_equity_floor_breached(Decimal("50.01"), Decimal("50")))
+            fl_mgr, fl_ex = self._build_live_manager(db_path=str(Path(self._tmp.name) / "floor_eq.db"), min_equity_usdt="50")
+            fl_ex.usdt_eq = "50.00"
+            fl_ex.usdt_avail = "50.00"
+            self.assertTrue(await fl_mgr.reconcile_on_startup())
+            self.assertTrue(fl_mgr.get_status_summary()["equity_floor_breached"])
+            r_at_50 = await fl_mgr.on_signal_intent(
+                SignalIntentRequest("BTC", "1h", "BUY", "now", 1_700_003_600, Decimal("44642.3"))
+            )
+            assert r_at_50 is not None and r_at_50.reason_code == "REJECTED_EQUITY_FLOOR"
+            # Open at 50.01 -> allowed & recovered
+            fl_ex.usdt_eq = "50.01"
+            fl_ex.usdt_avail = "50.01"
+            r_above = await fl_mgr.on_signal_intent(
+                SignalIntentRequest("ETH", "1h", "BUY", "now", 1_700_003_600, Decimal("1413.70"))
+            )
+            assert r_above is not None and r_above.status == IntentStatus.FILLED.value
+            self.assertFalse(fl_mgr.get_status_summary()["equity_floor_breached"])
+            # Drop to EXACTLY 50.00 -> DCA blocked
+            fl_ex.usdt_eq = "50.00"
+            fl_ex.usdt_avail = "40.00"
+            fl_mgr.on_closed_candle("ETH", "1h", 1_700_007_200, "fresh", (1413.7, 1414.0, 1000.0, 1100.0))
+            await fl_mgr.reconcile_and_process_cancellations()
+            self.assertIsNone(fl_mgr.store.get_order_by_role(r_above.signal_key, "DCA_1"))
+            self.assertTrue(any(d.event_type == "DCA_REJECTED_EQUITY_FLOOR" for d in fl_mgr.store.list_decisions(r_above.signal_key)))
+            await fl_mgr.close()
+
+            # --- Major 4: TESTNET rejects present-but-invalid acctLv ("", None, 0, "1") ---
+            for bad_lv in ("", None, 0, "1"):
+                lv_ex = FakeOKXDemoExchange(creds=demo_creds, pos_mode="net_mode")
+                lv_ex.queue_fault(
+                    "GET:/api/v5/account/config",
+                    (200, {"code": "0", "msg": "", "data": [{"posMode": "net_mode", "acctLv": bad_lv}]}),
+                )
+                lv_priv = OKXPrivateClient(demo_creds, simulated=True, requester=lv_ex, clock=self.clock)
+                lv_mgr = ExecutionManager(
+                    ExecutionConfig.from_config_and_env(
+                        {"EXECUTION_MODE": "TESTNET", "EXECUTION_DB_PATH": str(Path(self._tmp.name) / f"lv_{bad_lv}.db")},
+                        env={},
+                    ),
+                    okx_client=t_pub,
+                    private_client=lv_priv,
+                    clock=self.clock,
+                )
+                self.assertFalse(await lv_mgr.reconcile_on_startup(), msg=f"acctLv={bad_lv!r} should fail")
+                await lv_mgr.close()
+
+            # --- Major 6: Batch 4h + 1h on same asset -> 1h rejected pre-HTTP (0 extra ticker/balance calls) ---
+            b_mgr, b_ex = self._build_live_manager(db_path=str(Path(self._tmp.name) / "batch_prehttp.db"), min_equity_usdt="50")
+            self.assertTrue(await b_mgr.reconcile_on_startup())
+            bal_calls_before = sum(1 for r in b_ex.requests if "/api/v5/account/balance" in str(r.get("url", r.get("path", ""))))
+            ticker_calls = {"n": 0}
+            orig_get_ticker = b_mgr.okx_client.get_ticker
+
+            async def _counting_ticker(asset: str):
+                ticker_calls["n"] += 1
+                return await orig_get_ticker(asset)
+
+            with _patch.object(b_mgr.okx_client, "get_ticker", side_effect=_counting_ticker):
+                b_res = await b_mgr.process_signal_batch([
+                    SignalIntentRequest("BTC", "1h", "BUY", "now", 1_700_003_600, Decimal("44642.3")),
+                    SignalIntentRequest("BTC", "4h", "BUY", "now", 1_700_003_600, Decimal("44642.3")),
+                ])
+            bal_calls_after = sum(1 for r in b_ex.requests if "/api/v5/account/balance" in str(r.get("url", r.get("path", ""))))
+            self.assertEqual([r.timeframe for r in b_res], ["4h", "1h"])
+            self.assertEqual(b_res[0].status, IntentStatus.FILLED.value)
+            self.assertEqual(b_res[1].reason_code, "REJECTED_CONCURRENT_SAME_ASSET")
+            self.assertEqual(ticker_calls["n"], 1)
+            self.assertEqual(bal_calls_after - bal_calls_before, 1)
+            await b_mgr.close()
+
+        asyncio.run(_run())
+
 
 if __name__ == "__main__":
     unittest.main()

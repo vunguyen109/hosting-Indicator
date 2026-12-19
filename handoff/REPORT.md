@@ -1,45 +1,52 @@
 # REPORT (Executor)
 
-## Đã làm
-- **`[R1]`–`[R3]` Phase 4 (`4d53b61`)**: Vá `OKXPublicClient` (`x-simulated-trading` + `ctVal * ctMult`), khóa LIVE 2 lớp (`EXECUTION_LIVE_ARMED`), cô lập `OKX_LIVE_*` vs `OKX_DEMO_*`, `OKXPrivateClient(simulated=False, allow_live=True)`, helper SSOT `extract_usdt_balance_snapshot()`, 3 lớp bảo vệ tiền thật (`acctLv in ('2','3','4')`, `min_equity_usdt > 0`, pre-entry & DCA equity floor), cập nhật 7 gate `is_exchange_mode` & `renderExecutionSummary()` trong `engine.py`, cập nhật `.env.example`, và thêm `test_execution_phase4_live.py`.
-- **`[R1]`–`[R4]` Phase 4.1 (`f34bb94`)**: Bật lãi kép động `15% × tổng tài sản` cho `LIVE` & `TESTNET` (`EXECUTION_DYNAMIC_EQUITY=true`, duy nhất 1 lần gọi `get_balance("USDT")` trước `build_order_plan()`, xóa block gọi trùng ở `_submit_exchange_entry_locked()`, giữ `SHADOW` `config_fixed`) và `Paper` (`X5DCA_COMPOUNDING_ENABLED=true`, 2 helper SSOT `_compute_current_paper_equity()` & `_compute_entry_margin()`, zero-lookahead với `pre_bar_marks`). Cập nhật 6 test legacy trong `test_engine.py`, thêm test lãi kép trên cả `LIVE`/`TESTNET`/`SHADOW`/`Paper`, và đặt `dynamic_equity=False` trong `_make_testnet_config()` của `test_execution_phase2.py`.
-- **`[R5]` Phase 4.2 (`0d43ee7`)**:
-  - Thêm `ExecutionStore.has_active_asset_slot(asset, active_statuses=...)` (`execution/store.py`) và `ExecutionManager.has_active_asset_slot(asset)` (`execution/manager.py`).
-  - Trong `engine.py` (`_create_track_and_dispatch_advice()`): chuyển tiếp khi `reject_reason == "stream_active"` và `execution_manager.is_enabled` và `not execution_manager.has_active_asset_slot(asset)` — tránh kẹt lệnh thật sau restart khi Paper đã giữ track cũ nhưng OKX đang trống, đồng thời không spam khi OKX đã giữ slot.
-  - Thêm `test_phase42_stream_active_forwards_when_exchange_slot_empty_without_spamming_when_held` trong `test_execution_phase4_live.py`.
-  - Cô lập `_make_shadow_config()` và `test_major7_execution_db_path_precedence_and_injected_tracker` trong `test_execution_phase1.py` khỏi biến `.env` local.
+## Đã làm (Round 2 — Khắc phục 8 `Major` & 2 `Minor` từ Codex Audit Round 1 `9ffe0ae`)
+- **Major 1 (`execution/store.py`, `execution/manager.py`, `engine.py`)**:
+  - Thêm `_connect_readonly()`, `_table_exists_ro()`, `_inspect_owner_rows()`, `check_mode_owner()`, và `claim_mode_owner()` dùng khóa `execution_owner_mode` trong `execution_meta` hiện có (không đổi schema DB).
+  - Trong `ExecutionManager.__init__()`: kiểm tra read-only `check_mode_owner(mode)`, từ chối (`_db_owner_ok = False`, `REJECTED_DB_MODE_MISMATCH`, `reconcile_on_startup() -> False`) nếu DB thuộc mode khác hoặc chứa active/unowned rows xung đột; vẫn cho phép nâng cấp legacy DB có `SHADOW_CLOSED` lịch sử sang `TESTNET` (nhưng `LIVE` vẫn từ chối nếu có bất kỳ exchange intent nào chưa gắn `owner_mode='LIVE'`).
+  - Trong `engine.py`: tách mặc định `EXECUTION_DB_PATH` theo mode khi không cấu hình tường minh (`*_testnet.db`, `*_live.db`; giữ `SHADOW` fallback về `tracker_db` cho `test_major7`).
+  - `has_active_asset_slot()` chỉ đếm trạng thái thuộc đúng mode (`_active_mode_slot_statuses()`).
+- **Major 2 (`execution/manager.py`)**:
+  - Luôn lấy đúng 1 snapshot `get_balance("USDT")` cho mỗi entry đủ điều kiện ở **mọi `is_exchange_mode`** (`LIVE` và `TESTNET`, kể cả khi `dynamic_equity=False` và `min_equity_usdt=0`); `dynamic_equity` chỉ chọn nguồn vốn tính kích thước (`exchange_live` vs `config_fixed`).
+  - Guard 2 (Step 4 reconcile) luôn cập nhật `_last_avail_usdt` / `_last_equity_usdt` / `_equity_floor_breached` cho cả `TESTNET` và `LIVE`.
+- **Major 3 (`execution/models.py`, `execution/__init__.py`, `execution/manager.py`, `execution/position_manager.py`)**:
+  - Tách SSOT `is_equity_floor_breached(equity_usdt, min_equity_usdt)` dùng `<=` (`min_equity_usdt > 0 and equity_usdt <= min_equity_usdt`) áp dụng đồng bộ cả 3 nơi (reconcile telemetry, pre-entry, DCA) và cập nhật log `<=` / phục hồi `>`.
+- **Major 4 (`execution/manager.py`)**:
+  - Kiểm tra `"acctLv" in cfg_row` tường minh: `TESTNET` chỉ bỏ qua khi thiếu khóa hẳn; nếu khóa hiện diện với giá trị `""`, `null`, `0`, `"1"`, `False` đều từ chối khởi động.
+- **Major 5 (`engine.py`)**:
+  - Thêm `entry_marks_override` vào `SignalOutcomeTracker.process_closed_candle()`, chụp chung `replay_step_open_marks` / `live_step_open_marks` / `deferred_open_marks` **trước** Pass 3a tại mỗi `ts_step`, và chỉ cập nhật `actual_entry` thực của lệnh khớp trong Pass 3b (zero-lookahead giữa các tài sản cùng nến, giữ tương thích stub tracker trong test qua `getattr(..., "_latest_mark_prices", None)`).
+- **Major 6 (`execution/store.py`, `execution/manager.py`)**:
+  - Thêm read-only `check_slot_conflict()` chạy **trước HTTP** (`get_spec`/`get_ticker`/`get_balance`) ở `is_exchange_mode` (sau idempotency, `stale_sec`, `planned_entry`), giữ nguyên kiểm tra nguyên tử khi ghi DB.
+- **Major 7 (`execution/store.py`, `execution/manager.py`)**:
+  - `has_active_asset_slot()` dùng `_connect_readonly()` (`file:...?mode=ro`, `uri=True`), không tạo file/thư mục, không đặt WAL hay upsert `execution_meta`; nếu DB lỗi/corrupt thì `ExecutionManager.has_active_asset_slot()` log `WARNING` và trả `True` (fail-closed).
+- **Major 8 (`execution/models.py`)**:
+  - Parse `x5_max_pos = max(1, _parse_int(c.get("X5DCA_MAX_ACTIVE_POSITIONS", 5), 5))` trước và dùng làm fallback cho `EXECUTION_MAX_ACTIVE_POSITIONS` khi sai định dạng (thay vì mặc định cứng `5`).
+- **Minor 1 (`engine.py`)**: bổ sung `Mapping` vào `from typing import Any, Mapping, Optional`.
+- **Minor 2 (`test_execution_phase1.py`)**: cô lập `DOTENV_PATH` và `LOG_FILE` sang thư mục tạm trong `test_blocker_import_engine_empty_stale_sec_off_mode`.
+- **Regression tests**: thêm `test_codex_r1_majors_1_2_3_4_6_7_8_regressions` (`test_execution_phase4_live.py`) và case 6 cross-asset zero-lookahead + `typing.get_type_hints` (`test_engine.py`).
 
 ## Kiểm tra đồng bộ & hồi quy (Peer-Path Check)
-- Đã kiểm tra đồng bộ toàn bộ `is_exchange_mode` trong `execution/manager.py` và `engine.py`, SSOT `extract_usdt_balance_snapshot()` ở 3 call-site, SSOT `_compute_entry_margin()` ở cả eligibility gate lẫn `process_closed_candle()`, và duy nhất 1 call `get_balance("USDT")` cho mỗi entry.
-- Toàn bộ caller của `maybe_create_track` trong `engine.py` chỉ đi qua `_create_track_and_dispatch_advice()` cho luồng live execution.
-- Pre-Audit Gate đạt: `329/329` tests pass (293/293 từ `task-6331` + 36/36 `test_execution_phase1.py` & `test_execution_phase4_live.py` sau fix cô lập `.env`), `git diff --check -- . ':!PROJECT_ARCHITECTURE.md'` exit `0`.
+- Đã kiểm tra đồng bộ cả 3 nơi dùng `is_equity_floor_breached()`, cả 3 đường Pass 3b Paper (live, replay, deferred), và tách `owner_mode` tại mọi điểm vào (`__init__`, `_startup_sync_locked`, `_reconcile_exchange_locked`, `_evaluate_signal_intent`, `has_active_asset_slot`).
+- Pre-Audit Gate đạt: **`330 passed in 100.55s` (`0` failed, `0` skipped)** và `git diff --check -- . ':!PROJECT_ARCHITECTURE.md'` exit `0`.
 
-## File đã thay đổi (`33b52d2..HEAD`)
-- `.env.example`
-- `engine.py`
-- `execution/__init__.py`
-- `execution/manager.py`
+## File đã thay đổi
 - `execution/models.py`
-- `execution/okx_private.py`
-- `execution/okx_specs.py`
-- `execution/position_manager.py`
+- `execution/__init__.py`
 - `execution/store.py`
-- `handoff/TASK.md`
-- `handoff/REPORT.md`
-- `handoff/AUDIT.md`
-- `test_engine.py`
+- `execution/manager.py`
+- `execution/position_manager.py`
+- `engine.py`
 - `test_execution_phase1.py`
-- `test_execution_phase2.py`
 - `test_execution_phase4_live.py`
+- `test_engine.py`
+- `handoff/REPORT.md`
 
 ## Cách kiểm tra / lệnh đã chạy và kết quả
-- `python -m pytest test_execution_phase1.py test_execution_phase4_live.py -q`: `36 passed in 6.63s`.
-- Các test còn lại trong lần chạy đầy đủ `task-6331`: `293/293 passed` (tổng `329/329`).
+- `python -m pytest -q`: **`330 passed in 100.55s (0:01:40)`** (`0` failed, `0` skipped).
 - `git diff --check -- . ':!PROJECT_ARCHITECTURE.md'`: exit `0`.
 
 ## Chưa làm / hạn chế / chưa test
-- Chưa chạy `git push` cho commit `0d43ee7` (chờ kết quả Codex CLI Audit và xác nhận người dùng).
-- Không chạm `.env`, `PROJECT_ARCHITECTURE.md`, `x5dca_simulation.py`, `AGENTS.md`, `GEMINI.md`, `scripts/`.
+- Chưa chạy `git push`. Không chạm `.env`, `PROJECT_ARCHITECTURE.md`, `x5dca_simulation.py`, `AGENTS.md`, `GEMINI.md`, `scripts/`.
 
 ## Câu hỏi cho người giám sát
 - Không có.

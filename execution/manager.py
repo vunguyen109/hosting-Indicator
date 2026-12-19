@@ -17,6 +17,7 @@ from execution.models import (
     IntentStatus,
     OrderPlan,
     SignalIntentRequest,
+    is_equity_floor_breached,
     make_client_order_id,
     make_signal_key,
     timeframe_rank,
@@ -124,6 +125,8 @@ class ExecutionManager:
         self._equity_floor_breached: bool = False
         self._configured_leverage: set[tuple[str, Optional[str], str]] = set()
         self._reconcile_halted_assets: set[str] = set()
+        self._db_owner_ok: bool = True
+        self._db_owner_error: Optional[str] = None
 
         if self.config.mode == ExecutionMode.OFF:
             # Invariant [R1]: Zero side-effects in OFF mode (no DB tables, no HTTP client).
@@ -133,6 +136,16 @@ class ExecutionManager:
         else:
             db_target = self.config.db_path or "signal_tracker.db"
             self.store = store or ExecutionStore(db_target)
+            try:
+                ok_owner, owner_err = self.store.check_mode_owner(self.config.mode.value)
+            except Exception as exc:
+                ok_owner, owner_err = False, f"DB owner check failed: {exc}"
+            if not ok_owner:
+                self._db_owner_ok = False
+                self._db_owner_error = owner_err
+                logger.error(
+                    f"[Execution.{self.config.mode.value}] Refusing shared/mismatched DB {db_target!r}: {owner_err}"
+                )
             self.okx_client = okx_client or OKXPublicClient(
                 clock=self._clock,
                 simulated=(self.config.mode == ExecutionMode.TESTNET),
@@ -248,8 +261,38 @@ class ExecutionManager:
             summary["halted_assets"] = sorted(self._reconcile_halted_assets)
             return summary
 
+    def _ensure_db_owner_claimed(self) -> bool:
+        """Verify/claim DB ownership atomically before any reconcile or write."""
+        if self.store is None:
+            return False
+        if not self._db_owner_ok:
+            return False
+        try:
+            ok_owner, owner_err = self.store.claim_mode_owner(self.config.mode.value, now_ts=int(self._clock()))
+        except Exception as exc:
+            ok_owner, owner_err = False, f"DB owner claim failed: {exc}"
+        if not ok_owner:
+            self._db_owner_ok = False
+            self._db_owner_error = owner_err
+            self._startup_reconciled = False
+            logger.error(
+                f"[Execution.{self.config.mode.value}] DB mode ownership mismatch: {owner_err}"
+            )
+            return False
+        return True
+
+    def _active_mode_slot_statuses(self) -> tuple[str, ...]:
+        if self.is_exchange_mode:
+            return _TESTNET_SLOT_STATUSES
+        if self.config.mode == ExecutionMode.SHADOW:
+            return (IntentStatus.SHADOW_PENDING.value, IntentStatus.SHADOW_APPROVED.value)
+        return tuple(SLOT_HOLDING_STATUSES)
+
     async def _startup_sync_locked(self, summary: Optional[dict[str, Any]] = None) -> bool:
         mode_tag = self.config.mode.value
+        if not self._ensure_db_owner_claimed():
+            self._startup_reconciled = False
+            return False
         if self.is_live and self.config.min_equity_usdt <= Decimal("0"):
             self._startup_reconciled = False
             logger.error(f"[Execution.{mode_tag}] Startup reconciliation failed: EXECUTION_MIN_EQUITY_USDT must be > 0 in LIVE mode.")
@@ -269,26 +312,28 @@ class ExecutionManager:
             )
             return False
 
-        pos_mode = str(cfg_resp.data[0].get("posMode", "") or "").strip().lower()
+        cfg_row = cfg_resp.data[0]
+        pos_mode = str(cfg_row.get("posMode", "") or "").strip().lower()
         if pos_mode not in ("net_mode", "long_short_mode"):
             self._startup_reconciled = False
             logger.warning(f"[Execution.{mode_tag}] Unsupported OKX posMode={pos_mode!r}; blocking new entries.")
             return False
 
-        acct_lv = str(cfg_resp.data[0].get("acctLv", "") or "").strip()
-        if self.is_live:
+        has_acct_lv = "acctLv" in cfg_row
+        raw_acct_lv = cfg_row.get("acctLv")
+        acct_lv = "" if (raw_acct_lv is None or isinstance(raw_acct_lv, bool)) else str(raw_acct_lv).strip()
+        if self.is_live or has_acct_lv:
             if acct_lv not in ("2", "3", "4"):
                 self._startup_reconciled = False
-                logger.error(
-                    f"[Execution.{mode_tag}] Unsupported OKX acctLv={acct_lv!r}; LIVE requires margin mode ('2','3','4')."
-                )
+                if self.is_live:
+                    logger.error(
+                        f"[Execution.{mode_tag}] Unsupported OKX acctLv={raw_acct_lv!r}; LIVE requires margin mode ('2','3','4')."
+                    )
+                else:
+                    logger.warning(
+                        f"[Execution.{mode_tag}] Unsupported OKX acctLv={raw_acct_lv!r}; blocking new entries."
+                    )
                 return False
-        elif acct_lv and acct_lv not in ("2", "3", "4"):
-            self._startup_reconciled = False
-            logger.warning(
-                f"[Execution.{mode_tag}] Unsupported OKX acctLv={acct_lv!r}; blocking new entries."
-            )
-            return False
 
         self._pos_mode = pos_mode
         self._acct_lv = acct_lv or None
@@ -305,6 +350,8 @@ class ExecutionManager:
 
     async def _reconcile_exchange_locked(self, summary: Optional[dict[str, Any]] = None) -> bool:
         assert self.store is not None
+        if not self._ensure_db_owner_claimed():
+            return False
         if self.private_client is None or not self.private_client.has_credentials:
             return False
 
@@ -475,12 +522,12 @@ class ExecutionManager:
             logger.info(f"[Execution.{mode_tag}] Untracked exchange drift cleared for {a}; resuming entries.")
         self._reconcile_halted_assets = halted
 
-        # Step 4 (after cancel/TP/BE_SL/cleanup): refresh USDT balance & equity floor telemetry
-        if self.is_live or self.config.min_equity_usdt > Decimal("0"):
+        # Step 4 (after cancel/TP/BE_SL/cleanup): refresh USDT balance & equity floor telemetry for all exchange modes
+        if self.is_exchange_mode:
             bal_resp = await self.private_client.get_balance("USDT")
             bal_snap = extract_usdt_balance_snapshot(bal_resp)
             if bal_snap is None:
-                if self.is_live:
+                if self.is_live or self.config.min_equity_usdt > Decimal("0"):
                     all_verified = False
                 logger.warning(
                     f"[Execution.{mode_tag}] Balance snapshot unavailable during reconcile: code={bal_resp.code} msg={self._safe_error_msg(bal_resp.msg)}"
@@ -490,20 +537,17 @@ class ExecutionManager:
                 self._last_avail_usdt = avail_usdt
                 self._last_equity_usdt = equity_usdt
                 was_breached = self._equity_floor_breached
-                now_breached = (
-                    self.config.min_equity_usdt > Decimal("0")
-                    and equity_usdt < self.config.min_equity_usdt
-                )
+                now_breached = is_equity_floor_breached(equity_usdt, self.config.min_equity_usdt)
                 self._equity_floor_breached = now_breached
                 if now_breached and not was_breached:
                     logger.warning(
                         f"[Execution.{mode_tag}] EQUITY FLOOR TRIPPED: equity={format_decimal_plain(equity_usdt)} "
-                        f"< min_equity={format_decimal_plain(self.config.min_equity_usdt)}; blocking new entries & DCA."
+                        f"<= min_equity={format_decimal_plain(self.config.min_equity_usdt)}; blocking new entries & DCA."
                     )
                 elif was_breached and not now_breached:
                     logger.info(
                         f"[Execution.{mode_tag}] Equity floor recovered: equity={format_decimal_plain(equity_usdt)} "
-                        f">= min_equity={format_decimal_plain(self.config.min_equity_usdt)}."
+                        f"> min_equity={format_decimal_plain(self.config.min_equity_usdt)}."
                     )
         return all_verified
 
@@ -879,13 +923,47 @@ class ExecutionManager:
         now_ts_float = float(self._clock())
         now_ts = int(now_ts_float)
         signal_key = request.signal_key
+        tf_norm = str(request.timeframe or "").strip().lower()
+
+        # Fail-closed when DB belongs to another mode (never mutate foreign DB)
+        if not self._db_owner_ok:
+            logger.error(
+                f"[Execution.{self.config.mode.value}] Rejecting [{signal_key}] due to DB mode mismatch: {self._db_owner_error}"
+            )
+            return ExecutionIntent(
+                signal_key=signal_key,
+                asset=str(request.asset).strip().upper(),
+                timeframe=tf_norm,
+                direction=str(request.direction).strip().upper(),
+                entry_type=str(request.entry_type).strip().lower(),
+                signal_candle_ts=int(request.signal_candle_ts),
+                planned_entry=str(request.planned_entry),
+                status=IntentStatus.REJECTED_PREFLIGHT.value,
+                reason_code="REJECTED_DB_MODE_MISMATCH",
+                created_at_ts=now_ts,
+                updated_at_ts=now_ts,
+            )
 
         # [R2/R3] Fast idempotency check: duplicate replay/restart returns existing intent without HTTP or DB writes
         existing = self.store.get_intent_by_signal_key(signal_key)
         if existing is not None:
             return existing
 
-        tf_norm = str(request.timeframe or "").strip().lower()
+        if not self._ensure_db_owner_claimed():
+            return ExecutionIntent(
+                signal_key=signal_key,
+                asset=str(request.asset).strip().upper(),
+                timeframe=tf_norm,
+                direction=str(request.direction).strip().upper(),
+                entry_type=str(request.entry_type).strip().lower(),
+                signal_candle_ts=int(request.signal_candle_ts),
+                planned_entry=str(request.planned_entry),
+                status=IntentStatus.REJECTED_PREFLIGHT.value,
+                reason_code="REJECTED_DB_MODE_MISMATCH",
+                created_at_ts=now_ts,
+                updated_at_ts=now_ts,
+            )
+
         effective_bar_limit = max(
             1,
             int(
@@ -1008,6 +1086,20 @@ class ExecutionManager:
         if self.okx_client is None:
             return _reject("REJECTED_MARKET_DATA_UNAVAILABLE", {"reason": "missing_okx_client"})
 
+        # [R5] Pre-HTTP read-only slot conflict check in exchange modes (LIVE/TESTNET) so queued 1h signals
+        # don't waste ticker/balance calls when a higher-priority 4h signal already filled the slot in the same batch.
+        if self.is_exchange_mode:
+            try:
+                slot_conflict = self.store.check_slot_conflict(
+                    asset=asset_norm,
+                    max_active_positions=self.config.max_active_positions,
+                    active_statuses=self._active_mode_slot_statuses(),
+                )
+            except Exception as exc:
+                return _reject("REJECTED_DB_UNAVAILABLE", {"error": self._safe_error_msg(exc)})
+            if slot_conflict is not None:
+                return _reject(slot_conflict, {"asset": asset_norm, "pre_http": True})
+
         spec = await self.okx_client.get_spec(asset_norm)
         ticker = await self.okx_client.get_ticker(asset_norm)
         if spec is None or ticker is None:
@@ -1083,11 +1175,7 @@ class ExecutionManager:
         sizing_equity = self.config.equity_usdt
         equity_source = "config_fixed"
         prefetched_balance: Optional[tuple[Decimal, Decimal]] = None
-        if self.is_exchange_mode and (
-            self.config.dynamic_equity
-            or self.is_live
-            or self.config.min_equity_usdt > Decimal("0")
-        ):
+        if self.is_exchange_mode:
             assert self.private_client is not None
             bal_resp = await self.private_client.get_balance("USDT")
             bal_snap = extract_usdt_balance_snapshot(bal_resp)
@@ -1108,7 +1196,7 @@ class ExecutionManager:
             avail_usdt, equity_usdt = bal_snap
             self._last_avail_usdt = avail_usdt
             self._last_equity_usdt = equity_usdt
-            if self.config.min_equity_usdt > Decimal("0") and equity_usdt < self.config.min_equity_usdt:
+            if is_equity_floor_breached(equity_usdt, self.config.min_equity_usdt):
                 self._equity_floor_breached = True
                 return _reject(
                     "REJECTED_EQUITY_FLOOR",
@@ -1611,10 +1699,21 @@ class ExecutionManager:
         return make_signal_key(asset, timeframe, signal_candle_ts, direction)
 
     def has_active_asset_slot(self, asset: str) -> bool:
-        """Return True if `asset` currently holds an active execution slot."""
+        """Return True if `asset` holds an active mode-scoped slot (fail-closed True on DB error or mode mismatch)."""
         if not self.is_enabled or self.store is None:
             return False
-        return self.store.has_active_asset_slot(asset, active_statuses=tuple(SLOT_HOLDING_STATUSES))
+        if not self._db_owner_ok:
+            return True
+        try:
+            return self.store.has_active_asset_slot(
+                asset,
+                active_statuses=self._active_mode_slot_statuses(),
+            )
+        except Exception as exc:
+            logger.warning(
+                f"[Execution.{self.config.mode.value}] Failed to check active slot for {asset}: {self._safe_error_msg(exc)}"
+            )
+            return True
 
     def get_status_summary(self) -> dict[str, Any]:
         """Read-only execution health/error summary for Web UI snapshot exposure."""
@@ -1627,6 +1726,8 @@ class ExecutionManager:
             "dynamic_equity": bool(self.config.dynamic_equity),
             "kill_switch": bool(self.config.kill_switch),
             "startup_reconciled": bool(self._startup_reconciled),
+            "db_owner_ok": bool(self._db_owner_ok),
+            "db_owner_error": self._db_owner_error,
             "pos_mode": self._pos_mode,
             "acct_lv": self._acct_lv,
             "min_equity_usdt": format_decimal_plain(self.config.min_equity_usdt),

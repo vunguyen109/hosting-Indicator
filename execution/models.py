@@ -98,6 +98,11 @@ def make_client_order_id(signal_key: str, role: str = "ENTRY") -> str:
     return f"ind{digest}"
 
 
+def is_equity_floor_breached(equity_usdt: Decimal, min_equity_usdt: Decimal) -> bool:
+    """SSOT equity floor predicate: triggered when min_equity_usdt > 0 and equity_usdt <= min_equity_usdt."""
+    return min_equity_usdt > Decimal("0") and equity_usdt <= min_equity_usdt
+
+
 def parse_bool_flag(val: Any, default: bool = False) -> bool:
     if isinstance(val, bool):
         return val
@@ -257,16 +262,16 @@ class ExecutionConfig:
 
         leverage = _parse_decimal(c.get("X5DCA_LEVERAGE", "5.0"), Decimal("5"))
         init_margin = _parse_decimal(c.get("X5DCA_INITIAL_MARGIN_PCT", "0.15"), Decimal("0.15"))
+        x5_max_pos = max(1, _parse_int(c.get("X5DCA_MAX_ACTIVE_POSITIONS", 5), 5))
         raw_max_pos_env = e.get("EXECUTION_MAX_ACTIVE_POSITIONS")
+        raw_cfg_exec_pos = c.get("EXECUTION_MAX_ACTIVE_POSITIONS")
         if raw_max_pos_env is not None and str(raw_max_pos_env).strip() != "":
             raw_max_pos = raw_max_pos_env
+        elif raw_cfg_exec_pos is not None and str(raw_cfg_exec_pos).strip() != "":
+            raw_max_pos = raw_cfg_exec_pos
         else:
-            raw_cfg_exec_pos = c.get("EXECUTION_MAX_ACTIVE_POSITIONS")
-            if raw_cfg_exec_pos is not None and str(raw_cfg_exec_pos).strip() != "":
-                raw_max_pos = raw_cfg_exec_pos
-            else:
-                raw_max_pos = c.get("X5DCA_MAX_ACTIVE_POSITIONS", 5)
-        max_pos = max(1, _parse_int(raw_max_pos, 5))
+            raw_max_pos = x5_max_pos
+        max_pos = max(1, _parse_int(raw_max_pos, x5_max_pos))
         dca_trig = _parse_decimal(c.get("X5DCA_DCA_MARGIN_LOSS_TRIGGER", "0.80"), Decimal("0.80"))
         dca_pct = _parse_decimal(c.get("X5DCA_DCA_NOTIONAL_PCT", "0.25"), Decimal("0.25"))
 

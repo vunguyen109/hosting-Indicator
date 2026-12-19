@@ -878,28 +878,198 @@ class ExecutionStore:
             finally:
                 conn.close()
 
+    def _connect_readonly(self) -> sqlite3.Connection:
+        abs_path = os.path.abspath(self.db_path).replace("\\", "/")
+        uri = f"file:{abs_path}?mode=ro"
+        conn = sqlite3.connect(uri, uri=True, timeout=max(1.0, self._busy_timeout_ms / 1000.0))
+        conn.row_factory = sqlite3.Row
+        return conn
+
+    def _table_exists_ro(self, conn: sqlite3.Connection, table_name: str) -> bool:
+        row = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ? LIMIT 1;",
+            (table_name,),
+        ).fetchone()
+        return row is not None
+
+    def _inspect_owner_rows(self, conn: sqlite3.Connection, expected_mode: str) -> tuple[bool, str]:
+        """Validate existing `execution_meta` owner and intent statuses against `expected_mode`."""
+        exp = str(expected_mode or "").strip().upper()
+        owner: Optional[str] = None
+        if self._table_exists_ro(conn, "execution_meta"):
+            row = conn.execute(
+                "SELECT value FROM execution_meta WHERE key = 'execution_owner_mode' LIMIT 1;"
+            ).fetchone()
+            if row is not None and str(row["value"] or "").strip():
+                owner = str(row["value"]).strip().upper()
+        if owner is not None:
+            if owner != exp:
+                return False, f"DB owned by mode={owner}, expected={exp}"
+            return True, ""
+
+        if not self._table_exists_ro(conn, "execution_intents"):
+            return True, ""
+
+        active_shadow_statuses = (
+            IntentStatus.SHADOW_PENDING.value,
+            IntentStatus.SHADOW_APPROVED.value,
+        )
+        active_exchange_statuses = (
+            IntentStatus.SUBMITTING.value,
+            IntentStatus.OPEN_ORDER.value,
+            IntentStatus.PARTIALLY_FILLED.value,
+            IntentStatus.FILLED.value,
+            IntentStatus.ORDER_UNKNOWN.value,
+            IntentStatus.CANCEL_PENDING.value,
+        )
+        all_exchange_statuses = active_exchange_statuses + (
+            IntentStatus.CLOSED_EXCHANGE.value,
+            IntentStatus.REJECTED_EXCHANGE.value,
+            IntentStatus.REJECTED_PREFLIGHT.value,
+        )
+        if exp == "SHADOW":
+            ph = ",".join("?" for _ in active_exchange_statuses)
+            hit = conn.execute(
+                f"SELECT 1 FROM execution_intents WHERE status IN ({ph}) LIMIT 1;",
+                active_exchange_statuses,
+            ).fetchone()
+            if hit is not None:
+                return False, "DB contains active exchange intents without owner_mode; refusing SHADOW access"
+            return True, ""
+
+        ph_sh = ",".join("?" for _ in active_shadow_statuses)
+        hit_sh = conn.execute(
+            f"SELECT 1 FROM execution_intents WHERE status IN ({ph_sh}) LIMIT 1;",
+            active_shadow_statuses,
+        ).fetchone()
+        if hit_sh is not None:
+            return False, f"DB contains active SHADOW intents without owner_mode; refusing {exp} access"
+
+        if exp == "LIVE":
+            ph_ex = ",".join("?" for _ in all_exchange_statuses)
+            hit_ex = conn.execute(
+                f"SELECT 1 FROM execution_intents WHERE status IN ({ph_ex}) LIMIT 1;",
+                all_exchange_statuses,
+            ).fetchone()
+            if hit_ex is not None:
+                return False, "DB contains existing exchange intents without owner_mode='LIVE'; refusing LIVE access"
+        return True, ""
+
+    def check_mode_owner(self, expected_mode: str) -> tuple[bool, str]:
+        """Strictly read-only mode ownership check (never creates DB, never writes WAL or metadata)."""
+        if not os.path.exists(self.db_path):
+            return True, ""
+        conn = self._connect_readonly()
+        try:
+            return self._inspect_owner_rows(conn, expected_mode)
+        finally:
+            conn.close()
+
+    def claim_mode_owner(self, expected_mode: str, now_ts: Optional[int] = None) -> tuple[bool, str]:
+        """Verify mode ownership read-only first, then atomically stamp `execution_owner_mode` on allowed DB."""
+        exp = str(expected_mode or "").strip().upper()
+        if os.path.exists(self.db_path):
+            try:
+                ok_ro, err_ro = self.check_mode_owner(exp)
+            except sqlite3.Error as exc:
+                return False, f"DB owner check failed: {exc}"
+            if not ok_ro:
+                return False, err_ro
+        self.ensure_initialized()
+        ts_val = int(time.time()) if now_ts is None else int(now_ts)
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE;")
+                ok, err = self._inspect_owner_rows(conn, exp)
+                if not ok:
+                    conn.execute("ROLLBACK;")
+                    return False, err
+                conn.execute(
+                    """
+                    INSERT INTO execution_meta(key, value, updated_at_ts)
+                    VALUES ('execution_owner_mode', ?, ?)
+                    ON CONFLICT(key) DO NOTHING;
+                    """,
+                    (exp, ts_val),
+                )
+                row = conn.execute(
+                    "SELECT value FROM execution_meta WHERE key = 'execution_owner_mode' LIMIT 1;"
+                ).fetchone()
+                actual = str(row["value"]).strip().upper() if row is not None else ""
+                if actual != exp:
+                    conn.execute("ROLLBACK;")
+                    return False, f"DB owned by mode={actual}, expected={exp}"
+                conn.execute("COMMIT;")
+                return True, ""
+            except Exception:
+                try:
+                    conn.execute("ROLLBACK;")
+                except Exception:
+                    pass
+                raise
+            finally:
+                conn.close()
+
+    def check_slot_conflict(
+        self,
+        asset: str,
+        max_active_positions: int,
+        active_statuses: Sequence[str] = tuple(SLOT_HOLDING_STATUSES),
+    ) -> Optional[str]:
+        """Read-only slot conflict pre-check (never creates DB or writes metadata)."""
+        if not os.path.exists(self.db_path):
+            return None
+        statuses = tuple(sorted(set(active_statuses)))
+        if not statuses:
+            return None
+        asset_norm = str(asset or "").strip().upper()
+        placeholders = ",".join("?" for _ in statuses)
+        conn = self._connect_readonly()
+        try:
+            if not self._table_exists_ro(conn, "execution_intents"):
+                return None
+            same_asset_row = conn.execute(
+                f"SELECT 1 FROM execution_intents WHERE asset = ? AND status IN ({placeholders}) LIMIT 1;",
+                (asset_norm, *statuses),
+            ).fetchone()
+            if same_asset_row is not None:
+                return "REJECTED_CONCURRENT_SAME_ASSET"
+            cnt_row = conn.execute(
+                f"SELECT COUNT(*) AS cnt FROM execution_intents WHERE status IN ({placeholders});",
+                statuses,
+            ).fetchone()
+            active_slots = int(cnt_row["cnt"]) if cnt_row is not None else 0
+            if active_slots >= int(max_active_positions):
+                return "REJECTED_MAX_SLOTS"
+            return None
+        finally:
+            conn.close()
+
     def has_active_asset_slot(
         self,
         asset: str,
         active_statuses: Sequence[str] = tuple(SLOT_HOLDING_STATUSES),
     ) -> bool:
-        """Read-only check whether `asset` currently holds an active slot in `execution_intents`."""
-        self.ensure_initialized()
+        """Strictly read-only check whether `asset` holds an active slot (never creates DB or writes)."""
+        if not os.path.exists(self.db_path):
+            return False
         statuses = tuple(sorted(set(active_statuses)))
         if not statuses:
             return False
         asset_norm = str(asset or "").strip().upper()
         placeholders = ",".join("?" for _ in statuses)
-        with self._lock:
-            conn = self._connect()
-            try:
-                row = conn.execute(
-                    f"SELECT 1 FROM execution_intents WHERE asset = ? AND status IN ({placeholders}) LIMIT 1;",
-                    (asset_norm, *statuses),
-                ).fetchone()
-                return row is not None
-            finally:
-                conn.close()
+        conn = self._connect_readonly()
+        try:
+            if not self._table_exists_ro(conn, "execution_intents"):
+                return False
+            row = conn.execute(
+                f"SELECT 1 FROM execution_intents WHERE asset = ? AND status IN ({placeholders}) LIMIT 1;",
+                (asset_norm, *statuses),
+            ).fetchone()
+            return row is not None
+        finally:
+            conn.close()
 
     def list_decisions(self, signal_key: Optional[str] = None) -> list[ExecutionDecision]:
         self.ensure_initialized()

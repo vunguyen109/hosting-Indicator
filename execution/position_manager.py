@@ -10,6 +10,7 @@ from execution.models import (
     ExecutionConfig,
     ExecutionIntent,
     ExecutionOrder,
+    is_equity_floor_breached,
     make_client_order_id,
 )
 from execution.okx_private import (
@@ -1301,7 +1302,7 @@ class PositionLifecycleManager:
                 all_verified = False
                 break
             avail_usdt, equity_usdt = bal_snap
-            if self.config.min_equity_usdt > Decimal("0") and equity_usdt < self.config.min_equity_usdt:
+            if is_equity_floor_breached(equity_usdt, self.config.min_equity_usdt):
                 self.store.merge_position_state(
                     intent.signal_key,
                     updates={"dca_trigger_reset": False},
