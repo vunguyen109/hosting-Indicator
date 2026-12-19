@@ -158,6 +158,7 @@ class ExecutionConfig:
     okx_base_url: str = "https://www.okx.com"
     kill_switch: bool = False
     live_armed: bool = False
+    dynamic_equity: bool = True
     min_equity_usdt: Decimal = Decimal("0")
     entry_margin_buffer_mult: Decimal = Decimal("1.05")
     max_dca_per_position: int = 2
@@ -225,6 +226,10 @@ class ExecutionConfig:
             e.get("EXECUTION_LIVE_ARMED", c.get("EXECUTION_LIVE_ARMED", False)),
             default=False,
         )
+        dynamic_equity = parse_bool_flag(
+            e.get("EXECUTION_DYNAMIC_EQUITY", c.get("EXECUTION_DYNAMIC_EQUITY", True)),
+            default=True,
+        )
         min_equity_usdt = _parse_decimal(
             e.get("EXECUTION_MIN_EQUITY_USDT", c.get("EXECUTION_MIN_EQUITY_USDT", "0")),
             Decimal("0"),
@@ -287,6 +292,7 @@ class ExecutionConfig:
             okx_base_url=okx_base_url,
             kill_switch=kill_switch,
             live_armed=live_armed,
+            dynamic_equity=dynamic_equity,
             min_equity_usdt=min_equity_usdt,
             entry_margin_buffer_mult=entry_margin_buffer_mult,
             max_dca_per_position=max_dca,

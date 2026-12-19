@@ -1,54 +1,48 @@
 # REPORT (Executor)
 
 ## Đã làm
-- **`[R1]` Vá `OKXPublicClient` (`execution/okx_specs.py`, `execution/manager.py`)**:
-  - Bổ sung tham số `simulated: bool = False`, property `is_simulated`, và property `request_headers` (`{"x-simulated-trading": "1"}` khi `simulated=True`, `{}` khi `False`).
-  - `_get_json()` truyền `headers=self.request_headers or None` vào `self._session.get(...)` (giữ nguyên tương thích chữ ký `self._fetcher(url, params)`).
-  - `parse_instrument()` đọc `ctMult` (mặc định `1` khi thiếu/rỗng; trả `None` nếu `<= 0` hoặc lỗi định dạng) và lưu `ct_val = raw_ct_val * ct_mult`.
-  - `ExecutionManager.__init__()` tự tạo `OKXPublicClient(clock=self._clock, simulated=(self.config.mode == ExecutionMode.TESTNET))`.
-- **`[R2]` Khóa LIVE 2 lớp, cô lập `OKX_LIVE_*`, `simulated=False`, & SSOT Balance Helper (`execution/models.py`, `execution/okx_private.py`, `execution/__init__.py`)**:
-  - `ExecutionConfig`: thêm `live_armed` (`EXECUTION_LIVE_ARMED`, mặc định `False`), `min_equity_usdt` (`EXECUTION_MIN_EQUITY_USDT`, âm/lỗi → `0`), `entry_margin_buffer_mult` (`EXECUTION_ENTRY_MARGIN_BUFFER_MULT`, mặc định `1.05`, clamp `>= 1.0`), và cho phép env override `EXECUTION_MAX_ACTIVE_POSITIONS` (fallback `X5DCA_MAX_ACTIVE_POSITIONS`, `>= 1`).
-  - `OKXCredentials.from_env(mode, env=None, live_armed=False)`: `TESTNET` chỉ đọc `OKX_DEMO_*`; `LIVE` chỉ đọc `OKX_LIVE_*` khi `live_armed=True` (tuyệt đối không đọc chéo `OKX_DEMO_*` hay `OKX_API_*`).
-  - `OKXPrivateClient(..., simulated=True, allow_live=False)`: vẫn fail-closed raise `RuntimeError` nếu `not simulated and not allow_live`; chỉ gắn header `x-simulated-trading: 1` khi `self._simulated` là `True`.
-  - Bổ sung helper SSOT `extract_usdt_balance_snapshot(resp)` trả `(avail_usdt, equity_usdt)` (ưu tiên `details[USDT].eq`, fallback `totalEq`) và re-export tại `execution/__init__.py`.
-- **`[R3]` Mở luồng `LIVE` + 3 lớp bảo vệ tiền thật (`execution/manager.py`, `execution/position_manager.py`, `engine.py`, `.env.example`)**:
-  - Thêm properties `is_live` (`mode == LIVE and live_armed`) và `is_exchange_mode` (`is_testnet or is_live`); guard chống gắn nhầm `private_client._simulated` sai mode trong `ExecutionManager.__init__()`.
-  - Chuyển toàn bộ gate `is_testnet` / `mode == TESTNET` trong `manager.py` và `engine.py` sang `is_exchange_mode`; đổi `_reconcile_execution_if_testnet` → `_reconcile_execution_if_exchange`; chuẩn hóa log prefix động `[Execution.{self.config.mode.value}]`.
-  - **Guard 1 (`_startup_sync_locked`)**: `LIVE` bắt buộc `min_equity_usdt > 0` và `acctLv in ("2", "3", "4")`. `TESTNET` giữ tương thích ngược khi thiếu `acctLv`, chặn nếu `acctLv` hiện diện nhưng ngoài `("2", "3", "4")`.
-  - **Guard 2 (`_reconcile_exchange_locked`)**: sau Step 1–3, cập nhật `_last_avail_usdt`, `_last_equity_usdt`, `_equity_floor_breached` qua `extract_usdt_balance_snapshot()`; nếu lỗi đọc balance ở `LIVE` thì đặt `all_verified = False`.
-  - **Guard 3 (`_evaluate_signal_intent` & `_submit_exchange_entry_locked`)**: chặn `REJECTED_LIVE_CONFIG_INVALID` nếu `LIVE` có `min_equity_usdt <= 0`; trước `set_leverage`/submit, gọi `get_balance("USDT")` → `REJECTED_BALANCE_UNAVAILABLE` / `REJECTED_EQUITY_FLOOR` / `REJECTED_INSUFFICIENT_BALANCE`.
-  - `position_manager.py` (`_evaluate_dca_queue`): dùng `extract_usdt_balance_snapshot(bal_resp)`, chặn `DCA_REJECTED_EQUITY_FLOOR` khi `min_equity_usdt > 0 and equity_usdt < min_equity_usdt` mà không chạm bất kỳ luồng `TP` / `BE_SL` / `BE_SL_EMERGENCY` / cancel / cleanup nào.
-  - `engine.py`: bổ sung `EXECUTION_LIVE_ARMED`, `EXECUTION_MIN_EQUITY_USDT`, `EXECUTION_MAX_ACTIVE_POSITIONS`, `EXECUTION_MAX_DCA_PER_POSITION` vào `CONFIG`; cập nhật `renderExecutionSummary()` hiển thị đúng `LIVE (Armed · Reconciled)` / `LIVE (Armed · Chưa Reconcile)` / `LIVE (Chặn đặt lệnh (Fail-Closed))` và nối `· EQUITY FLOOR TRIPPED` khi breached.
-  - `.env.example`: bổ sung block mẫu cấu hình Phase 4 LIVE & TESTNET (commented).
-- **`[R4]` Bộ kiểm thử offline `test_execution_phase4_live.py`**: 7 test deterministic kiểm thử đầy đủ `[R1]`–`[R3]`.
+- **`[R1]` Cấu hình (`execution/models.py`, `engine.py`, `.env.example`)**:
+  - Thêm `dynamic_equity: bool = True` vào `ExecutionConfig`, đọc từ `EXECUTION_DYNAMIC_EQUITY` (default `True`).
+  - Thêm `X5DCA_COMPOUNDING_ENABLED` (default `True`) và `EXECUTION_DYNAMIC_EQUITY` (default `"true"`) vào `CONFIG` trong `engine.py`.
+  - Bổ sung `# EXECUTION_DYNAMIC_EQUITY=true` và `# X5DCA_COMPOUNDING_ENABLED=true` vào `.env.example`.
+- **`[R2]` Dynamic Live Equity Sizing cho cả `LIVE` & `TESTNET` (`execution/manager.py`)**:
+  - Đưa duy nhất **1 lần gọi `get_balance("USDT")`** (qua SSOT `extract_usdt_balance_snapshot()`) lên trước `build_order_plan()` trong `_evaluate_signal_intent()`; xóa bỏ hoàn toàn block gọi `get_balance("USDT")` trùng lặp trong `_submit_exchange_entry_locked()`.
+  - Kiểm tra lần lượt: `REJECTED_BALANCE_UNAVAILABLE`, sàn ngắt mạch `REJECTED_EQUITY_FLOOR` (`min_equity_usdt > 0 and equity_usdt < min_equity_usdt`), `REJECTED_STALE_SIGNAL` sau HTTP `get_balance`, từ chối `equity_usdt <= 0` khi `dynamic_equity=True`.
+  - Khi `dynamic_equity=True`: truyền trực tiếp `sizing_equity = equity_usdt` vào `build_order_plan()`. Sau `build_order_plan()`, kiểm tra `avail_usdt >= (plan.entry_notional_usdt / plan.leverage) * entry_margin_buffer_mult` (trả `REJECTED_INSUFFICIENT_BALANCE` trước khi gọi `set_leverage`/`place_order`).
+  - `SHADOW` giữ nguyên `config_fixed` (`EXECUTION_EQUITY_USDT`). Bổ sung `equity_source`, `avail_usdt`, `live_equity_usdt` vào `decision_details` và `dynamic_equity` vào `get_status_summary()`.
+- **`[R3]` Lãi kép cho Paper Simulator (`SignalOutcomeTracker` trong `engine.py`)**:
+  - Bổ sung 2 helper SSOT: `_compute_current_paper_equity(mark_prices_override=None)` (`free_cash + locked_margin + unrealized_pnl`) và `_compute_entry_margin(mark_prices_override=None)`.
+  - Áp dụng đồng bộ `_compute_entry_margin()` tại cả `_check_portfolio_eligibility()` lẫn `process_closed_candle()` khi khớp `PENDING_ENTRY`.
+  - Zero-lookahead: snapshot `pre_bar_marks = dict(self._latest_mark_prices)` trước khi cập nhật `candle.close` và truyền `entry_marks = {**pre_bar_marks, asset: float(actual_entry)}` khi tính margin lúc khớp lệnh.
+  - Không sửa `x5dca_simulation.py` (DCA tự scale theo `25% × initial_notional` thực của vị thế).
+- **`[R4]` Kiểm thử (`test_execution_phase2.py`, `test_execution_phase4_live.py`, `test_engine.py`)**:
+  - Cập nhật `_make_testnet_config()` trong `test_execution_phase2.py` thêm `dynamic_equity: bool = False` để giữ nguyên kịch bản fixed-equity của bộ test Phase 2/3/Hotfix cũ.
+  - Thêm `test_phase41_dynamic_equity_sizing_live_testnet_and_shadow` trong `test_execution_phase4_live.py` kiểm chứng `LIVE` (`100 -> 200 -> 70`, 1 call balance/entry, `availBal` reject, `initial_entry_notional` DCA base), `TESTNET` (default dynamic `400 -> 2.12` vs `dynamic_equity=false -> 0.53`), và `SHADOW` (`config_fixed`).
+  - Thêm `test_r6_paper_compounding_sizing_growth_drawdown_upl_and_zero_lookahead` trong `test_engine.py` kiểm chứng growth (`150 -> 22.5`, DCA `28.125`), drawdown (`70 -> 10.5`), open `uPL` + zero-lookahead, `equity <= 0` reject, và `X5DCA_COMPOUNDING_ENABLED=False`.
+  - Cập nhật 6 test legacy fixed-margin trong `test_engine.py` (`test_major3_partial_tp_on_expiry_bar_consistent_for_open_and_intrabar_on_1h_and_4h`, `test_r6_2`, `test_r6_11`, `test_r6_13`, `test_r6_14`, `test_r2_slot_and_reserved_cash_precheck`) khớp chính xác toán học lãi kép.
 
 ## Kiểm tra đồng bộ & hồi quy (Peer-Path Check)
-- Đã đồng bộ hóa mọi gate `is_testnet`/`mode == TESTNET` trong cả `execution/manager.py` lẫn `engine.py` sang `is_exchange_mode` (`reconcile_on_startup`, `reconcile_and_process_cancellations`, `_evaluate_signal_intent`, `on_closed_candle`, `get_pending_intent`, `get_active_candle_intent`, `_reconcile_execution_if_exchange`, candle sync hooks, startup reconcile, và periodic reconcile loop).
-- Đã hợp nhất logic parse `get_balance("USDT")` qua SSOT `extract_usdt_balance_snapshot()` ở cả `execution/manager.py` (reconcile + pre-entry) và `execution/position_manager.py` (DCA queue).
-- Đã pass Pre-Audit Gate (`319/319` test cũ pass + `7/7` test mới pass; `git diff --check` trên toàn bộ file thuộc phạm vi trả `0`).
+- Đã đồng bộ nguồn tính margin ở cả `LIVE`, `TESTNET` (`_evaluate_signal_intent` qua `extract_usdt_balance_snapshot()`) và `Paper` (`_check_portfolio_eligibility` + `process_closed_candle` qua `_compute_entry_margin()`).
+- Bảo toàn 100% logic DCA, `TP`, `BE_SL`, `BE_SL_EMERGENCY`, cancel, cleanup, và invariant `1` lần gọi `get_balance("USDT")` cho mỗi entry.
+- Đã pass Pre-Audit Gate (`328 passed`, `0` failed, `0` skipped; `git diff --check` trả `0`).
 
 ## File đã thay đổi
 - `handoff/TASK.md`
 - `handoff/REPORT.md`
-- `execution/okx_specs.py`
 - `execution/models.py`
-- `execution/okx_private.py`
-- `execution/__init__.py`
 - `execution/manager.py`
-- `execution/position_manager.py`
 - `engine.py`
 - `.env.example`
+- `test_execution_phase2.py`
 - `test_execution_phase4_live.py`
+- `test_engine.py`
 
 ## Cách kiểm tra / lệnh đã chạy và kết quả
-- `python -m pytest -q`: `319` test hiện có đều pass (`5 failed, 321 passed in 152.11s` — 5 fail chỉ do `FakeOKXLiveExchange` mới viết trong `test_execution_phase4_live.py`).
-- Sau khi sửa test helper trong `test_execution_phase4_live.py` (không sửa thêm source code):
-  - `python -m pytest test_execution_phase4_live.py -q`: `7 passed in 3.12s`.
-- `git diff --check -- .env.example engine.py execution/ handoff/TASK.md`: `DIFF_EXIT=0` (chỉ warning LF/CRLF; không có trailing whitespace hay lỗi conflict).
+- `python -m pytest -q`: **`328 passed in 151.71s (0:02:31)`** (`0` failed, `0` skipped).
+- `git diff --check -- . ':!PROJECT_ARCHITECTURE.md'`: exit `0`.
 
 ## Chưa làm / hạn chế / chưa test
-- Chưa test kết nối thực với `OKX_LIVE_*` (ngoài phạm vi code/offline tests theo `Non-Goals`; người dùng sẽ thiết lập Sub-account `100 USDT`, `acctLv=2`, `net_mode`, API Trade-only + IP Whitelist trên Botkeep).
-- Không chạy `git push`, không chạm `.env`, `PROJECT_ARCHITECTURE.md`, `x5dca_simulation.py`, `AGENTS.md`, `GEMINI.md`, `scripts/`.
+- Chưa chạy `git push`, chưa chạm `.env`, `x5dca_simulation.py`, `execution/store.py`, `PROJECT_ARCHITECTURE.md`, `AGENTS.md`, `GEMINI.md`, `scripts/`.
 
 ## Câu hỏi cho người giám sát
 - Không có.

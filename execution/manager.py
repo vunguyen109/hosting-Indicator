@@ -1080,12 +1080,86 @@ class ExecutionManager:
                     decision_ts=decision_now_ts,
                 )
 
+        sizing_equity = self.config.equity_usdt
+        equity_source = "config_fixed"
+        prefetched_balance: Optional[tuple[Decimal, Decimal]] = None
+        if self.is_exchange_mode and (
+            self.config.dynamic_equity
+            or self.is_live
+            or self.config.min_equity_usdt > Decimal("0")
+        ):
+            assert self.private_client is not None
+            bal_resp = await self.private_client.get_balance("USDT")
+            bal_snap = extract_usdt_balance_snapshot(bal_resp)
+            bal_now_ts_float = float(self._clock())
+            bal_now_ts = int(bal_now_ts_float)
+            if bal_snap is None:
+                safe_bal_msg = self._safe_error_msg(bal_resp.s_msg or bal_resp.msg)
+                return _reject(
+                    "REJECTED_BALANCE_UNAVAILABLE",
+                    {
+                        "inst_id": spec.inst_id,
+                        "okx_code": bal_resp.s_code or bal_resp.code or "INVALID_BALANCE",
+                        "okx_msg": safe_bal_msg,
+                    },
+                    decision_ts=bal_now_ts,
+                )
+
+            avail_usdt, equity_usdt = bal_snap
+            self._last_avail_usdt = avail_usdt
+            self._last_equity_usdt = equity_usdt
+            if self.config.min_equity_usdt > Decimal("0") and equity_usdt < self.config.min_equity_usdt:
+                self._equity_floor_breached = True
+                return _reject(
+                    "REJECTED_EQUITY_FLOOR",
+                    {
+                        "inst_id": spec.inst_id,
+                        "equity_usdt": format_decimal_plain(equity_usdt),
+                        "min_equity_usdt": format_decimal_plain(self.config.min_equity_usdt),
+                        "avail_usdt": format_decimal_plain(avail_usdt),
+                    },
+                    decision_ts=bal_now_ts,
+                )
+
+            self._equity_floor_breached = False
+            post_bal_age_sec = bal_now_ts_float - float(candle_close_ts)
+            if post_bal_age_sec > float(self.config.stale_sec):
+                return _reject(
+                    "REJECTED_STALE_SIGNAL",
+                    {
+                        "signal_candle_ts": int(request.signal_candle_ts),
+                        "candle_close_ts": candle_close_ts,
+                        "now_ts": bal_now_ts,
+                        "age_sec": round(post_bal_age_sec, 3),
+                        "stale_sec": self.config.stale_sec,
+                    },
+                    decision_ts=bal_now_ts,
+                )
+
+            if self.config.dynamic_equity:
+                if equity_usdt <= Decimal("0"):
+                    return _reject(
+                        "REJECTED_INSUFFICIENT_BALANCE",
+                        {
+                            "inst_id": spec.inst_id,
+                            "avail_usdt": format_decimal_plain(avail_usdt),
+                            "equity_usdt": format_decimal_plain(equity_usdt),
+                            "reason": "non_positive_live_equity",
+                        },
+                        decision_ts=bal_now_ts,
+                    )
+                sizing_equity = equity_usdt
+                equity_source = "exchange_live"
+
+            prefetched_balance = (avail_usdt, equity_usdt)
+            decision_now_ts = bal_now_ts
+
         plan, size_err, size_details = build_order_plan(
             spec=spec,
             direction=request.direction,
             entry_type=request.entry_type,
             planned_entry=planned_dec,
-            equity_usdt=self.config.equity_usdt,
+            equity_usdt=sizing_equity,
             initial_margin_pct=self.config.initial_margin_pct,
             leverage=self.config.leverage,
             tp_tiers=self.config.tp_tiers,
@@ -1094,15 +1168,40 @@ class ExecutionManager:
             dca_notional_pct=self.config.dca_notional_pct,
         )
         if size_err is not None or plan is None:
-            return _reject(size_err or "REJECTED_INVALID_SPEC", size_details, decision_ts=decision_now_ts)
+            return _reject(
+                size_err or "REJECTED_INVALID_SPEC",
+                {**(size_details or {}), "equity_source": equity_source},
+                decision_ts=decision_now_ts,
+            )
+
+        if prefetched_balance is not None:
+            avail_usdt, equity_usdt = prefetched_balance
+            required_margin = (plan.entry_notional_usdt / plan.leverage) * self.config.entry_margin_buffer_mult
+            if avail_usdt < required_margin:
+                return _reject(
+                    "REJECTED_INSUFFICIENT_BALANCE",
+                    {
+                        **size_details,
+                        "inst_id": plan.inst_id,
+                        "equity_source": equity_source,
+                        "avail_usdt": format_decimal_plain(avail_usdt),
+                        "required_margin_usdt": format_decimal_plain(required_margin),
+                        "equity_usdt": format_decimal_plain(equity_usdt),
+                    },
+                    decision_ts=decision_now_ts,
+                )
 
         decision_details = {
             **size_details,
+            "equity_source": equity_source,
             "signal_price": format_decimal_plain(planned_dec),
             "basis_ref_price": format_decimal_plain(basis_ref_dec),
             "okx_mid": format_decimal_plain(okx_mid),
             "basis_pct": format_decimal_plain(basis_pct),
         }
+        if prefetched_balance is not None:
+            decision_details["avail_usdt"] = format_decimal_plain(prefetched_balance[0])
+            decision_details["live_equity_usdt"] = format_decimal_plain(prefetched_balance[1])
 
         if self.config.mode == ExecutionMode.SHADOW:
             proposed_status = (
@@ -1151,91 +1250,6 @@ class ExecutionManager:
         assert self.store is not None and self.private_client is not None
         signal_key = request.signal_key
         mode_tag = self.config.mode.value
-
-        # Pre-entry balance & equity floor guard (before set_leverage and SUBMITTING)
-        if self.is_live or self.config.min_equity_usdt > Decimal("0"):
-            bal_resp = await self.private_client.get_balance("USDT")
-            bal_snap = extract_usdt_balance_snapshot(bal_resp)
-            bal_now_ts = int(self._clock())
-            if bal_snap is None:
-                safe_bal_msg = self._safe_error_msg(bal_resp.s_msg or bal_resp.msg)
-                intent, _ = self.store.record_intent_with_slot_check(
-                    request=request,
-                    proposed_status=IntentStatus.REJECTED_PREFLIGHT.value,
-                    reason_code="REJECTED_BALANCE_UNAVAILABLE",
-                    order_plan=None,
-                    details={
-                        **decision_details,
-                        "inst_id": plan.inst_id,
-                        "okx_code": bal_resp.s_code or bal_resp.code or "INVALID_BALANCE",
-                        "okx_msg": safe_bal_msg,
-                    },
-                    max_active_positions=self.config.max_active_positions,
-                    now_ts=bal_now_ts,
-                    pending_bar_limit=effective_bar_limit,
-                    reject_status=IntentStatus.REJECTED_PREFLIGHT.value,
-                )
-                logger.warning(
-                    f"[Execution.{mode_tag}] {intent.status} [{signal_key}] "
-                    f"reason=REJECTED_BALANCE_UNAVAILABLE inst={plan.inst_id} msg={safe_bal_msg}"
-                )
-                return intent
-
-            avail_usdt, equity_usdt = bal_snap
-            self._last_avail_usdt = avail_usdt
-            self._last_equity_usdt = equity_usdt
-            if self.config.min_equity_usdt > Decimal("0") and equity_usdt < self.config.min_equity_usdt:
-                self._equity_floor_breached = True
-                intent, _ = self.store.record_intent_with_slot_check(
-                    request=request,
-                    proposed_status=IntentStatus.REJECTED_PREFLIGHT.value,
-                    reason_code="REJECTED_EQUITY_FLOOR",
-                    order_plan=None,
-                    details={
-                        **decision_details,
-                        "inst_id": plan.inst_id,
-                        "equity_usdt": format_decimal_plain(equity_usdt),
-                        "min_equity_usdt": format_decimal_plain(self.config.min_equity_usdt),
-                        "avail_usdt": format_decimal_plain(avail_usdt),
-                    },
-                    max_active_positions=self.config.max_active_positions,
-                    now_ts=bal_now_ts,
-                    pending_bar_limit=effective_bar_limit,
-                    reject_status=IntentStatus.REJECTED_PREFLIGHT.value,
-                )
-                logger.warning(
-                    f"[Execution.{mode_tag}] {intent.status} [{signal_key}] "
-                    f"reason=REJECTED_EQUITY_FLOOR equity={format_decimal_plain(equity_usdt)} "
-                    f"min_equity={format_decimal_plain(self.config.min_equity_usdt)}"
-                )
-                return intent
-
-            self._equity_floor_breached = False
-            required_margin = (plan.entry_notional_usdt / plan.leverage) * self.config.entry_margin_buffer_mult
-            if avail_usdt < required_margin:
-                intent, _ = self.store.record_intent_with_slot_check(
-                    request=request,
-                    proposed_status=IntentStatus.REJECTED_PREFLIGHT.value,
-                    reason_code="REJECTED_INSUFFICIENT_BALANCE",
-                    order_plan=None,
-                    details={
-                        **decision_details,
-                        "inst_id": plan.inst_id,
-                        "avail_usdt": format_decimal_plain(avail_usdt),
-                        "required_margin_usdt": format_decimal_plain(required_margin),
-                        "equity_usdt": format_decimal_plain(equity_usdt),
-                    },
-                    max_active_positions=self.config.max_active_positions,
-                    now_ts=bal_now_ts,
-                    pending_bar_limit=effective_bar_limit,
-                    reject_status=IntentStatus.REJECTED_PREFLIGHT.value,
-                )
-                logger.warning(
-                    f"[Execution.{mode_tag}] {intent.status} [{signal_key}] "
-                    f"reason=REJECTED_INSUFFICIENT_BALANCE avail={format_decimal_plain(avail_usdt)} "
-                    f"required={format_decimal_plain(required_margin)}"
-                )
-                return intent
 
         pos_side = _resolve_pos_side(self._pos_mode, request.direction)
         lev_str = format_decimal_plain(plan.leverage)
@@ -1604,6 +1618,7 @@ class ExecutionManager:
             "mode": self.config.mode.value,
             "enabled": True,
             "live_armed": bool(self.config.live_armed),
+            "dynamic_equity": bool(self.config.dynamic_equity),
             "kill_switch": bool(self.config.kill_switch),
             "startup_reconciled": bool(self._startup_reconciled),
             "pos_mode": self._pos_mode,

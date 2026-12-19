@@ -41,11 +41,13 @@ def _make_testnet_config(
     kill_switch: bool = False,
     stale_sec: int = 900,
     reconcile_sec: int = 30,
+    dynamic_equity: bool = False,
 ) -> ExecutionConfig:
     cfg = {
         "EXECUTION_MODE": mode,
         "EXECUTION_DB_PATH": db_path,
         "EXECUTION_EQUITY_USDT": equity_usdt,
+        "EXECUTION_DYNAMIC_EQUITY": dynamic_equity,
         "EXECUTION_MAX_BASIS_PCT": "0.02",
         "EXECUTION_STALE_SEC": stale_sec,
         "EXECUTION_RECONCILE_SEC": reconcile_sec,

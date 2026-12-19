@@ -572,6 +572,128 @@ console.log(JSON.stringify({
 
         asyncio.run(_run())
 
+    def test_phase41_dynamic_equity_sizing_live_testnet_and_shadow(self) -> None:
+        async def _run() -> None:
+            # 1) LIVE default dynamic_equity=True: balance grows 100 -> 150 -> 200, then drops to 70
+            mgr, ex = self._build_live_manager(min_equity_usdt="50", max_active_positions="5")
+            self.assertTrue(mgr.config.dynamic_equity)
+            self.assertTrue(mgr.get_status_summary()["dynamic_equity"])
+            self.assertTrue(await mgr.reconcile_on_startup())
+
+            def _count_bal_reqs() -> int:
+                return sum(1 for r in ex.requests if "/api/v5/account/balance" in str(r.get("url", r.get("path", ""))))
+
+            # Equity = 100 -> BTC margin=15, notional=75 -> sz=0.16 (1 balance call)
+            ex.usdt_eq = "100.0"
+            ex.usdt_avail = "100.0"
+            b0 = _count_bal_reqs()
+            i100 = await mgr.on_signal_intent(
+                SignalIntentRequest("BTC", "1h", "BUY", "now", 1_700_003_600, Decimal("44642.3"))
+            )
+            self.assertEqual(_count_bal_reqs() - b0, 1)
+            assert i100 is not None and i100.status == IntentStatus.FILLED.value
+            self.assertEqual(i100.order_plan["entry_contracts"], "0.16")
+
+            # Equity = 200 -> BTC margin=30, notional=150 -> sz=0.33 (2x growth, 1 balance call)
+            ex.usdt_eq = "200.0"
+            ex.usdt_avail = "200.0"
+            b1 = _count_bal_reqs()
+            i200 = await mgr.on_signal_intent(
+                SignalIntentRequest("ETH", "1h", "BUY", "now", 1_700_003_600, Decimal("1413.70"))
+            )
+            self.assertEqual(_count_bal_reqs() - b1, 1)
+            assert i200 is not None and i200.status == IntentStatus.FILLED.value
+            # ETH at 1413.70, ctVal=0.1 -> notional=150 -> 1.06 contracts (vs 0.53 at equity=100)
+            self.assertEqual(i200.order_plan["entry_contracts"], "1.06")
+            i200_stored = mgr.store.get_intent_by_signal_key(i200.signal_key)
+            assert i200_stored is not None and i200_stored.position_state is not None
+            self.assertGreater(Decimal(i200_stored.position_state["initial_entry_notional"]), Decimal("140"))
+
+            # Equity = 70 -> XAU margin=10.5, notional=52.5 -> sz=13 (vs 19 at equity=100)
+            ex.usdt_eq = "70.0"
+            ex.usdt_avail = "70.0"
+            i70 = await mgr.on_signal_intent(
+                SignalIntentRequest("XAU", "1h", "BUY", "now", 1_700_003_600, Decimal("3795.9"))
+            )
+            assert i70 is not None and i70.status == IntentStatus.FILLED.value
+            self.assertEqual(i70.order_plan["entry_contracts"], "13")
+
+            # Equity = 200 but avail = 20 < required dynamic margin (~31.5) -> REJECTED_INSUFFICIENT_BALANCE
+            ex.usdt_eq = "200.0"
+            ex.usdt_avail = "20.0"
+            pre_orders = len(ex.orders)
+            i_ins = await mgr.on_signal_intent(
+                SignalIntentRequest("XAG", "1h", "BUY", "now", 1_700_003_600, Decimal("46.32"))
+            )
+            assert i_ins is not None
+            self.assertEqual(i_ins.reason_code, "REJECTED_INSUFFICIENT_BALANCE")
+            self.assertEqual(len(ex.orders), pre_orders)
+            decisions = mgr.store.list_decisions(i200.signal_key)
+            self.assertTrue(any((d.details or {}).get("equity_source") == "exchange_live" for d in decisions))
+            await mgr.close()
+
+            # 2) TESTNET default dynamic_equity=True uses live Demo equity (400 -> ETH sz=2.12)
+            demo_creds = OKXCredentials.from_env(
+                ExecutionMode.TESTNET,
+                env={
+                    "OKX_DEMO_API_KEY": "demo-k",
+                    "OKX_DEMO_API_SECRET": "demo-s",
+                    "OKX_DEMO_API_PASSPHRASE": "demo-p",
+                },
+            )
+            assert demo_creds is not None
+            t_ex = FakeOKXDemoExchange(creds=demo_creds, pos_mode="net_mode")
+            t_ex.usdt_avail = "400.0"
+            t_pub, _ = _make_offline_okx_client(self.clock)
+            t_priv = OKXPrivateClient(demo_creds, simulated=True, requester=t_ex, clock=self.clock)
+            t_cfg = ExecutionConfig.from_config_and_env(
+                {"EXECUTION_MODE": "TESTNET", "EXECUTION_DB_PATH": str(Path(self._tmp.name) / "tn_dyn.db"), "EXECUTION_EQUITY_USDT": "100.0"},
+                env={},
+            )
+            self.assertTrue(t_cfg.dynamic_equity)
+            t_mgr = ExecutionManager(t_cfg, okx_client=t_pub, private_client=t_priv, clock=self.clock)
+            self.assertTrue(await t_mgr.reconcile_on_startup())
+            t_eth = await t_mgr.on_signal_intent(
+                SignalIntentRequest("ETH", "1h", "BUY", "now", 1_700_003_600, Decimal("1413.70"))
+            )
+            assert t_eth is not None and t_eth.status == IntentStatus.FILLED.value
+            self.assertEqual(t_eth.order_plan["entry_contracts"], "2.12")
+            await t_mgr.close()
+
+            # 3) TESTNET with EXECUTION_DYNAMIC_EQUITY=false keeps fixed EXECUTION_EQUITY_USDT=100
+            t_ex2 = FakeOKXDemoExchange(creds=demo_creds, pos_mode="net_mode")
+            t_ex2.usdt_avail = "400.0"
+            t_priv2 = OKXPrivateClient(demo_creds, simulated=True, requester=t_ex2, clock=self.clock)
+            t_cfg_fix = ExecutionConfig.from_config_and_env(
+                {"EXECUTION_MODE": "TESTNET", "EXECUTION_DB_PATH": str(Path(self._tmp.name) / "tn_fix.db"), "EXECUTION_EQUITY_USDT": "100.0"},
+                env={"EXECUTION_DYNAMIC_EQUITY": "false"},
+            )
+            t_mgr_fix = ExecutionManager(t_cfg_fix, okx_client=t_pub, private_client=t_priv2, clock=self.clock)
+            self.assertTrue(await t_mgr_fix.reconcile_on_startup())
+            t_eth_fix = await t_mgr_fix.on_signal_intent(
+                SignalIntentRequest("ETH", "1h", "BUY", "now", 1_700_003_600, Decimal("1413.70"))
+            )
+            assert t_eth_fix is not None and t_eth_fix.status == IntentStatus.FILLED.value
+            self.assertEqual(t_eth_fix.order_plan["entry_contracts"], "0.53")
+            await t_mgr_fix.close()
+
+            # 4) SHADOW keeps config_fixed equity even when dynamic_equity=True
+            s_cfg = ExecutionConfig.from_config_and_env(
+                {"EXECUTION_MODE": "SHADOW", "EXECUTION_DB_PATH": str(Path(self._tmp.name) / "sh_dyn.db"), "EXECUTION_EQUITY_USDT": "100.0"},
+                env={"EXECUTION_DYNAMIC_EQUITY": "true"},
+            )
+            s_mgr = ExecutionManager(s_cfg, okx_client=t_pub, clock=self.clock)
+            s_eth = await s_mgr.on_signal_intent(
+                SignalIntentRequest("ETH", "1h", "BUY", "now", 1_700_003_600, Decimal("1413.70"))
+            )
+            assert s_eth is not None and s_eth.status == IntentStatus.SHADOW_APPROVED.value
+            self.assertEqual(s_eth.order_plan["entry_contracts"], "0.53")
+            s_dec = s_mgr.store.list_decisions(s_eth.signal_key)
+            self.assertTrue(any((d.details or {}).get("equity_source") == "config_fixed" for d in s_dec))
+            await s_mgr.close()
+
+        asyncio.run(_run())
+
 
 if __name__ == "__main__":
     unittest.main()

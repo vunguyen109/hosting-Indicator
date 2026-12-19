@@ -6078,15 +6078,16 @@ class TestRound14AuditFixes(unittest.TestCase):
 
         for tf, expiry_bars, step_sec in (("1h", 72, 3600), ("4h", 18, 14400)):
             with tempfile.TemporaryDirectory() as tmp_dir:
-                tracker = SignalOutcomeTracker(db_path=os.path.join(tmp_dir, f"r14_m3_{tf}.db"))
                 t0 = 1700006400
                 adv = TradeAdvice(
                     action="BUY", confidence="Cao", confidence_score=4, entry_type="now",
                     entry_price=100.0, take_profit_1=101.0,
                 )
                 # Track A: TP1 hit at candle.open=101.2 on bar 72/18; Track B: TP1 hit intrabar (open=100.8, high=101.2)
+                # Use isolated trackers so both start from identical compounding equity=100.0
                 results = []
                 for asset_tag, exp_open in (("OPEN_TP", 101.2), ("INTRA_TP", 100.8)):
+                    tracker = SignalOutcomeTracker(db_path=os.path.join(tmp_dir, f"r14_m3_{tf}_{asset_tag}.db"))
                     tracker.maybe_create_track(asset_tag, tf, adv, candle_ts=t0)
                     tracker.process_closed_candle(asset_tag, tf, Candle(ts=t0 + step_sec, open=100, high=100.5, low=99.5, close=100.2))
                     for b in range(1, expiry_bars):
@@ -10293,7 +10294,14 @@ class TestX5DCAEngineIntegration(unittest.TestCase):
                 self.assertEqual(res.status, TrackStatus.OPEN.value)
                 self.assertEqual(res.dca_count, 0)
 
-            self.assertAlmostEqual(tracker.free_cash, 100.0 - 5 * 15.0375, places=6)
+            expected_free_cash = 100.0
+            expected_eq = 100.0
+            for _ in range(5):
+                m_i = expected_eq * 0.15
+                fee_i = m_i * 5.0 * 0.0005
+                expected_free_cash -= (m_i + fee_i)
+                expected_eq -= fee_i
+            self.assertAlmostEqual(tracker.free_cash, expected_free_cash, places=6)
 
             # 6th asset blocked at eligibility gate [R2] (0 DB rows added); defense-in-depth rejects seeded track without emitting ORDER_EXPIRED [R4]
             adv6 = TradeAdvice(action="BUY", confidence="Cao", confidence_score=4, entry_type="now", entry_price=100.0, take_profit_1=101.0)
@@ -10319,8 +10327,8 @@ class TestX5DCAEngineIntegration(unittest.TestCase):
             self.assertIn("REJECTED_CONCURRENT_SAME_ASSET", r_dup.result_note)
             self.assertEqual(tracker2.consume_lifecycle_events(), [])
 
-            # Insufficient free_cash blocked at gate [R2]; seeded track rejected at fill without ORDER_EXPIRED [R4]
-            tracker2.free_cash = 5.0
+            # Insufficient free_cash blocked at gate [R2] under compounding (1 open pos margin=15 + free_cash=2 -> eq=17, req_cash≈2.556 > 2.0)
+            tracker2.free_cash = 2.0
             self.assertIsNone(tracker2.maybe_create_track("ETH", "1h", adv_btc, candle_ts=1000))
             _seed_legacy_pending_track(tracker2, "ETH", "1h", adv_btc, candle_ts=1000)
             r_cash = tracker2.process_closed_candle("ETH", "1h", Candle(ts=4600, open=100.0, high=100.5, low=99.5, close=100.0))
@@ -10331,6 +10339,64 @@ class TestX5DCAEngineIntegration(unittest.TestCase):
             m = tracker2.get_metrics()
             self.assertEqual(m["closed_count"], 0)
             self.assertEqual(m["pending_expired_count"], 2)
+
+    def test_r6_paper_compounding_sizing_growth_drawdown_upl_and_zero_lookahead(self):
+        """[R3] Paper X5-DCA uses compounding total_equity (zero-lookahead) across eligibility and entry fill."""
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            # 1) Growth: equity = 150 -> margin = 22.5, notional = 112.5, DCA = 28.125
+            t_up = SignalOutcomeTracker(db_path=os.path.join(tmp_dir, "up.db"))
+            t_up.free_cash = 150.0
+            adv = TradeAdvice(action="BUY", confidence="Cao", confidence_score=4, entry_type="now", entry_price=100.0, take_profit_1=101.0)
+            t_up.maybe_create_track("BTC", "1h", adv, candle_ts=1000)
+            # Zero-lookahead: candle opens at 100, closes at 130 -> sizing MUST stay based on equity=150 (22.5)
+            r_up = t_up.process_closed_candle("BTC", "1h", Candle(ts=4600, open=100.0, high=131.0, low=99.0, close=130.0))
+            self.assertEqual(r_up.status, TrackStatus.OPEN.value)
+            self.assertAlmostEqual(r_up.initial_margin, 22.5, places=6)
+            self.assertAlmostEqual(r_up.initial_notional, 112.5, places=6)
+            # Trigger DCA1 on bar 2 -> DCA notional MUST be 25% of 112.5 = 28.125 (margin=5.625)
+            r_dca = t_up.process_closed_candle("BTC", "1h", Candle(ts=8200, open=90.0, high=90.0, low=80.0, close=80.5))
+            self.assertEqual(r_dca.dca_count, 1)
+            self.assertAlmostEqual(r_dca.total_dca_margin_added, 28.125 / 5.0, places=5)
+
+            # 2) Drawdown: equity = 70 -> margin = 10.5
+            t_dn = SignalOutcomeTracker(db_path=os.path.join(tmp_dir, "dn.db"))
+            t_dn.free_cash = 70.0
+            t_dn.maybe_create_track("ETH", "1h", adv, candle_ts=1000)
+            r_dn = t_dn.process_closed_candle("ETH", "1h", Candle(ts=4600, open=100.0, high=101.0, low=99.0, close=100.0))
+            self.assertAlmostEqual(r_dn.initial_margin, 10.5, places=6)
+
+            # 3) Open position with positive uPL + zero-lookahead on next entry
+            t_upl = SignalOutcomeTracker(db_path=os.path.join(tmp_dir, "upl.db"))
+            t_upl.maybe_create_track("BTC", "1h", adv, candle_ts=1000)
+            r_btc = t_upl.process_closed_candle("BTC", "1h", Candle(ts=4600, open=100.0, high=101.0, low=99.0, close=100.0))
+            # Move BTC mark to 110 via bar 2 -> qty=0.75, uPL = +7.5 (but TP3 hit closes? Use SELL? No, 100->100.5 keeps open!)
+            # Actually TP1 is +1% = 101.0, so use 100.8 (+0.8% -> uPL = +0.6, still OPEN)
+            t_upl.process_closed_candle("BTC", "1h", Candle(ts=8200, open=100.2, high=100.9, low=100.0, close=100.8))
+            expected_eq_upl = t_upl.free_cash + r_btc.margin_balance + r_btc.qty * (100.8 - 100.0)
+            self.assertAlmostEqual(t_upl._compute_current_paper_equity(), expected_eq_upl, places=6)
+            self.assertAlmostEqual(t_upl._compute_entry_margin(), expected_eq_upl * 0.15, places=6)
+            t_upl.maybe_create_track("ETH", "1h", adv, candle_ts=8200)
+            # Entry bar for ETH closes at 140 (must NOT leak into equity calc for ETH entry sizing)
+            r_eth = t_upl.process_closed_candle("ETH", "1h", Candle(ts=11800, open=100.0, high=145.0, low=99.5, close=140.0))
+            self.assertAlmostEqual(r_eth.initial_margin, expected_eq_upl * 0.15, places=6)
+
+            # 4) Non-positive equity rejected safely
+            t_zero = SignalOutcomeTracker(db_path=os.path.join(tmp_dir, "zero.db"))
+            t_zero.free_cash = 0.0
+            self.assertIsNone(t_zero.maybe_create_track("BTC", "1h", adv, candle_ts=1000))
+            _seed_legacy_pending_track(t_zero, "BTC", "1h", adv, candle_ts=1000)
+            r_zero = t_zero.process_closed_candle("BTC", "1h", Candle(ts=4600, open=100.0, high=101.0, low=99.0, close=100.0))
+            self.assertEqual(r_zero.status, TrackStatus.EXPIRED.value)
+            self.assertIn("REJECTED_INSUFFICIENT_FUNDS", r_zero.result_note)
+
+            # 5) X5DCA_COMPOUNDING_ENABLED=False reverts to fixed baseline 15.0
+            cfg_fixed = dict(CONFIG)
+            cfg_fixed["X5DCA_COMPOUNDING_ENABLED"] = False
+            t_fix = SignalOutcomeTracker(db_path=os.path.join(tmp_dir, "fix.db"), config=cfg_fixed)
+            t_fix.free_cash = 200.0
+            t_fix.maybe_create_track("BTC", "1h", adv, candle_ts=1000)
+            r_fix = t_fix.process_closed_candle("BTC", "1h", Candle(ts=4600, open=100.0, high=101.0, low=99.0, close=100.0))
+            self.assertAlmostEqual(r_fix.initial_margin, 15.0, places=6)
 
     def test_r6_3_dca_trigger_slippage_max_one_per_candle_hysteresis_and_funds_check(self):
         """[R3] DCA trigger -80% margin, +0.02% slippage, max 1/bar, hysteresis lock/reset, and insufficient cash rejection."""
@@ -10708,15 +10774,23 @@ class TestX5DCAEngineIntegration(unittest.TestCase):
             tracker.maybe_create_track("XAU", "1h", make_advice("BUY", "Cao", entry_price=100.0), candle_ts=1000)
             tracker.process_closed_candle("BTC", "1h", Candle(ts=4600, open=100.0, high=100.2, low=99.8, close=100.0))
             tracker.process_closed_candle("XAU", "1h", Candle(ts=4600, open=100.0, high=100.2, low=99.8, close=100.0))
-            # BTC closes at 90 (-7.5 unrealized PnL), free_cash = 69.925, locked = 30.0 -> total_equity = 92.425
+            # Compounding expectations: BTC margin=15.0, XAU margin=(100-0.0375)*0.15=14.994375
+            m1 = 15.0
+            fee1 = m1 * 5.0 * 0.0005
+            m2 = (100.0 - fee1) * 0.15
+            fee2 = m2 * 5.0 * 0.0005
+            expected_locked = m1 + m2
+            expected_eq_100 = 100.0 - (fee1 + fee2)
+            # BTC closes at 90 (-7.5 unrealized PnL)
+            expected_eq_90 = expected_eq_100 - (m1 * 5.0 / 100.0) * 10.0
             tracker.process_closed_candle("BTC", "1h", Candle(ts=8200, open=100.0, high=100.2, low=89.5, close=90.0))
 
             s_default = tracker.get_summary()
-            self.assertAlmostEqual(s_default["total_equity"], 92.425, places=4)
-            # Filter by BTC must keep portfolio-wide wallet equity 92.425 and locked_margin 30.0
+            self.assertAlmostEqual(s_default["total_equity"], expected_eq_90, places=4)
+            # Filter by BTC must keep portfolio-wide wallet equity and locked_margin
             m_btc = tracker.get_metrics(asset="BTC")
-            self.assertAlmostEqual(m_btc["locked_margin"], 30.0, places=4)
-            self.assertAlmostEqual(m_btc["total_equity"], 92.425, places=4)
+            self.assertAlmostEqual(m_btc["locked_margin"], expected_locked, places=4)
+            self.assertAlmostEqual(m_btc["total_equity"], expected_eq_90, places=4)
 
             # Live mark price cache invalidation when BTC moves to 95
             tracker.process_closed_candle("BTC", "1h", Candle(ts=11800, open=90.0, high=95.5, low=90.0, close=95.0))
@@ -10737,8 +10811,8 @@ class TestX5DCAEngineIntegration(unittest.TestCase):
                 return json.loads(snap_resp.text), json.loads(perf_resp.text)
 
             snap_data, perf_data = asyncio.run(_check_eps())
-            self.assertAlmostEqual(snap_data["tracker_summary"]["total_equity"], 99.925, places=4)
-            self.assertAlmostEqual(perf_data["metrics"]["total_equity"], 99.925, places=4)
+            self.assertAlmostEqual(snap_data["tracker_summary"]["total_equity"], expected_eq_100, places=4)
+            self.assertAlmostEqual(perf_data["metrics"]["total_equity"], expected_eq_100, places=4)
 
             # Open track hitting TP1 contributes realized ledger PnL to net_pnl_usdt
             t_open = SignalOutcomeTracker(db_path=os.path.join(tmp_dir, "open_pnl.db"))
@@ -10920,7 +10994,7 @@ class TestX5DCAEngineIntegration(unittest.TestCase):
                 return st1h, round(tr_m1.free_cash, 8)
 
             self.assertEqual(_run_shared_close("live"), _run_shared_close("replay"))
-            self.assertEqual(_run_shared_close("live"), (TrackStatus.OPEN.value, 85.97853625))
+            self.assertEqual(_run_shared_close("live"), (TrackStatus.OPEN.value, 85.8257498))
 
             # Major 1 Scenario B: Unsynced XAU tail bar at T runs chronologically BEFORE synced BTC close at T+3600
             def _run_unsynced_vs_sync():
@@ -10954,7 +11028,7 @@ class TestX5DCAEngineIntegration(unittest.TestCase):
                     st_xau = cc.execute("SELECT status FROM signal_tracks WHERE asset='XAU'").fetchone()[0]
                 return st_xau, round(tr_us.free_cash, 8)
 
-            self.assertEqual(_run_unsynced_vs_sync(), (TrackStatus.EXPIRED.value, 40.86603625))
+            self.assertEqual(_run_unsynced_vs_sync(), (TrackStatus.EXPIRED.value, 40.89833897))
 
             # Major 2: Older buffer mark (ts=4600 @ 100) NEVER overwrites newer tracker mark (ts=8200 @ 90)
             tr_mk = SignalOutcomeTracker(db_path=os.path.join(tmp_dir, "mk_prio.db"))
@@ -11075,7 +11149,7 @@ class TestX5DCAEngineIntegration(unittest.TestCase):
             res_live_b = _run_case("live", True)
             res_rep_a = _run_case("replay", False)
             res_rep_b = _run_case("replay", True)
-            self.assertEqual(res_live_a, (TrackStatus.OPEN.value, TrackStatus.CLOSED_TP3.value, 25.82853625))
+            self.assertEqual(res_live_a, (TrackStatus.OPEN.value, TrackStatus.CLOSED_TP3.value, 25.75465439))
             self.assertEqual(res_live_b, res_live_a)
             self.assertEqual(res_rep_a, res_live_a)
             self.assertEqual(res_rep_b, res_live_a)
@@ -13448,15 +13522,17 @@ class TestPortfolioConflictAndSlotPrecheck(unittest.TestCase):
             self.assertIsNone(tr.maybe_create_track("BRENT", "1h", adv, candle_ts=4600))
             self.assertEqual(tr._stream_create_status[("BRENT", "1h")], "skipped")
 
-            # Reserved free_cash check: free_cash=29.0 with 1 PENDING_ENTRY (needs 15.0375) leaves 13.9625 < 15.0375
+            # Reserved free_cash check under compounding: open BTC (margin=15.0), set free_cash=4.0 (eq=19.0 -> req_cash≈2.857)
             tr2 = SignalOutcomeTracker(db_path=os.path.join(tmp_dir, "r2_cash.db"))
-            tr2.free_cash = 29.0
             self.assertIsNotNone(tr2.maybe_create_track("BTC", "1h", adv, candle_ts=1000))
-            self.assertIsNone(tr2.maybe_create_track("ETH", "1h", adv, candle_ts=1000))
+            tr2.process_closed_candle("BTC", "1h", Candle(ts=4600, open=100.0, high=100.2, low=99.8, close=100.0))
+            tr2.free_cash = 4.0
+            self.assertIsNotNone(tr2.maybe_create_track("ETH", "1h", adv, candle_ts=4600))
+            self.assertIsNone(tr2.maybe_create_track("XAU", "1h", adv, candle_ts=4600))
 
-            # Once free_cash covers 2 reserved entries (35.0 - 15.0375 = 19.9625 >= 15.0375), creation succeeds
-            tr2.free_cash = 35.0
-            self.assertIsNotNone(tr2.maybe_create_track("ETH", "1h", adv, candle_ts=1000))
+            # Once free_cash covers 2 reserved entries (eq=21.0 -> req_cash≈3.158, 6.0 - 3.158 = 2.842... use 7.0 -> eq=22.0, req≈3.308, 2*req≈6.617 <= 7.0)
+            tr2.free_cash = 7.0
+            self.assertIsNotNone(tr2.maybe_create_track("XAU", "1h", adv, candle_ts=4600))
 
     def test_r3_prioritizes_4h_over_1h_at_shared_close_live_and_replay(self):
         """[R3] Shared 4h+1h close runs 4h before 1h in live & replay while preserving TIMEFRAME_ORDER semantics."""

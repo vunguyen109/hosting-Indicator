@@ -381,6 +381,7 @@ CONFIG = {
     "ENABLE_X5_DCA":                 True,
     "ENABLE_TP1_BREAKEVEN_SL":       True,
     "X5DCA_INITIAL_EQUITY":          100.0,
+    "X5DCA_COMPOUNDING_ENABLED":     str(os.environ.get("X5DCA_COMPOUNDING_ENABLED", "true")).strip().lower() not in ("0", "false", "no", "off"),
     "X5DCA_LEVERAGE":                5.0,
     "X5DCA_INITIAL_MARGIN_PCT":      0.15,
     "X5DCA_MAX_ACTIVE_POSITIONS":    5,
@@ -466,6 +467,7 @@ CONFIG = {
     "EXECUTION_LIVE_ARMED":           os.environ.get("EXECUTION_LIVE_ARMED", "false"),
     "EXECUTION_DB_PATH":              os.environ.get("EXECUTION_DB_PATH", ""),
     "EXECUTION_EQUITY_USDT":          os.environ.get("EXECUTION_EQUITY_USDT", "100.0"),
+    "EXECUTION_DYNAMIC_EQUITY":       os.environ.get("EXECUTION_DYNAMIC_EQUITY", "true"),
     "EXECUTION_MIN_EQUITY_USDT":      os.environ.get("EXECUTION_MIN_EQUITY_USDT", "0"),
     "EXECUTION_MAX_ACTIVE_POSITIONS": os.environ.get("EXECUTION_MAX_ACTIVE_POSITIONS", ""),
     "EXECUTION_MAX_DCA_PER_POSITION": os.environ.get("EXECUTION_MAX_DCA_PER_POSITION", "2"),
@@ -3369,6 +3371,52 @@ class SignalOutcomeTracker:
         TrackStatus.PARTIAL_TP2.value,
     )
 
+    def _compute_current_paper_equity(self, mark_prices_override: Optional[Mapping[str, float]] = None) -> float:
+        """Compute current Paper total equity = free_cash + locked_margin + unrealized_pnl across open tracks."""
+        marks = self._latest_mark_prices if mark_prices_override is None else mark_prices_override
+        total_eq = float(self.free_cash)
+        open_statuses = (
+            TrackStatus.OPEN.value,
+            TrackStatus.PARTIAL_TP1.value,
+            TrackStatus.PARTIAL_TP2.value,
+        )
+        for tr in self._active_tracks.values():
+            if tr.status not in open_statuses:
+                continue
+            m_bal = float(tr.margin_balance or 0.0)
+            q_val = float(tr.qty or 0.0)
+            avg_e = float(tr.avg_entry or tr.actual_entry or 0.0)
+            total_eq += m_bal
+            if q_val > 0.0 and avg_e > 0.0:
+                raw_mp = marks.get(str(tr.asset).upper(), avg_e)
+                try:
+                    mp = float(raw_mp)
+                    if not math.isfinite(mp) or mp <= 0.0:
+                        mp = avg_e
+                except (TypeError, ValueError):
+                    mp = avg_e
+                if tr.direction == "BUY":
+                    total_eq += q_val * (mp - avg_e)
+                else:
+                    total_eq += q_val * (avg_e - mp)
+        if not math.isfinite(total_eq) or total_eq <= 0.0:
+            return 0.0
+        return total_eq
+
+    def _compute_entry_margin(self, mark_prices_override: Optional[Mapping[str, float]] = None) -> float:
+        """SSOT Paper entry margin: compounding (equity * INITIAL_MARGIN_PCT) or fixed baseline."""
+        margin_pct = float(self._sim_cfg.INITIAL_MARGIN_PCT)
+        if margin_pct <= 0.0:
+            return 0.0
+        if bool(self.config.get("X5DCA_COMPOUNDING_ENABLED", True)):
+            eq = self._compute_current_paper_equity(mark_prices_override=mark_prices_override)
+            margin = eq * margin_pct
+        else:
+            margin = float(self._sim_cfg.INITIAL_EQUITY) * margin_pct
+        if not math.isfinite(margin) or margin <= 0.0:
+            return 0.0
+        return margin
+
     def _check_portfolio_eligibility(self, asset: str, timeframe: str, direction: str) -> Optional[str]:
         """Single Source of Truth portfolio pre-check mirroring X5DCASimulator.open_position()."""
         for other in self._active_tracks.values():
@@ -3383,8 +3431,10 @@ class SignalOutcomeTracker:
         if reserved_slots >= int(self._sim_cfg.MAX_ACTIVE_POSITIONS):
             return "REJECTED_SLOT_LIMIT"
 
-        fixed_margin = float(self._sim_cfg.INITIAL_EQUITY) * float(self._sim_cfg.INITIAL_MARGIN_PCT)
-        req_cash = fixed_margin + fixed_margin * float(self._sim_cfg.LEVERAGE) * float(self._sim_cfg.TAKER_FEE)
+        entry_margin = self._compute_entry_margin()
+        if entry_margin <= 0.0:
+            return "REJECTED_INSUFFICIENT_FUNDS"
+        req_cash = entry_margin + entry_margin * float(self._sim_cfg.LEVERAGE) * float(self._sim_cfg.TAKER_FEE)
         pending_cnt = sum(
             1 for tr in self._active_tracks.values() if tr.status == TrackStatus.PENDING_ENTRY.value
         )
@@ -3935,6 +3985,8 @@ class SignalOutcomeTracker:
             self._stream_write_failed[(asset, timeframe)] = True
             return None
 
+        # Snapshot pre-bar marks BEFORE updating with candle.close so entry sizing stays zero-lookahead
+        pre_bar_marks = dict(self._latest_mark_prices)
         if int(candle.ts) >= self._latest_mark_ts.get(asset, -1):
             prev_mark = self._latest_mark_prices.get(asset)
             new_mark = float(candle.close)
@@ -4043,7 +4095,17 @@ class SignalOutcomeTracker:
                     ):
                         sim.positions[other_tr.track_id] = self._track_to_x5_position(other_tr)
 
-                fixed_margin = float(self._sim_cfg.INITIAL_EQUITY) * float(self._sim_cfg.INITIAL_MARGIN_PCT)
+                entry_marks = dict(pre_bar_marks)
+                entry_marks[str(asset).upper()] = float(actual_entry)
+                entry_margin = self._compute_entry_margin(mark_prices_override=entry_marks)
+                if entry_margin <= 0.0:
+                    track.actual_entry = None
+                    track.status = TrackStatus.EXPIRED.value
+                    track.closed_at_ts = int(candle.ts)
+                    track.result_note = "Từ chối mở vị thế khi khớp Entry (REJECTED_INSUFFICIENT_FUNDS)."
+                    self._last_lifecycle_events = []
+                    return _commit_or_rollback(finish=True, persist_free_cash=False)
+
                 pos = sim.open_position(
                     pos_id=track.track_id,
                     asset=track.asset,
@@ -4052,7 +4114,7 @@ class SignalOutcomeTracker:
                     planned_entry=float(track.planned_entry),
                     actual_entry=float(actual_entry),
                     entry_ts=int(candle.ts),
-                    fixed_margin=fixed_margin,
+                    fixed_margin=entry_margin,
                 )
                 if pos is None:
                     reason_code = sim.audit_logs[-1] if sim.audit_logs else "REJECTED_SLOT_OR_FUNDS"
