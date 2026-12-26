@@ -8813,14 +8813,18 @@ HTML_DASHBOARD = r"""<!DOCTYPE html>
           es && es.enabled && (String(es.mode || '').toUpperCase() === 'TESTNET' || (String(es.mode || '').toUpperCase() === 'LIVE' && es.live_armed))
         );
         if (isLiveExecMode) {
+          applyPerformanceViewMode(true, String(es.mode || 'LIVE').toUpperCase(), Array.isArray(es.halted_assets) ? es.halted_assets : []);
           renderAccountWalletSummary({
             total_equity: es.last_equity_usdt != null ? Number(es.last_equity_usdt) : null,
             free_cash: es.last_avail_usdt != null ? Number(es.last_avail_usdt) : null,
             locked_margin: es.in_use_margin_usdt != null ? Number(es.in_use_margin_usdt) : 0,
             unrealized_pnl: es.unrealized_pnl_usdt != null ? Number(es.unrealized_pnl_usdt) : 0,
           }, true);
-        } else if (data.tracker_summary) {
-          renderAccountWalletSummary(data.tracker_summary, false);
+        } else {
+          applyPerformanceViewMode(false, 'PAPER', []);
+          if (data.tracker_summary) {
+            renderAccountWalletSummary(data.tracker_summary, false);
+          }
         }
         if (es) {
           renderExecutionSummary(es);
@@ -8848,59 +8852,63 @@ HTML_DASHBOARD = r"""<!DOCTYPE html>
               'BRENT': 'Dầu Brent',
               'OIL': 'Dầu thô',
             };
-            const assetLabel = ASSET_LABELS[s.asset] || s.asset;
-            const tfLabel = s.timeframe.includes('15') ? '15 phút' : (s.timeframe.includes('4') ? '4 giờ' : '1 giờ');
-            const priceStr = '$' + Number(s.price).toFixed(2);
+            const assetLabel = escapeHtml(ASSET_LABELS[s.asset] || s.asset || '');
+            const rawTf = String(s.timeframe || '');
+            const tfLabel = rawTf.includes('15') ? '15 phút' : (rawTf.includes('4') ? '4 giờ' : '1 giờ');
+            const priceNum = Number(s.price);
+            const priceStr = Number.isFinite(priceNum) ? ('$' + priceNum.toFixed(2)) : '--';
+            const sigTypeStr = String(s.signal_type || '');
+            const msgSafe = escapeHtml(s.message || sigTypeStr);
 
-            if (s.signal_type.includes('BB_BREAKOUT_DOWN')) {
+            if (sigTypeStr.includes('BB_BREAKOUT_DOWN')) {
               icon = '🔻';
               story = `<strong>${assetLabel} (${tfLabel})</strong> vừa giảm mạnh xuyên qua vùng đáy biên quen thuộc, rớt về <strong>${priceStr}</strong>. Cần chú ý nhịp hồi phục kỹ thuật hoặc nguy cơ giảm sâu tiếp.`;
               confHtml = '<span class="conf-tag conf-mid">🟡 ĐỘ TIN CẬY: VỪA</span>';
-            } else if (s.signal_type.includes('BB_BREAKOUT_UP')) {
+            } else if (sigTypeStr.includes('BB_BREAKOUT_UP')) {
               icon = '⚠️';
               story = `<strong>${assetLabel} (${tfLabel})</strong> vừa bứt phá vượt qua đỉnh dải biên dao động tại mức <strong>${priceStr}</strong>. Động lực tăng mạnh nhưng rủi ro chốt lời đang tăng dần.`;
               confHtml = '<span class="conf-tag conf-mid">🟡 ĐỘ TIN CẬY: VỪA</span>';
-            } else if (s.signal_type.includes('EMA_CROSS') && s.signal_type.includes('UP')) {
+            } else if (sigTypeStr.includes('EMA_CROSS') && sigTypeStr.includes('UP')) {
               icon = '🚀';
               story = `<strong>${assetLabel} (${tfLabel})</strong> vừa xác nhận mở ra chu kỳ TĂNG mới khi đường giá ngắn hạn vượt qua đường dài hạn tại mức <strong>${priceStr}</strong>.`;
               confHtml = '<span class="conf-tag conf-high">🟢 ĐỘ TIN CẬY: CAO</span>';
-            } else if (s.signal_type.includes('EMA_CROSS')) {
+            } else if (sigTypeStr.includes('EMA_CROSS')) {
               icon = '📉';
               story = `<strong>${assetLabel} (${tfLabel})</strong> vừa xác nhận tín hiệu trượt dốc GIẢM khi xu hướng ngắn hạn cắt xuống đường dài hạn tại mức <strong>${priceStr}</strong>.`;
               confHtml = '<span class="conf-tag conf-high">🟢 ĐỘ TIN CẬY: CAO</span>';
-            } else if (s.signal_type.includes('OVERBOUGHT')) {
+            } else if (sigTypeStr.includes('OVERBOUGHT')) {
               icon = '🔥';
               story = `<strong>${assetLabel} (${tfLabel})</strong> đang tăng quá nóng ở mức <strong>${priceStr}</strong>. Lực mua bắt đầu đuối sức, cẩn trọng nhịp đảo chiều giảm.`;
               confHtml = '<span class="conf-tag conf-high">🟢 ĐỘ TIN CẬY: CAO</span>';
-            } else if (s.signal_type.includes('OVERSOLD')) {
+            } else if (sigTypeStr.includes('OVERSOLD')) {
               icon = '❄️';
               story = `<strong>${assetLabel} (${tfLabel})</strong> rơi vào vùng bán tháo quá mức tại giá <strong>${priceStr}</strong>. Áp lực xả hàng đang suy yếu, mở ra cơ hội phục hồi.`;
               confHtml = '<span class="conf-tag conf-high">🟢 ĐỘ TIN CẬY: CAO</span>';
-            } else if (s.signal_type.includes('SPIKE')) {
+            } else if (sigTypeStr.includes('SPIKE')) {
               icon = '⚡';
               story = `<strong>${assetLabel} (${tfLabel})</strong> ghi nhận biên độ biến động giật mạnh bất thường tại giá <strong>${priceStr}</strong>. Thị trường đang nhiều bão tố, nên thận trọng.`;
               confHtml = '<span class="conf-tag conf-alert">⚡ CẢNH BÁO RỦI RO</span>';
-            } else if (s.signal_type === 'DCA_FILLED') {
+            } else if (sigTypeStr === 'DCA_FILLED') {
               icon = '🔄';
               story = `<strong>${assetLabel} (${tfLabel})</strong> vừa khớp lệnh nhồi <strong>DCA X5</strong> tại mức <strong>${priceStr}</strong>.`;
               confHtml = '<span class="conf-tag conf-mid">🔄 VỊ THẾ X5-DCA</span>';
-            } else if (s.signal_type === 'BREAKEVEN_SL_ACTIVATED') {
+            } else if (sigTypeStr === 'BREAKEVEN_SL_ACTIVATED') {
               icon = '🛡️';
               story = `<strong>${assetLabel} (${tfLabel})</strong> đã chạm <strong>TP1</strong> và bật <strong>SL Hòa vốn</strong> tại <strong>${priceStr}</strong>.`;
               confHtml = '<span class="conf-tag conf-high">🛡️ BẢO TOÀN VỐN</span>';
-            } else if (s.signal_type === 'LIQUIDATED') {
+            } else if (sigTypeStr === 'LIQUIDATED') {
               icon = '💥';
               story = `<strong>${assetLabel} (${tfLabel})</strong> đã chạm ngưỡng <strong>Thanh lý (Liquidated)</strong> tại <strong>${priceStr}</strong>.`;
               confHtml = '<span class="conf-tag conf-alert">💥 THANH LÝ VỊ THẾ</span>';
-            } else if (s.signal_type === 'ORDER_EXPIRED') {
+            } else if (sigTypeStr === 'ORDER_EXPIRED') {
               icon = '⌛';
               story = `<strong>${assetLabel} (${tfLabel})</strong> hết hạn lệnh chờ quanh <strong>${priceStr}</strong>.`;
               confHtml = '<span class="conf-tag conf-mid">⌛ HẾT HẠN LỆNH CHỜ</span>';
-            } else if (s.signal_type === 'ADVICE_BUY' || s.signal_type === 'ADVICE_SELL') {
+            } else if (sigTypeStr === 'ADVICE_BUY' || sigTypeStr === 'ADVICE_SELL') {
               icon = '🎯';
               const msgStr = String(s.message || '');
               const confNorm = String(s.confidence || '').trim().toLowerCase();
-              const actLabel = s.signal_type === 'ADVICE_BUY' ? 'BUY' : 'SELL';
+              const actLabel = sigTypeStr === 'ADVICE_BUY' ? 'BUY' : 'SELL';
               story = `<strong>${assetLabel} (${tfLabel})</strong> phát sinh khuyến nghị mới <strong>${actLabel}</strong> quanh <strong>${priceStr}</strong>.`;
               if (confNorm === 'cao' || msgStr.includes('(Cao ')) {
                 confHtml = '<span class="conf-tag conf-high">🟢 ĐỘ TIN CẬY: CAO</span>';
@@ -8910,7 +8918,7 @@ HTML_DASHBOARD = r"""<!DOCTYPE html>
                 confHtml = '<span class="conf-tag conf-mid">🎯 KHUYẾN NGHỊ X5-DCA</span>';
               }
             } else {
-              story = `<strong>${assetLabel} (${tfLabel})</strong>: ${s.message || s.signal_type} tại mức ${priceStr}.`;
+              story = `<strong>${assetLabel} (${tfLabel})</strong>: ${msgSafe} tại mức ${priceStr}.`;
               confHtml = '';
             }
 
@@ -8922,7 +8930,7 @@ HTML_DASHBOARD = r"""<!DOCTYPE html>
                 </div>
                 <div class="story-meta">
                   ${confHtml}
-                  <span>${s.time_str || ''}</span>
+                  <span>${escapeHtml(s.time_str || '')}</span>
                 </div>
               </div>
             `;
@@ -9139,7 +9147,7 @@ HTML_DASHBOARD = r"""<!DOCTYPE html>
         if (swingTpBox) swingTpBox.style.display = 'none';
         if (waitMessage) {
           waitMessage.style.display = 'flex';
-          waitMessage.innerHTML = '<span>⏸</span><span>' + (advice.display_label || 'Tín hiệu yếu – chưa đủ điều kiện khuyến nghị') + '</span>';
+          waitMessage.innerHTML = '<span>⏸</span><span>' + escapeHtml(advice.display_label || 'Tín hiệu yếu – chưa đủ điều kiện khuyến nghị') + '</span>';
         }
       } else if (advice.action === 'WAIT') {
         setLevelsOpacity('1');
@@ -9218,14 +9226,15 @@ HTML_DASHBOARD = r"""<!DOCTYPE html>
                 const rawClose = Number(lvl.close_pct || 0);
                 const closePctDisplay = (rawClose > 0 && rawClose <= 1) ? Math.round(rawClose * 100) : Math.round(rawClose);
                 const moveStr = (lvl.price_move_pct != null) ? ` <small>(${sign}${Math.abs(lvl.price_move_pct)}% giá)</small>` : '';
-                const holdStr = lvl.holding_estimate ? `~${lvl.holding_estimate}` : '';
+                const rawPxJs = escapeHtml(String(lvl.price != null ? lvl.price : ''));
+                const holdStr = lvl.holding_estimate ? `~${escapeHtml(lvl.holding_estimate)}` : '';
                 return `
                 <div class="tp-row">
-                  <span class="tp-label">${lvl.label} (đóng ${closePctDisplay}%)</span>
+                  <span class="tp-label">${escapeHtml(lvl.label)} (đóng ${closePctDisplay}%)</span>
                   <span class="tp-price">${fmtUsd(lvl.price)}${moveStr}</span>
-                  <span class="tp-margin-profit">+${lvl.margin_profit_pct}% vốn ký quỹ</span>
+                  <span class="tp-margin-profit">+${escapeHtml(lvl.margin_profit_pct)}% vốn ký quỹ</span>
                   <span class="tp-holding">${holdStr}</span>
-                  <button class="btn-copy-mini" onclick="copyRaw('${lvl.price}')">📋 Copy</button>
+                  <button class="btn-copy-mini" data-raw="${rawPxJs}" onclick="copyRaw(this.getAttribute('data-raw'))">📋 Copy</button>
                 </div>
               `;
               }).join('');
@@ -9251,8 +9260,8 @@ HTML_DASHBOARD = r"""<!DOCTYPE html>
           const isOk = r.includes('ủng hộ') || r.includes('ĐỒNG THUẬN') || r.includes('dư địa') || r.includes('Không có');
           const itemClass = isWarn ? 'warn' : (isOk ? 'ok' : 'info');
           const icon = isWarn ? '⚠️' : (isOk ? '✅' : 'ℹ️');
-          const cleanText = r.replace(/^[⚠️✅ℹ️\s]+/, '');
-          return `<li class="reasoning-item ${itemClass}"><span>${icon}</span><span>${cleanText}</span></li>`;
+          const cleanText = String(r || '').replace(/^[⚠️✅ℹ️\s]+/, '');
+          return `<li class="reasoning-item ${itemClass}"><span>${icon}</span><span>${escapeHtml(cleanText)}</span></li>`;
         }).join('');
       }
     }
@@ -9405,6 +9414,80 @@ HTML_DASHBOARD = r"""<!DOCTYPE html>
         .replace(/'/g, '&#39;');
     }
 
+    function applyPerformanceViewMode(isExchangeLive, modeLabel, haltedAssets) {
+      const titleEl = document.getElementById('perfCardTitle');
+      const paperDisc = document.getElementById('paperDisclaimerBox');
+      const liveInfo = document.getElementById('liveExchangeInfoBar');
+      const driftEl = document.getElementById('liveDriftAlert');
+      const confGroup = document.getElementById('perfConfFilterGroup');
+      const paperSec = document.getElementById('paperTracksSection');
+      const livePosSec = document.getElementById('liveOpenPositionsSection');
+      const liveOrdSec = document.getElementById('liveOpenOrdersSection');
+      const liveClsSec = document.getElementById('liveClosedPositionsSection');
+      const eqTitle = document.getElementById('equityChartTitle');
+      const eqAxis = document.getElementById('equityChartAxisHint');
+
+      if (titleEl) {
+        titleEl.textContent = isExchangeLive
+          ? `📊 Hiệu Suất & Vị Thế Thực Tế OKX (${String(modeLabel || 'LIVE').toUpperCase()} API)`
+          : '📊 Hiệu Suất Đề Xuất (Paper-Tracking Forward-Test)';
+      }
+      if (paperDisc) paperDisc.style.display = isExchangeLive ? 'none' : 'block';
+      if (liveInfo) liveInfo.style.display = isExchangeLive ? 'block' : 'none';
+      if (confGroup) confGroup.style.display = isExchangeLive ? 'none' : 'inline-flex';
+      if (paperSec) paperSec.style.display = isExchangeLive ? 'none' : 'block';
+      if (livePosSec) livePosSec.style.display = isExchangeLive ? 'block' : 'none';
+      if (liveOrdSec) liveOrdSec.style.display = isExchangeLive ? 'block' : 'none';
+      if (liveClsSec) liveClsSec.style.display = isExchangeLive ? 'block' : 'none';
+      if (driftEl) {
+        const halted = Array.isArray(haltedAssets) ? haltedAssets : [];
+        if (isExchangeLive && halted.length > 0) {
+          driftEl.style.display = 'block';
+          driftEl.textContent = `⚠️ Cảnh báo DRIFT: Phát hiện vị thế/lệnh không khớp DB trên OKX cho mã: ${halted.join(', ')}. Hệ thống đang tạm chặn mở lệnh mới các mã này.`;
+        } else if (!isExchangeLive || halted.length === 0) {
+          driftEl.style.display = 'none';
+          driftEl.textContent = '';
+        }
+      }
+      if (eqTitle) {
+        eqTitle.textContent = isExchangeLive
+          ? '📈 Biểu Đồ Lãi/Lỗ Thực Tế OKX (Realized PnL tích lũy theo USDT)'
+          : '📈 Biểu Đồ Tăng Trưởng Vốn (Equity Curve theo R-Multiple)';
+      }
+      if (eqAxis) {
+        eqAxis.textContent = isExchangeLive
+          ? 'Trục X: Số vị thế đóng | Trục Y: Tổng Realized PnL (USDT)'
+          : 'Trục X: Số lệnh | Trục Y: Tổng R tích lũy';
+      }
+    }
+
+    function renderPerformanceUnavailable(errMsg, isExchangeLive, modeLabel) {
+      applyPerformanceViewMode(isExchangeLive, modeLabel, []);
+      const safeErr = escapeHtml(errMsg || 'Tạm thời không tải được dữ liệu.');
+      const driftEl = document.getElementById('liveDriftAlert');
+      if (driftEl && isExchangeLive) {
+        driftEl.style.display = 'block';
+        driftEl.textContent = `⚠️ Không thể tải dữ liệu thực tế từ Execution DB: ${errMsg || 'Lỗi máy chủ'}`;
+      }
+      const clearRow = (id, cols) => {
+        const el = document.getElementById(id);
+        if (el) el.innerHTML = `<tr><td colspan="${cols}" style="text-align:center;color:var(--red);padding:20px;">${safeErr}</td></tr>`;
+      };
+      if (isExchangeLive) {
+        clearRow('liveOpenPositionsTbody', 13);
+        clearRow('liveOpenOrdersTbody', 9);
+        clearRow('liveClosedPositionsTbody', 9);
+        const c1 = document.getElementById('liveOpenPositionsCount');
+        const c2 = document.getElementById('liveOpenOrdersCount');
+        const c3 = document.getElementById('liveClosedPositionsCount');
+        if (c1) c1.textContent = '--';
+        if (c2) c2.textContent = '--';
+        if (c3) c3.textContent = '--';
+      } else {
+        clearRow('recentTracksTbody', 11);
+      }
+    }
+
     async function fetchPerformanceData() {
       const reqSeq = ++perfFetchSeq;
       try {
@@ -9418,15 +9501,36 @@ HTML_DASHBOARD = r"""<!DOCTYPE html>
           query.set('direction', perfFilters.dir);
         }
         const res = await fetch(`/api/performance?${query.toString()}`);
-        if (reqSeq !== perfFetchSeq || !res.ok) return;
-        const data = await res.json();
         if (reqSeq !== perfFetchSeq) return;
+        const data = await res.json().catch(() => null);
+        if (reqSeq !== perfFetchSeq) return;
+        const es = cachedSnapshot && cachedSnapshot.execution_summary;
+        const isSnapExchange = Boolean(
+          es && es.enabled && (String(es.mode || '').toUpperCase() === 'TESTNET' || (String(es.mode || '').toUpperCase() === 'LIVE' && es.live_armed))
+        );
+        const isDataExchange = Boolean(
+          data && (data.tracking_mode === 'exchange_live' || data.tracking_mode === 'exchange_testnet')
+        );
+        const isExMode = isDataExchange || isSnapExchange;
+        const modeLabel = (data && data.mode) || (es && es.mode) || 'LIVE';
+        if (!res.ok || !data || data.summary_available === false) {
+          cachedPerfJsonStr = '';
+          renderPerformanceUnavailable((data && (data.error || data.message)) || `HTTP ${res.status}`, isExMode, modeLabel);
+          return;
+        }
         const jsonStr = JSON.stringify(data);
         if (jsonStr === cachedPerfJsonStr) return; // Không redraw nếu dữ liệu không đổi
         cachedPerfJsonStr = jsonStr;
         renderPerformance(data);
       } catch (err) {
+        if (reqSeq !== perfFetchSeq) return;
+        cachedPerfJsonStr = '';
         console.error('Error fetching performance metrics:', err);
+        const es = cachedSnapshot && cachedSnapshot.execution_summary;
+        const isSnapExchange = Boolean(
+          es && es.enabled && (String(es.mode || '').toUpperCase() === 'TESTNET' || (String(es.mode || '').toUpperCase() === 'LIVE' && es.live_armed))
+        );
+        renderPerformanceUnavailable(String(err), isSnapExchange, (es && es.mode) || 'LIVE');
       }
     }
 
@@ -9577,54 +9681,11 @@ HTML_DASHBOARD = r"""<!DOCTYPE html>
       if (!data || !data.metrics) return;
       const m = data.metrics;
       const isExchangeLive = (data.tracking_mode === 'exchange_live' || data.tracking_mode === 'exchange_testnet');
-      renderAccountWalletSummary(data.wallet || m, isExchangeLive);
+      if (!isExchangeLive) {
+        renderAccountWalletSummary(m, false);
+      }
       renderFilteredPerfWalletKpis(m);
-
-      // Toggle Paper vs Live OKX sections
-      const titleEl = document.getElementById('perfCardTitle');
-      const paperDisc = document.getElementById('paperDisclaimerBox');
-      const liveInfo = document.getElementById('liveExchangeInfoBar');
-      const driftEl = document.getElementById('liveDriftAlert');
-      const confGroup = document.getElementById('perfConfFilterGroup');
-      const paperSec = document.getElementById('paperTracksSection');
-      const livePosSec = document.getElementById('liveOpenPositionsSection');
-      const liveOrdSec = document.getElementById('liveOpenOrdersSection');
-      const liveClsSec = document.getElementById('liveClosedPositionsSection');
-      const eqTitle = document.getElementById('equityChartTitle');
-      const eqAxis = document.getElementById('equityChartAxisHint');
-
-      if (titleEl) {
-        titleEl.textContent = isExchangeLive
-          ? `📊 Hiệu Suất & Vị Thế Thực Tế OKX (${String(data.mode || 'LIVE').toUpperCase()} API)`
-          : '📊 Hiệu Suất Đề Xuất (Paper-Tracking Forward-Test)';
-      }
-      if (paperDisc) paperDisc.style.display = isExchangeLive ? 'none' : 'block';
-      if (liveInfo) liveInfo.style.display = isExchangeLive ? 'block' : 'none';
-      if (confGroup) confGroup.style.display = isExchangeLive ? 'none' : 'inline-flex';
-      if (paperSec) paperSec.style.display = isExchangeLive ? 'none' : 'block';
-      if (livePosSec) livePosSec.style.display = isExchangeLive ? 'block' : 'none';
-      if (liveOrdSec) liveOrdSec.style.display = isExchangeLive ? 'block' : 'none';
-      if (liveClsSec) liveClsSec.style.display = isExchangeLive ? 'block' : 'none';
-      if (driftEl) {
-        const halted = Array.isArray(data.halted_assets) ? data.halted_assets : [];
-        if (isExchangeLive && halted.length > 0) {
-          driftEl.style.display = 'block';
-          driftEl.textContent = `⚠️ Cảnh báo DRIFT: Phát hiện vị thế/lệnh không khớp DB trên OKX cho mã: ${halted.join(', ')}. Hệ thống đang tạm chặn mở lệnh mới các mã này.`;
-        } else {
-          driftEl.style.display = 'none';
-          driftEl.textContent = '';
-        }
-      }
-      if (eqTitle) {
-        eqTitle.textContent = isExchangeLive
-          ? '📈 Biểu Đồ Lãi/Lỗ Thực Tế OKX (Realized PnL tích lũy theo USDT)'
-          : '📈 Biểu Đồ Tăng Trưởng Vốn (Equity Curve theo R-Multiple)';
-      }
-      if (eqAxis) {
-        eqAxis.textContent = isExchangeLive
-          ? 'Trục X: Số vị thế đóng | Trục Y: Tổng Realized PnL (USDT)'
-          : 'Trục X: Số lệnh | Trục Y: Tổng R tích lũy';
-      }
+      applyPerformanceViewMode(isExchangeLive, data.mode || 'LIVE', data.halted_assets || []);
 
       // Update timestamp
       const timeEl = document.getElementById('perfLastUpdated');
@@ -9690,7 +9751,8 @@ HTML_DASHBOARD = r"""<!DOCTYPE html>
       const wcSub = document.getElementById('kpiWinCountSub');
       if (wrEl) {
         wrEl.textContent = `${Number(m.win_rate_pct || 0).toFixed(1)}%`;
-        if (wcSub) wcSub.textContent = `${m.win_count} thắng / ${m.win_count + m.loss_count} lệnh đóng`;
+        const denom = isExchangeLive ? Number(m.closed_count || 0) : (Number(m.win_count || 0) + Number(m.loss_count || 0));
+        if (wcSub) wcSub.textContent = `${m.win_count} thắng / ${denom} lệnh đóng`;
       }
 
       // 5. Entry Fill Rate
@@ -10049,19 +10111,19 @@ HTML_DASHBOARD = r"""<!DOCTYPE html>
 
         return `
           <tr>
-            <td style="font-size:0.78rem;color:var(--text-muted);white-space:nowrap;">${t.created_at_str || ''}</td>
-            <td><strong>${t.asset}</strong></td>
-            <td><span class="conf-tag conf-mid">${t.timeframe}</span></td>
-            <td><strong style="color:${dirCol};">${t.direction}</strong></td>
-            <td><span style="font-size:0.8rem;">${t.confidence} (${t.confidence_score}/5)</span></td>
+            <td style="font-size:0.78rem;color:var(--text-muted);white-space:nowrap;">${escapeHtml(t.created_at_str || '')}</td>
+            <td><strong>${escapeHtml(t.asset || '')}</strong></td>
+            <td><span class="conf-tag conf-mid">${escapeHtml(t.timeframe || '')}</span></td>
+            <td><strong style="color:${dirCol};">${escapeHtml(t.direction || '')}</strong></td>
+            <td><span style="font-size:0.8rem;">${escapeHtml(t.confidence || '')} (${escapeHtml(t.confidence_score)}/5)</span></td>
             <td style="text-align:right;font-family:monospace;font-weight:600;">${entryHtml}</td>
             <td style="text-align:center;">${dcaHtml}</td>
             <td>${slHtml}</td>
-            <td style="font-size:0.8rem;color:#cbd5e1;max-width:260px;">${t.result_note || '--'}</td>
+            <td style="font-size:0.8rem;color:#cbd5e1;max-width:260px;">${escapeHtml(t.result_note || '--')}</td>
             <td style="text-align:right;font-family:monospace;font-weight:700;color:${rCol};white-space:nowrap;" title="Realized R: ${rVal.toFixed(2)}R">${pnlStr}</td>
             <td>
               <span class="status-badge-track" style="background:${st.bg};color:${st.col};border:1px solid ${st.col}40;">
-                ${st.icon} ${st.label}
+                ${st.icon} ${escapeHtml(st.label)}
               </span>
             </td>
           </tr>
@@ -10240,24 +10302,29 @@ class DashboardServer:
                 adv_dict["validity"] = validity
                 advice_payload[a][tf] = adv_dict
 
-        tracker = getattr(self._orchestrator, "outcome_tracker", None)
-        mark_prices, mark_ts = self._collect_latest_mark_prices_with_ts()
-        tracker_summary = (
-            tracker.get_summary(mark_prices=mark_prices, mark_price_timestamps=mark_ts)
-            if tracker
-            else None
-        )
-        active_tracks = []
-        if tracker and hasattr(tracker, "_active_tracks"):
-            active_tracks = [
-                tr.to_dict()
-                for tr in sorted(
-                    tracker._active_tracks.values(),
-                    key=lambda item: (str(item.asset), str(item.timeframe), int(item.created_at_ts)),
-                )
-            ]
-
         exec_mgr = getattr(self._orchestrator, "execution_manager", None)
+        is_exchange_mode = bool(exec_mgr is not None and exec_mgr.is_exchange_mode)
+        if is_exchange_mode:
+            tracker_summary = None
+            active_tracks: list[dict] = []
+        else:
+            tracker = getattr(self._orchestrator, "outcome_tracker", None)
+            mark_prices, mark_ts = self._collect_latest_mark_prices_with_ts()
+            tracker_summary = (
+                tracker.get_summary(mark_prices=mark_prices, mark_price_timestamps=mark_ts)
+                if tracker
+                else None
+            )
+            active_tracks = []
+            if tracker and hasattr(tracker, "_active_tracks"):
+                active_tracks = [
+                    tr.to_dict()
+                    for tr in sorted(
+                        tracker._active_tracks.values(),
+                        key=lambda item: (str(item.asset), str(item.timeframe), int(item.created_at_ts)),
+                    )
+                ]
+
         execution_summary = (
             exec_mgr.get_status_summary()
             if exec_mgr is not None
@@ -10337,14 +10404,16 @@ class DashboardServer:
         confidence = "ALL" if raw_conf.upper() == "ALL" else raw_conf
         raw_dir = request.query.get("direction", "ALL").strip().upper()
         direction = raw_dir if raw_dir in ("BUY", "SELL") else "ALL"
-        limit_str = request.query.get("limit", "50")
+        exec_mgr = getattr(self._orchestrator, "execution_manager", None)
+        is_exchange_mode = bool(exec_mgr is not None and exec_mgr.is_exchange_mode)
+        default_limit = 50 if is_exchange_mode else 20
+        limit_str = request.query.get("limit", str(default_limit))
         try:
             limit = int(limit_str)
         except ValueError:
-            limit = 50
+            limit = default_limit
 
-        exec_mgr = getattr(self._orchestrator, "execution_manager", None)
-        if exec_mgr is not None and exec_mgr.is_exchange_mode:
+        if is_exchange_mode:
             live_payload = exec_mgr.get_live_dashboard_snapshot(
                 asset=asset,
                 timeframe=tf,

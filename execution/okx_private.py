@@ -348,6 +348,7 @@ class OKXPrivateClient:
         if not code:
             logger.warning(f"[OKXPrivate] Missing/empty code in response on {method_up} {norm_path}")
             return _invalid_envelope(status_int, "MISSING_OKX_CODE")
+        code = redact_okx_secrets(code, self._credentials, signature=signature)
 
         msg = redact_okx_secrets(
             str(raw_payload.get("msg", "") or "").strip(),
@@ -817,6 +818,8 @@ class OKXPrivateClient:
         if inst_id:
             params["instId"] = str(inst_id)
         resp = await self._request("GET", "/api/v5/account/positions-history", params=params)
+        if not resp.ok and resp.transport_error and resp.msg == "MALFORMED_OKX_DATA":
+            return _invalid_envelope(resp.http_status, "INVALID_POSITIONS_HISTORY_DATA")
         if resp.ok:
             if not isinstance(resp.data, list) or not all(isinstance(row, Mapping) for row in resp.data):
                 return _invalid_envelope(resp.http_status, "INVALID_POSITIONS_HISTORY_DATA")

@@ -121,7 +121,16 @@ def _dec_to_plain_or_none(val: Optional[Decimal]) -> Optional[str]:
     return format_decimal_plain(val)
 
 
+def _is_usdt_margined_swap(inst_id: str, ccy: Any) -> bool:
+    """Return True strictly for USDT-margined linear SWAP contracts."""
+    if not str(inst_id or "").strip().upper().endswith("-USDT-SWAP"):
+        return False
+    ccy_u = str(ccy or "").strip().upper()
+    return ccy_u in ("", "USDT")
+
+
 def _extract_usdt_frozen_bal(bal_resp: OKXApiResponse) -> Optional[Decimal]:
+    """Return finite non-negative USDT `frozenBal` (including 0), or None if missing/invalid."""
     if not bal_resp.ok or not bal_resp.data:
         return None
     top = bal_resp.data[0]
@@ -135,11 +144,7 @@ def _extract_usdt_frozen_bal(bal_resp: OKXApiResponse) -> Optional[Decimal]:
             continue
         if str(item.get("ccy", "") or "").strip().upper() != "USDT":
             continue
-        for key in ("frozenBal", "imr", "ordFrozen"):
-            raw = item.get(key)
-            dec = _parse_non_negative_decimal(raw)
-            if dec is not None and (key != "ordFrozen" or dec > Decimal("0")):
-                return dec
+        return _parse_non_negative_decimal(item.get("frozenBal"))
     return None
 
 
@@ -154,7 +159,9 @@ def _normalize_exchange_positions(pos_data: Sequence[Mapping[str, Any]]) -> list
         inst_id = str(row.get("instId", "") or "").strip()
         if not inst_id:
             continue
-        asset = _OKX_SWAP_TO_ASSET.get(inst_id, inst_id.split("-", 1)[0].upper())
+        asset = _OKX_SWAP_TO_ASSET.get(inst_id, inst_id)
+        ccy_str = str(row.get("ccy", "") or "").strip().upper()
+        is_usdt = _is_usdt_margined_swap(inst_id, ccy_str)
         row_ps = str(row.get("posSide", "") or "").strip().lower()
         if row_ps == "long":
             direction = "BUY"
@@ -176,6 +183,8 @@ def _normalize_exchange_positions(pos_data: Sequence[Mapping[str, Any]]) -> list
             {
                 "inst_id": inst_id,
                 "asset": asset,
+                "ccy": ccy_str or ("USDT" if is_usdt else ""),
+                "is_usdt_margined": is_usdt,
                 "direction": direction,
                 "pos_side": row_ps or "net",
                 "mgn_mode": str(row.get("mgnMode", "") or "").strip().lower() or "isolated",
@@ -208,7 +217,7 @@ def _normalize_exchange_orders(
         inst_id = str(row.get("instId", "") or "").strip()
         if not inst_id:
             continue
-        asset = _OKX_SWAP_TO_ASSET.get(inst_id, inst_id.split("-", 1)[0].upper())
+        asset = _OKX_SWAP_TO_ASSET.get(inst_id, inst_id)
         c_ms = _parse_ms_int(row.get("cTime"))
         ro_raw = row.get("reduceOnly")
         reduce_only = str(ro_raw).strip().lower() == "true" if not isinstance(ro_raw, bool) else ro_raw
@@ -238,7 +247,7 @@ def _normalize_exchange_orders(
         inst_id = str(row.get("instId", "") or "").strip()
         if not inst_id:
             continue
-        asset = _OKX_SWAP_TO_ASSET.get(inst_id, inst_id.split("-", 1)[0].upper())
+        asset = _OKX_SWAP_TO_ASSET.get(inst_id, inst_id)
         c_ms = _parse_ms_int(row.get("cTime"))
         ro_raw = row.get("reduceOnly")
         reduce_only = str(ro_raw).strip().lower() == "true" if not isinstance(ro_raw, bool) else ro_raw
@@ -278,7 +287,9 @@ def _normalize_closed_positions(hist_data: Sequence[Mapping[str, Any]]) -> list[
         inst_id = str(row.get("instId", "") or "").strip()
         if not inst_id:
             continue
-        asset = _OKX_SWAP_TO_ASSET.get(inst_id, inst_id.split("-", 1)[0].upper())
+        asset = _OKX_SWAP_TO_ASSET.get(inst_id, inst_id)
+        ccy_str = str(row.get("ccy", "") or "").strip().upper()
+        is_usdt = _is_usdt_margined_swap(inst_id, ccy_str)
         row_dir = str(row.get("direction", "") or "").strip().lower()
         row_ps = str(row.get("posSide", "") or "").strip().lower()
         if row_dir == "long" or row_ps == "long":
@@ -298,21 +309,32 @@ def _normalize_closed_positions(hist_data: Sequence[Mapping[str, Any]]) -> list[
         realized_dec = realized_raw if realized_raw is not None else (pnl_dec + fee_dec + fund_dec + liq_pen_dec)
         pnl_ratio = _parse_finite_decimal(row.get("pnlRatio"))
         lever_dec = _parse_finite_decimal(row.get("lever"))
+        # OKX V5 positions-history `type`:
+        # 1=partial close, 2=close all, 3=liquidation close all, 4=partial liquidation, 5=partial ADL, 6=ADL close all
         type_code = str(row.get("type", "") or "").strip()
-        if type_code in ("3", "4"):
-            close_type = "liquidated"
+        if type_code == "1":
+            close_type, is_full_close = "partial", False
+        elif type_code == "2" or type_code == "":
+            close_type, is_full_close = "close", True
+        elif type_code == "3":
+            close_type, is_full_close = "liquidated", True
+        elif type_code == "4":
+            close_type, is_full_close = "partial_liquidated", False
         elif type_code == "5":
-            close_type = "adl"
-        elif type_code == "1":
-            close_type = "partial"
+            close_type, is_full_close = "partial_adl", False
+        elif type_code == "6":
+            close_type, is_full_close = "adl", True
         else:
-            close_type = "close"
+            close_type, is_full_close = "unknown", False
         c_ms = _parse_ms_int(row.get("cTime"))
         u_ms = _parse_ms_int(row.get("uTime")) or c_ms
         items.append(
             {
                 "inst_id": inst_id,
                 "asset": asset,
+                "ccy": ccy_str or ("USDT" if is_usdt else ""),
+                "is_usdt_margined": is_usdt,
+                "is_full_close": is_full_close,
                 "direction": direction,
                 "pos_side": row_ps or ("long" if direction == "BUY" else "short"),
                 "mgn_mode": str(row.get("mgnMode", "") or "").strip().lower() or "isolated",
@@ -392,6 +414,8 @@ class ExecutionManager:
         self._last_exchange_closed_positions: list[dict[str, Any]] = []
         self._last_reconcile_ts: int = 0
         self._last_pos_history_fetch_ts: float = 0.0
+        self._last_pos_history_attempt_ts: float = 0.0
+        self._pos_history_attempted_once: bool = False
         self._pos_history_fetched_once: bool = False
         self._last_in_use_margin_usdt: Optional[Decimal] = None
         self._last_unrealized_pnl_usdt: Optional[Decimal] = None
@@ -852,41 +876,38 @@ class ExecutionManager:
             logger.info(f"[Execution.{mode_tag}] Untracked exchange drift cleared for {a}; resuming entries.")
         self._reconcile_halted_assets = halted
 
-        # Step 4 (after cancel/TP/BE_SL/cleanup): refresh USDT balance & equity floor telemetry for all exchange modes
+        # Step 4 (after cancel/TP/BE_SL/cleanup): prepare position/order snapshots locally,
+        # fetch balance, then publish cache + timestamp together (no stale balance paired with new ts).
         norm_positions = _normalize_exchange_positions(pos_resp.data)
         norm_orders = _normalize_exchange_orders(pend_resp.data, algo_resp.data)
         sum_margin = Decimal("0")
         sum_upl = Decimal("0")
         for p_item in norm_positions:
+            if not p_item.get("is_usdt_margined"):
+                continue
             m_d = _parse_finite_decimal(p_item.get("margin"))
             u_d = _parse_finite_decimal(p_item.get("upl"))
             if m_d is not None:
                 sum_margin += m_d
             if u_d is not None:
                 sum_upl += u_d
-        self._last_exchange_positions = norm_positions
-        self._last_exchange_pending_orders = norm_orders
-        self._last_unrealized_pnl_usdt = sum_upl
-        self._last_in_use_margin_usdt = sum_margin
-        now_reconcile_f = float(self._clock())
-        self._last_reconcile_ts = int(now_reconcile_f)
 
         if self.is_exchange_mode:
             bal_resp = await self.private_client.get_balance("USDT")
             bal_snap = extract_usdt_balance_snapshot(bal_resp)
+            frozen_bal: Optional[Decimal] = None
             if bal_snap is None:
                 if self.is_live or self.config.min_equity_usdt > Decimal("0"):
                     all_verified = False
                 logger.warning(
-                    f"[Execution.{mode_tag}] Balance snapshot unavailable during reconcile: code={bal_resp.code} msg={self._safe_error_msg(bal_resp.msg)}"
+                    f"[Execution.{mode_tag}] Balance snapshot unavailable during reconcile: "
+                    f"{self._safe_error_msg(f'code={bal_resp.code} msg={bal_resp.msg}')}"
                 )
             else:
                 avail_usdt, equity_usdt = bal_snap
                 self._last_avail_usdt = avail_usdt
                 self._last_equity_usdt = equity_usdt
                 frozen_bal = _extract_usdt_frozen_bal(bal_resp)
-                if frozen_bal is not None and (frozen_bal > Decimal("0") or not norm_positions):
-                    self._last_in_use_margin_usdt = frozen_bal
                 was_breached = self._equity_floor_breached
                 now_breached = is_equity_floor_breached(equity_usdt, self.config.min_equity_usdt)
                 self._equity_floor_breached = now_breached
@@ -901,14 +922,24 @@ class ExecutionManager:
                         f"> min_equity={format_decimal_plain(self.config.min_equity_usdt)}."
                     )
 
-            # Soft-fail, throttled positions-history fetch for dashboard analytics (never blocks reconcile)
+            # Publish position/order/margin/UPL cache & reconcile timestamp together AFTER balance update
+            now_reconcile_f = float(self._clock())
+            self._last_exchange_positions = norm_positions
+            self._last_exchange_pending_orders = norm_orders
+            self._last_unrealized_pnl_usdt = sum_upl
+            self._last_in_use_margin_usdt = frozen_bal if frozen_bal is not None else sum_margin
+            self._last_reconcile_ts = int(now_reconcile_f)
+
+            # Soft-fail, throttled positions-history fetch (throttle tracks ATTEMPT ts to prevent error storms)
             closed_now_cnt = int((summary or {}).get("closed_positions", 0))
             should_fetch_hist = (
-                (not self._pos_history_fetched_once)
+                (not self._pos_history_attempted_once)
                 or closed_now_cnt > 0
-                or (now_reconcile_f - self._last_pos_history_fetch_ts) >= self._pos_history_refresh_sec
+                or (now_reconcile_f - self._last_pos_history_attempt_ts) >= self._pos_history_refresh_sec
             )
             if should_fetch_hist and hasattr(self.private_client, "get_positions_history"):
+                self._last_pos_history_attempt_ts = now_reconcile_f
+                self._pos_history_attempted_once = True
                 try:
                     hist_resp = await self.private_client.get_positions_history(inst_type="SWAP", limit=100)
                     if hist_resp.ok:
@@ -918,12 +949,19 @@ class ExecutionManager:
                     else:
                         logger.warning(
                             f"[Execution.{mode_tag}] Positions history unavailable: "
-                            f"code={hist_resp.code} msg={self._safe_error_msg(hist_resp.msg)}"
+                            f"{self._safe_error_msg(f'code={hist_resp.code} msg={hist_resp.msg}')}"
                         )
                 except Exception as exc:
                     logger.warning(
                         f"[Execution.{mode_tag}] Positions history fetch error (soft-fail): {self._safe_error_msg(exc)}"
                     )
+        else:
+            now_reconcile_f = float(self._clock())
+            self._last_exchange_positions = norm_positions
+            self._last_exchange_pending_orders = norm_orders
+            self._last_unrealized_pnl_usdt = sum_upl
+            self._last_in_use_margin_usdt = sum_margin
+            self._last_reconcile_ts = int(now_reconcile_f)
         return all_verified
 
     async def _process_single_cancellation_locked(self, intent: ExecutionIntent) -> str:
@@ -2288,32 +2326,57 @@ class ExecutionManager:
                 "recent_tracks": [],
             }
 
-        if self.store is None or not self._verify_db_owner_for_hook():
+        if self.store is None or not self._db_owner_ok:
             err_msg = self._safe_error_msg(self._db_owner_error or "DB ownership unverified")
             return _degraded_payload(err_msg)
 
         try:
-            all_intents = self.store.list_all_intents_ro()
-            all_orders = self.store.list_orders_ro()
+            ok_snap, err_snap, all_intents, all_orders = self.store.read_dashboard_snapshot_ro(self.config.mode.value)
         except Exception as exc:
             err_msg = self._safe_error_msg(exc)
             logger.warning(f"[Execution.{self.config.mode.value}] Failed to read live dashboard DB snapshot: {err_msg}")
             return _degraded_payload(err_msg)
 
+        if not ok_snap:
+            return _degraded_payload(self._safe_error_msg(err_snap or "DB ownership unverified"))
+
         orders_by_cl_id = {o.cl_ord_id: o for o in all_orders if o.cl_ord_id}
+        orders_by_key: dict[str, list[Any]] = {}
+        entry_order_by_key: dict[str, Any] = {}
+        for o in all_orders:
+            orders_by_key.setdefault(o.signal_key, []).append(o)
+            if o.role == "ENTRY":
+                entry_order_by_key[o.signal_key] = o
         intents_by_key = {i.signal_key: i for i in all_intents}
-        active_intents_by_pair: dict[tuple[str, str], list[ExecutionIntent]] = {}
+
+        active_intent_meta: list[tuple[ExecutionIntent, Any, Decimal]] = []
         closed_intents_by_pair: dict[tuple[str, str], list[ExecutionIntent]] = {}
         for it in all_intents:
-            pair = (str(it.asset).upper(), str(it.direction).upper())
             if it.status in (IntentStatus.FILLED.value, IntentStatus.PARTIALLY_FILLED.value, IntentStatus.CANCEL_PENDING.value):
-                active_intents_by_pair.setdefault(pair, []).append(it)
+                entry_ord = entry_order_by_key.get(it.signal_key)
+                if entry_ord is None:
+                    continue
+                add_sz = Decimal("0")
+                sub_sz = Decimal("0")
+                for o in orders_by_key.get(it.signal_key, []):
+                    if o.ord_type == "conditional":
+                        continue
+                    f_dec = _parse_non_negative_decimal(o.filled_sz) or Decimal("0")
+                    if o.role == "ENTRY" or o.role.startswith("DCA_"):
+                        add_sz += f_dec
+                    elif o.role.startswith("TP") or o.role == "BE_SL_EMERGENCY":
+                        sub_sz += f_dec
+                net_filled = max(Decimal("0"), add_sz - sub_sz)
+                if net_filled > Decimal("0"):
+                    active_intent_meta.append((it, entry_ord, net_filled))
             elif it.status == IntentStatus.CLOSED_EXCHANGE.value:
-                closed_intents_by_pair.setdefault(pair, []).append(it)
+                entry_ord = entry_order_by_key.get(it.signal_key)
+                if entry_ord is None or _is_usdt_margined_swap(entry_ord.inst_id, "USDT"):
+                    closed_intents_by_pair.setdefault((str(it.asset).upper(), str(it.direction).upper()), []).append(it)
 
         # Build enriched open orders first so positions can summarize TP/BE_SL orders cleanly
         enriched_orders: list[dict[str, Any]] = []
-        orders_by_asset: dict[str, list[dict[str, Any]]] = {}
+        orders_by_inst: dict[str, list[dict[str, Any]]] = {}
         for o in self._last_exchange_pending_orders:
             cl_id = str(o.get("cl_ord_id") or "")
             db_ord = orders_by_cl_id.get(cl_id)
@@ -2323,23 +2386,68 @@ class ExecutionManager:
             o_copy["signal_key"] = db_ord.signal_key if db_ord is not None else None
             o_copy["timeframe"] = db_intent.timeframe if db_intent is not None else "--"
             o_copy["tracked"] = db_ord is not None
-            if o_copy["side"] == "buy":
+            # Resolve parent position direction accurately (supports hedge-mode posSide & net reduceOnly)
+            if db_intent is not None:
+                o_copy["direction_hint"] = str(db_intent.direction).upper()
+            elif o_copy["pos_side"] == "long":
                 o_copy["direction_hint"] = "BUY"
-            elif o_copy["side"] == "sell":
+            elif o_copy["pos_side"] == "short":
                 o_copy["direction_hint"] = "SELL"
+            elif o_copy["reduce_only"]:
+                o_copy["direction_hint"] = "BUY" if o_copy["side"] == "sell" else ("SELL" if o_copy["side"] == "buy" else "")
             else:
-                o_copy["direction_hint"] = ""
+                o_copy["direction_hint"] = "BUY" if o_copy["side"] == "buy" else ("SELL" if o_copy["side"] == "sell" else "")
             enriched_orders.append(o_copy)
-            orders_by_asset.setdefault(o_copy["asset"], []).append(o_copy)
+            orders_by_inst.setdefault(o_copy["inst_id"], []).append(o_copy)
 
-        # Build enriched open positions
+        # Build enriched open positions (strict match by inst_id, mgn_mode, side/pos_side, and net_filled)
         enriched_positions: list[dict[str, Any]] = []
+        non_usdt_positions: list[dict[str, Any]] = []
         used_active_keys: set[str] = set()
         for p in self._last_exchange_positions:
             p_copy = dict(p)
-            pair = (str(p_copy["asset"]).upper(), str(p_copy["direction"]).upper())
-            candidates = [it for it in active_intents_by_pair.get(pair, []) if it.signal_key not in used_active_keys]
-            matched_it = candidates[0] if candidates else None
+            p_copy["opened_at_str"] = _fmt_utc_ms(int(p_copy.get("c_time_ms") or 0))
+            if not p_copy.get("is_usdt_margined"):
+                p_copy["tracked"] = False
+                p_copy["signal_key"] = None
+                p_copy["timeframe"] = "--"
+                p_copy["dca_count"] = 0
+                p_copy["be_sl_active"] = False
+                p_copy["be_sl_price"] = None
+                p_copy["entry_type"] = None
+                p_copy["tp_orders_count"] = 0
+                p_copy["tp_prices"] = []
+                non_usdt_positions.append(p_copy)
+                continue
+
+            pos_abs_sz = _parse_non_negative_decimal(p_copy.get("size_contracts")) or Decimal("0")
+            pos_ps = str(p_copy.get("pos_side") or "net").lower()
+            pos_mgn = str(p_copy.get("mgn_mode") or "isolated").lower()
+            pos_dir = str(p_copy.get("direction") or "").upper()
+            matched_it: Optional[ExecutionIntent] = None
+            matched_entry: Any = None
+            for it, e_ord, net_filled in active_intent_meta:
+                if it.signal_key in used_active_keys:
+                    continue
+                if str(e_ord.inst_id) != str(p_copy["inst_id"]):
+                    continue
+                if str(e_ord.td_mode or "isolated").lower() != pos_mgn:
+                    continue
+                e_ps = str(e_ord.pos_side or "").strip().lower()
+                if e_ps in ("long", "short"):
+                    if pos_ps != e_ps:
+                        continue
+                else:
+                    if pos_ps not in ("", "net"):
+                        continue
+                    if (e_ord.side.lower() == "buy" and pos_dir != "BUY") or (e_ord.side.lower() == "sell" and pos_dir != "SELL"):
+                        continue
+                if pos_abs_sz > net_filled:
+                    continue
+                matched_it = it
+                matched_entry = e_ord
+                break
+
             if matched_it is not None:
                 used_active_keys.add(matched_it.signal_key)
                 ps = matched_it.position_state or {}
@@ -2360,31 +2468,43 @@ class ExecutionManager:
                 p_copy["entry_type"] = None
 
             matched_tp_prices: list[str] = []
-            for ord_item in orders_by_asset.get(p_copy["asset"], []):
-                if matched_it is not None and ord_item.get("signal_key") not in (None, matched_it.signal_key):
-                    continue
-                role_u = str(ord_item.get("role") or "").upper()
-                if role_u.startswith("TP") and ord_item.get("px"):
-                    matched_tp_prices.append(str(ord_item["px"]))
-                elif role_u == "BE_SL" and ord_item.get("trigger_px") and not p_copy["be_sl_price"]:
-                    p_copy["be_sl_active"] = True
-                    p_copy["be_sl_price"] = str(ord_item["trigger_px"])
+            if matched_it is not None and matched_entry is not None:
+                e_ps = str(matched_entry.pos_side or "").strip().lower()
+                for ord_item in orders_by_inst.get(p_copy["inst_id"], []):
+                    if ord_item.get("signal_key") != matched_it.signal_key:
+                        continue
+                    if e_ps in ("long", "short") and str(ord_item.get("pos_side") or "").lower() != e_ps:
+                        continue
+                    role_u = str(ord_item.get("role") or "").upper()
+                    if role_u.startswith("TP") and ord_item.get("px"):
+                        matched_tp_prices.append(str(ord_item["px"]))
+                    elif role_u == "BE_SL" and ord_item.get("trigger_px") and not p_copy["be_sl_price"]:
+                        p_copy["be_sl_active"] = True
+                        p_copy["be_sl_price"] = str(ord_item["trigger_px"])
             p_copy["tp_orders_count"] = len(matched_tp_prices)
             p_copy["tp_prices"] = matched_tp_prices
-            p_copy["opened_at_str"] = _fmt_utc_ms(int(p_copy.get("c_time_ms") or 0))
             enriched_positions.append(p_copy)
 
-        # Best-effort enrich closed positions with CLOSED_EXCHANGE intents (within 24h)
+        # Split USDT full closes (for KPIs/CLOSED_EXCHANGE matching) from partial / non-USDT rows
         enriched_closed: list[dict[str, Any]] = []
+        partial_closed_positions: list[dict[str, Any]] = []
         used_closed_keys: set[str] = set()
         for c in self._last_exchange_closed_positions:
             c_copy = dict(c)
+            if not c_copy.get("is_usdt_margined") or not c_copy.get("is_full_close", True):
+                c_copy["signal_key"] = None
+                c_copy["timeframe"] = "--"
+                partial_closed_positions.append(c_copy)
+                continue
             pair = (str(c_copy["asset"]).upper(), str(c_copy["direction"]).upper())
             c_ms = int(c_copy.get("u_time_ms") or 0)
             best_it: Optional[ExecutionIntent] = None
             best_diff = 86_400_000 + 1
             for it in closed_intents_by_pair.get(pair, []):
                 if it.signal_key in used_closed_keys:
+                    continue
+                e_ord = entry_order_by_key.get(it.signal_key)
+                if e_ord is not None and str(e_ord.inst_id) != str(c_copy["inst_id"]):
                     continue
                 diff = abs(int(it.updated_at_ts) * 1000 - c_ms) if c_ms > 0 else 0
                 if diff <= 86_400_000 and diff < best_diff:
@@ -2409,21 +2529,18 @@ class ExecutionManager:
             return True
 
         f_positions = [p for p in enriched_positions if _matches_filter(p["asset"], p["timeframe"], p["direction"])]
-        f_orders: list[dict[str, Any]] = []
-        for o in enriched_orders:
-            # For reduce-only TP/SL orders, match direction against the parent position when available
-            ord_dir = o.get("direction_hint", "")
-            if o.get("reduce_only") and o.get("signal_key") in intents_by_key:
-                ord_dir = str(intents_by_key[o["signal_key"]].direction).upper()
-            if _matches_filter(o["asset"], o["timeframe"], ord_dir if dir_f != "ALL" else o.get("direction_hint", "")):
-                f_orders.append(o)
+        f_orders = [
+            o for o in enriched_orders
+            if _matches_filter(o["asset"], o["timeframe"], o.get("direction_hint", ""))
+        ]
         f_closed_all = [c for c in enriched_closed if _matches_filter(c["asset"], c["timeframe"], c["direction"])]
 
-        # Real OKX KPIs computed strictly from filtered closed positions + exchange DB intent counts
+        # Real OKX KPIs computed strictly from filtered USDT full-closed positions + exchange DB intent counts
         closed_count = len(f_closed_all)
         net_pnl_usdt = sum(float(c["realized_pnl"]) for c in f_closed_all)
         net_fees_usdt = sum(float(c["fee"]) + float(c["funding_fee"]) for c in f_closed_all)
-        total_fees_paid = sum(abs(float(c["fee"])) + max(0.0, -float(c["funding_fee"])) for c in f_closed_all)
+        # Per OKX V5 docs, negative fee/fundingFee are paid; positive values are rebates/credits
+        total_fees_paid = sum(max(0.0, -float(c["fee"])) + max(0.0, -float(c["funding_fee"])) for c in f_closed_all)
         roi_vals = [float(c["pnl_ratio_pct"]) for c in f_closed_all if c.get("pnl_ratio_pct") is not None]
         avg_roi_margin_pct = (sum(roi_vals) / len(roi_vals)) if roi_vals else 0.0
         liquidated_count = sum(1 for c in f_closed_all if c.get("close_type") == "liquidated")
@@ -2459,7 +2576,7 @@ class ExecutionManager:
                 }
             )
 
-        # Exchange intent fill rate & expired/invalidated counts from execution DB
+        # Exchange intent fill rate counts strictly intents that actually persisted an ENTRY order
         f_intents = [it for it in all_intents if _matches_filter(it.asset, it.timeframe, it.direction)]
         filled_statuses = {
             IntentStatus.FILLED.value,
@@ -2470,17 +2587,15 @@ class ExecutionManager:
             IntentStatus.CANCELLED_EXPIRED.value,
             IntentStatus.CANCELLED_INVALIDATED.value,
         }
-        submitted_statuses = filled_statuses | expired_statuses | {
-            IntentStatus.SUBMITTING.value,
-            IntentStatus.OPEN_ORDER.value,
-            IntentStatus.ORDER_UNKNOWN.value,
-            IntentStatus.CANCEL_PENDING.value,
-            IntentStatus.REJECTED_EXCHANGE.value,
-        }
-        submitted_cnt = sum(1 for it in f_intents if it.status in submitted_statuses)
-        filled_cnt = sum(1 for it in f_intents if it.status in filled_statuses)
+        submitted_intents = [it for it in f_intents if it.signal_key in entry_order_by_key]
+        filled_cnt = sum(
+            1
+            for it in submitted_intents
+            if it.status in filled_statuses
+            or (_parse_non_negative_decimal(entry_order_by_key[it.signal_key].filled_sz) or Decimal("0")) > Decimal("0")
+        )
         pending_expired_count = sum(1 for it in f_intents if it.status in expired_statuses)
-        entry_fill_rate_pct = (filled_cnt / submitted_cnt * 100.0) if submitted_cnt > 0 else 0.0
+        entry_fill_rate_pct = (filled_cnt / len(submitted_intents) * 100.0) if submitted_intents else 0.0
 
         sample_warning = (
             "Cần tối thiểu 30 lệnh đóng OKX để đánh giá thống kê tin cậy"
@@ -2524,8 +2639,10 @@ class ExecutionManager:
                 "sample_size_warning": sample_warning,
             },
             "open_positions": f_positions,
+            "non_usdt_positions": non_usdt_positions,
             "open_orders": f_orders,
             "closed_positions": f_closed_all[:lim],
+            "partial_closed_positions": partial_closed_positions[:lim],
             "recent_tracks": [],
             "disclaimer": "Dữ liệu đo thực tế từ OKX V5 Private API (vị thế mở, lệnh treo & tối đa 100 vị thế đã đóng gần nhất).",
         }

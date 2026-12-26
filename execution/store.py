@@ -879,88 +879,134 @@ class ExecutionStore:
                 conn.close()
 
     def list_recent_intents_ro(self, limit: int = 50) -> list[ExecutionIntent]:
-        """Strictly read-only fetch of most recent intents (never creates DB or writes WAL)."""
+        """Strictly read-only fetch of most recent intents (never creates DB or WAL/SHM sidecars)."""
         if not os.path.exists(self.db_path):
             return []
         try:
             lim = max(1, min(500, int(limit)))
         except (TypeError, ValueError):
             lim = 50
-        conn = self._connect_readonly()
-        try:
-            if not self._table_exists_ro(conn, "execution_intents"):
-                return []
-            rows = conn.execute(
-                "SELECT * FROM execution_intents ORDER BY id DESC LIMIT ?;",
-                (lim,),
-            ).fetchall()
-            return [_row_to_intent(r) for r in rows]
-        finally:
-            conn.close()
+        with self._lock:
+            conn = self._connect_readonly()
+            try:
+                if not self._table_exists_ro(conn, "execution_intents"):
+                    return []
+                rows = conn.execute(
+                    "SELECT * FROM execution_intents ORDER BY id DESC LIMIT ?;",
+                    (lim,),
+                ).fetchall()
+                return [_row_to_intent(r) for r in rows]
+            finally:
+                conn.close()
 
     def list_all_intents_ro(self) -> list[ExecutionIntent]:
         """Strictly read-only fetch of all intents for dashboard KPI/enrichment joins."""
         if not os.path.exists(self.db_path):
             return []
-        conn = self._connect_readonly()
-        try:
-            if not self._table_exists_ro(conn, "execution_intents"):
-                return []
-            rows = conn.execute(
-                "SELECT * FROM execution_intents ORDER BY id DESC;"
-            ).fetchall()
-            return [_row_to_intent(r) for r in rows]
-        finally:
-            conn.close()
+        with self._lock:
+            conn = self._connect_readonly()
+            try:
+                if not self._table_exists_ro(conn, "execution_intents"):
+                    return []
+                rows = conn.execute(
+                    "SELECT * FROM execution_intents ORDER BY id DESC;"
+                ).fetchall()
+                return [_row_to_intent(r) for r in rows]
+            finally:
+                conn.close()
 
     def list_intents_by_statuses_ro(self, statuses: Sequence[str]) -> list[ExecutionIntent]:
-        """Strictly read-only fetch of intents matching `statuses` (never creates DB or writes WAL)."""
+        """Strictly read-only fetch of intents matching `statuses` (never creates DB or WAL/SHM sidecars)."""
         if not os.path.exists(self.db_path):
             return []
         norm = tuple(str(s) for s in statuses if str(s))
         if not norm:
             return []
         placeholders = ",".join("?" for _ in norm)
-        conn = self._connect_readonly()
-        try:
-            if not self._table_exists_ro(conn, "execution_intents"):
-                return []
-            rows = conn.execute(
-                f"SELECT * FROM execution_intents WHERE status IN ({placeholders}) ORDER BY id ASC;",
-                norm,
-            ).fetchall()
-            return [_row_to_intent(r) for r in rows]
-        finally:
-            conn.close()
+        with self._lock:
+            conn = self._connect_readonly()
+            try:
+                if not self._table_exists_ro(conn, "execution_intents"):
+                    return []
+                rows = conn.execute(
+                    f"SELECT * FROM execution_intents WHERE status IN ({placeholders}) ORDER BY id ASC;",
+                    norm,
+                ).fetchall()
+                return [_row_to_intent(r) for r in rows]
+            finally:
+                conn.close()
 
     def list_orders_ro(self, signal_keys: Optional[Sequence[str]] = None) -> list[ExecutionOrder]:
         """Strictly read-only fetch of orders (optionally filtered by signal_keys)."""
         if not os.path.exists(self.db_path):
             return []
-        conn = self._connect_readonly()
-        try:
-            if not self._table_exists_ro(conn, "execution_orders"):
-                return []
-            if signal_keys is not None:
-                norm_keys = tuple(str(k) for k in signal_keys if str(k))
-                if not norm_keys:
+        with self._lock:
+            conn = self._connect_readonly()
+            try:
+                if not self._table_exists_ro(conn, "execution_orders"):
                     return []
-                placeholders = ",".join("?" for _ in norm_keys)
-                rows = conn.execute(
-                    f"SELECT * FROM execution_orders WHERE signal_key IN ({placeholders}) ORDER BY id ASC;",
-                    norm_keys,
-                ).fetchall()
-            else:
-                rows = conn.execute(
-                    "SELECT * FROM execution_orders ORDER BY id ASC;"
-                ).fetchall()
-            return [_row_to_order(r) for r in rows]
-        finally:
-            conn.close()
+                if signal_keys is not None:
+                    norm_keys = tuple(str(k) for k in signal_keys if str(k))
+                    if not norm_keys:
+                        return []
+                    placeholders = ",".join("?" for _ in norm_keys)
+                    rows = conn.execute(
+                        f"SELECT * FROM execution_orders WHERE signal_key IN ({placeholders}) ORDER BY id ASC;",
+                        norm_keys,
+                    ).fetchall()
+                else:
+                    rows = conn.execute(
+                        "SELECT * FROM execution_orders ORDER BY id ASC;"
+                    ).fetchall()
+                return [_row_to_order(r) for r in rows]
+            finally:
+                conn.close()
+
+    def read_dashboard_snapshot_ro(
+        self,
+        expected_mode: str,
+    ) -> tuple[bool, str, list[ExecutionIntent], list[ExecutionOrder]]:
+        """
+        Single-session strictly read-only dashboard snapshot reader.
+        Requires an explicit matching `execution_owner_mode` row before returning any intents/orders.
+        """
+        exp = str(expected_mode or "").strip().upper()
+        if not os.path.exists(self.db_path):
+            return False, f"DB not initialized for mode={exp}", [], []
+        with self._lock:
+            conn = self._connect_readonly()
+            try:
+                owner: Optional[str] = None
+                if self._table_exists_ro(conn, "execution_meta"):
+                    row = conn.execute(
+                        "SELECT value FROM execution_meta WHERE key = 'execution_owner_mode' LIMIT 1;"
+                    ).fetchone()
+                    if row is not None and str(row["value"] or "").strip():
+                        owner = str(row["value"]).strip().upper()
+                if owner is None or owner != exp:
+                    return False, f"DB owner unverified/mismatched: owner={owner!r}, expected={exp}", [], []
+                intents: list[ExecutionIntent] = []
+                orders: list[ExecutionOrder] = []
+                if self._table_exists_ro(conn, "execution_intents"):
+                    i_rows = conn.execute(
+                        "SELECT * FROM execution_intents ORDER BY id DESC;"
+                    ).fetchall()
+                    intents = [_row_to_intent(r) for r in i_rows]
+                if self._table_exists_ro(conn, "execution_orders"):
+                    o_rows = conn.execute(
+                        "SELECT * FROM execution_orders ORDER BY id ASC;"
+                    ).fetchall()
+                    orders = [_row_to_order(r) for r in o_rows]
+                return True, "", intents, orders
+            finally:
+                conn.close()
 
     def _connect_readonly(self) -> sqlite3.Connection:
         abs_path = os.path.abspath(self.db_path).replace("\\", "/")
-        uri = f"file:{abs_path}?mode=ro"
+        has_sidecars = os.path.exists(self.db_path + "-wal") or os.path.exists(self.db_path + "-shm")
+        # When no WAL/SHM sidecars exist on disk (e.g. cleanly closed DB), open immutable so SQLite
+        # never materializes -wal/-shm files; when sidecars exist, read live WAL normally.
+        uri = f"file:{abs_path}?mode=ro" if has_sidecars else f"file:{abs_path}?mode=ro&immutable=1"
         conn = sqlite3.connect(uri, uri=True, timeout=max(1.0, self._busy_timeout_ms / 1000.0))
         conn.row_factory = sqlite3.Row
         return conn
@@ -1050,11 +1096,12 @@ class ExecutionStore:
         """Strictly read-only mode ownership check (never creates DB, never writes WAL or metadata)."""
         if not os.path.exists(self.db_path):
             return True, ""
-        conn = self._connect_readonly()
-        try:
-            return self._inspect_owner_rows(conn, expected_mode)
-        finally:
-            conn.close()
+        with self._lock:
+            conn = self._connect_readonly()
+            try:
+                return self._inspect_owner_rows(conn, expected_mode)
+            finally:
+                conn.close()
 
     def claim_mode_owner(self, expected_mode: str, now_ts: Optional[int] = None) -> tuple[bool, str]:
         """Verify mode ownership read-only first, then atomically stamp `execution_owner_mode` on allowed DB."""
@@ -1115,26 +1162,27 @@ class ExecutionStore:
             return None
         asset_norm = str(asset or "").strip().upper()
         placeholders = ",".join("?" for _ in statuses)
-        conn = self._connect_readonly()
-        try:
-            if not self._table_exists_ro(conn, "execution_intents"):
+        with self._lock:
+            conn = self._connect_readonly()
+            try:
+                if not self._table_exists_ro(conn, "execution_intents"):
+                    return None
+                same_asset_row = conn.execute(
+                    f"SELECT 1 FROM execution_intents WHERE asset = ? AND status IN ({placeholders}) LIMIT 1;",
+                    (asset_norm, *statuses),
+                ).fetchone()
+                if same_asset_row is not None:
+                    return "REJECTED_CONCURRENT_SAME_ASSET"
+                cnt_row = conn.execute(
+                    f"SELECT COUNT(*) AS cnt FROM execution_intents WHERE status IN ({placeholders});",
+                    statuses,
+                ).fetchone()
+                active_slots = int(cnt_row["cnt"]) if cnt_row is not None else 0
+                if active_slots >= int(max_active_positions):
+                    return "REJECTED_MAX_SLOTS"
                 return None
-            same_asset_row = conn.execute(
-                f"SELECT 1 FROM execution_intents WHERE asset = ? AND status IN ({placeholders}) LIMIT 1;",
-                (asset_norm, *statuses),
-            ).fetchone()
-            if same_asset_row is not None:
-                return "REJECTED_CONCURRENT_SAME_ASSET"
-            cnt_row = conn.execute(
-                f"SELECT COUNT(*) AS cnt FROM execution_intents WHERE status IN ({placeholders});",
-                statuses,
-            ).fetchone()
-            active_slots = int(cnt_row["cnt"]) if cnt_row is not None else 0
-            if active_slots >= int(max_active_positions):
-                return "REJECTED_MAX_SLOTS"
-            return None
-        finally:
-            conn.close()
+            finally:
+                conn.close()
 
     def has_active_asset_slot(
         self,
@@ -1149,17 +1197,18 @@ class ExecutionStore:
             return False
         asset_norm = str(asset or "").strip().upper()
         placeholders = ",".join("?" for _ in statuses)
-        conn = self._connect_readonly()
-        try:
-            if not self._table_exists_ro(conn, "execution_intents"):
-                return False
-            row = conn.execute(
-                f"SELECT 1 FROM execution_intents WHERE asset = ? AND status IN ({placeholders}) LIMIT 1;",
-                (asset_norm, *statuses),
-            ).fetchone()
-            return row is not None
-        finally:
-            conn.close()
+        with self._lock:
+            conn = self._connect_readonly()
+            try:
+                if not self._table_exists_ro(conn, "execution_intents"):
+                    return False
+                row = conn.execute(
+                    f"SELECT 1 FROM execution_intents WHERE asset = ? AND status IN ({placeholders}) LIMIT 1;",
+                    (asset_norm, *statuses),
+                ).fetchone()
+                return row is not None
+            finally:
+                conn.close()
 
     def list_decisions(self, signal_key: Optional[str] = None) -> list[ExecutionDecision]:
         self.ensure_initialized()
