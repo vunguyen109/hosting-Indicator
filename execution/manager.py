@@ -413,6 +413,8 @@ class ExecutionManager:
         self._last_exchange_pending_orders: list[dict[str, Any]] = []
         self._last_exchange_closed_positions: list[dict[str, Any]] = []
         self._last_reconcile_ts: int = 0
+        self._last_balance_sync_ts: int = 0
+        self._balance_stale: bool = False
         self._last_pos_history_fetch_ts: float = 0.0
         self._last_pos_history_attempt_ts: float = 0.0
         self._pos_history_attempted_once: bool = False
@@ -897,6 +899,7 @@ class ExecutionManager:
             bal_snap = extract_usdt_balance_snapshot(bal_resp)
             frozen_bal: Optional[Decimal] = None
             if bal_snap is None:
+                self._balance_stale = True
                 if self.is_live or self.config.min_equity_usdt > Decimal("0"):
                     all_verified = False
                 logger.warning(
@@ -907,6 +910,8 @@ class ExecutionManager:
                 avail_usdt, equity_usdt = bal_snap
                 self._last_avail_usdt = avail_usdt
                 self._last_equity_usdt = equity_usdt
+                self._last_balance_sync_ts = int(self._clock())
+                self._balance_stale = False
                 frozen_bal = _extract_usdt_frozen_bal(bal_resp)
                 was_breached = self._equity_floor_breached
                 now_breached = is_equity_floor_breached(equity_usdt, self.config.min_equity_usdt)
@@ -922,12 +927,16 @@ class ExecutionManager:
                         f"> min_equity={format_decimal_plain(self.config.min_equity_usdt)}."
                     )
 
-            # Publish position/order/margin/UPL cache & reconcile timestamp together AFTER balance update
+            # Publish position/order/margin/UPL cache & reconcile timestamp together AFTER balance update.
+            # Keep previous in_use_margin_usdt when balance fetch failed so stale frozenBal isn't mixed with new ts.
             now_reconcile_f = float(self._clock())
             self._last_exchange_positions = norm_positions
             self._last_exchange_pending_orders = norm_orders
             self._last_unrealized_pnl_usdt = sum_upl
-            self._last_in_use_margin_usdt = frozen_bal if frozen_bal is not None else sum_margin
+            if bal_snap is not None:
+                self._last_in_use_margin_usdt = frozen_bal if frozen_bal is not None else sum_margin
+            elif self._last_in_use_margin_usdt is None:
+                self._last_in_use_margin_usdt = sum_margin
             self._last_reconcile_ts = int(now_reconcile_f)
 
             # Soft-fail, throttled positions-history fetch (throttle tracks ATTEMPT ts to prevent error storms)
@@ -2213,9 +2222,12 @@ class ExecutionManager:
             "halted_assets": sorted(self._reconcile_halted_assets),
             "max_active_positions": int(self.config.max_active_positions),
             "last_reconcile_ts": int(self._last_reconcile_ts),
+            "last_balance_sync_ts": int(self._last_balance_sync_ts),
+            "balance_stale": bool(self._balance_stale),
             "in_use_margin_usdt": _dec_to_plain_or_none(self._last_in_use_margin_usdt),
             "unrealized_pnl_usdt": _dec_to_plain_or_none(self._last_unrealized_pnl_usdt),
             "open_positions_count": len(self._last_exchange_positions),
+            "non_usdt_positions_count": sum(1 for p in self._last_exchange_positions if not p.get("is_usdt_margined")),
             "open_orders_count": len(self._last_exchange_pending_orders),
             "summary_available": True,
             "summary_error": None,
@@ -2223,17 +2235,29 @@ class ExecutionManager:
             "status_counts": {},
             "last_error": None,
         }
-        if not self._verify_db_owner_for_hook():
+
+        def _summary_unavailable(err_text: str) -> dict[str, Any]:
             summary["db_owner_ok"] = bool(self._db_owner_ok)
-            summary["db_owner_error"] = self._db_owner_error
+            summary["db_owner_error"] = err_text
             summary["summary_available"] = False
-            summary["summary_error"] = self._db_owner_error or "DB ownership unverified"
+            summary["summary_error"] = err_text
             summary["active_slot_count"] = None
             summary["status_counts"] = None
             summary["last_error"] = None
             summary["open_positions_count"] = None
+            summary["non_usdt_positions_count"] = None
             summary["open_orders_count"] = None
             return summary
+
+        if not self._verify_db_owner_for_hook():
+            return _summary_unavailable(self._safe_error_msg(self._db_owner_error or "DB ownership unverified"))
+        if self.is_exchange_mode:
+            try:
+                ok_owner_ro, err_owner_ro, _, _ = self.store.read_dashboard_snapshot_ro(self.config.mode.value)
+            except Exception as exc:
+                return _summary_unavailable(self._safe_error_msg(exc))
+            if not ok_owner_ro:
+                return _summary_unavailable(self._safe_error_msg(err_owner_ro or "DB ownership unverified"))
         try:
             store_summary = self.store.get_status_summary(active_statuses=tuple(SLOT_HOLDING_STATUSES))
             last_err = store_summary.get("last_error")
@@ -2245,11 +2269,7 @@ class ExecutionManager:
         except Exception as exc:
             err_text = self._safe_error_msg(exc)
             logger.warning(f"[Execution.{self.config.mode.value}] Failed to read status summary: {err_text}")
-            summary["summary_available"] = False
-            summary["summary_error"] = err_text
-            summary["active_slot_count"] = None
-            summary["status_counts"] = None
-            summary["last_error"] = None
+            return _summary_unavailable(err_text)
         return summary
 
     def get_live_dashboard_snapshot(
@@ -2282,6 +2302,8 @@ class ExecutionManager:
             "unrealized_pnl": _dec_to_float(self._last_unrealized_pnl_usdt) if self._last_unrealized_pnl_usdt is not None else 0.0,
             "min_equity_usdt": format_decimal_plain(self.config.min_equity_usdt),
             "equity_floor_breached": bool(self._equity_floor_breached),
+            "last_balance_sync_ts": int(self._last_balance_sync_ts),
+            "balance_stale": bool(self._balance_stale),
         }
 
         def _degraded_payload(err_msg: str) -> dict[str, Any]:
@@ -2293,6 +2315,8 @@ class ExecutionManager:
                 "error": err_msg,
                 "last_updated": last_updated,
                 "last_reconcile_ts": int(self._last_reconcile_ts),
+                "last_balance_sync_ts": int(self._last_balance_sync_ts),
+                "balance_stale": bool(self._balance_stale),
                 "startup_reconciled": bool(self._startup_reconciled),
                 "halted_assets": sorted(self._reconcile_halted_assets),
                 "max_active_positions": int(self.config.max_active_positions),
@@ -2321,12 +2345,15 @@ class ExecutionManager:
                     "sample_size_warning": "Tạm thời chưa đọc được dữ liệu execution DB",
                 },
                 "open_positions": [],
+                "non_usdt_positions": [],
+                "non_usdt_positions_count": 0,
                 "open_orders": [],
                 "closed_positions": [],
+                "partial_closed_positions": [],
                 "recent_tracks": [],
             }
 
-        if self.store is None or not self._db_owner_ok:
+        if self.store is None or not self._verify_db_owner_for_hook():
             err_msg = self._safe_error_msg(self._db_owner_error or "DB ownership unverified")
             return _degraded_payload(err_msg)
 
@@ -2455,8 +2482,12 @@ class ExecutionManager:
                 p_copy["signal_key"] = matched_it.signal_key
                 p_copy["timeframe"] = matched_it.timeframe
                 p_copy["dca_count"] = int(ps.get("dca_count", 0) or 0)
-                p_copy["be_sl_active"] = bool(ps.get("be_sl_active", False))
-                p_copy["be_sl_price"] = str(ps.get("be_sl_price")) if ps.get("be_sl_price") else None
+                # BE SL is ONLY considered active/verified when a live conditional order exists on OKX;
+                # DB-only values are surfaced separately as `be_sl_planned_price`.
+                p_copy["be_sl_active"] = False
+                p_copy["be_sl_verified"] = False
+                p_copy["be_sl_price"] = None
+                p_copy["be_sl_planned_price"] = str(ps.get("be_sl_price")) if ps.get("be_sl_price") else None
                 p_copy["entry_type"] = matched_it.entry_type
             else:
                 p_copy["tracked"] = False
@@ -2464,7 +2495,9 @@ class ExecutionManager:
                 p_copy["timeframe"] = "--"
                 p_copy["dca_count"] = 0
                 p_copy["be_sl_active"] = False
+                p_copy["be_sl_verified"] = False
                 p_copy["be_sl_price"] = None
+                p_copy["be_sl_planned_price"] = None
                 p_copy["entry_type"] = None
 
             matched_tp_prices: list[str] = []
@@ -2478,8 +2511,9 @@ class ExecutionManager:
                     role_u = str(ord_item.get("role") or "").upper()
                     if role_u.startswith("TP") and ord_item.get("px"):
                         matched_tp_prices.append(str(ord_item["px"]))
-                    elif role_u == "BE_SL" and ord_item.get("trigger_px") and not p_copy["be_sl_price"]:
+                    elif role_u == "BE_SL" and ord_item.get("order_kind") == "conditional" and ord_item.get("trigger_px"):
                         p_copy["be_sl_active"] = True
+                        p_copy["be_sl_verified"] = True
                         p_copy["be_sl_price"] = str(ord_item["trigger_px"])
             p_copy["tp_orders_count"] = len(matched_tp_prices)
             p_copy["tp_prices"] = matched_tp_prices
@@ -2611,6 +2645,8 @@ class ExecutionManager:
             "error": None,
             "last_updated": last_updated,
             "last_reconcile_ts": int(self._last_reconcile_ts),
+            "last_balance_sync_ts": int(self._last_balance_sync_ts),
+            "balance_stale": bool(self._balance_stale),
             "startup_reconciled": bool(self._startup_reconciled),
             "halted_assets": sorted(self._reconcile_halted_assets),
             "max_active_positions": int(self.config.max_active_positions),
@@ -2640,6 +2676,7 @@ class ExecutionManager:
             },
             "open_positions": f_positions,
             "non_usdt_positions": non_usdt_positions,
+            "non_usdt_positions_count": len(non_usdt_positions),
             "open_orders": f_orders,
             "closed_positions": f_closed_all[:lim],
             "partial_closed_positions": partial_closed_positions[:lim],

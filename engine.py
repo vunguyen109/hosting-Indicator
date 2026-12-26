@@ -8163,6 +8163,7 @@ HTML_DASHBOARD = r"""<!DOCTYPE html>
         ✅ <strong>Dữ liệu thực tế OKX V5 Private API:</strong> Hiển thị trực tiếp vị thế đang mở, lệnh Limit/TP/SL đang treo, số dư ví và lịch sử đóng từ sàn OKX (tối đa 100 vị thế đã đóng gần nhất). Đã ẩn toàn bộ lệnh giả lập Paper Simulator.
       </div>
       <div class="perf-disclaimer" id="liveDriftAlert" style="display:none;margin-top:8px;border-color:rgba(239,68,68,0.45);background:rgba(239,68,68,0.12);color:#fca5a5;"></div>
+      <div class="perf-disclaimer" id="livePerfErrorBanner" style="display:none;margin-top:8px;border-color:rgba(239,68,68,0.45);background:rgba(239,68,68,0.12);color:#fca5a5;"></div>
       <div id="executionSummaryBar" class="perf-disclaimer" style="display:none;margin-top:8px;border-color:rgba(56,189,248,0.3);background:rgba(56,189,248,0.06);">
         <strong>⚙️ Execution Gateway:</strong>
         <span id="execSumMode">--</span> ·
@@ -8301,6 +8302,7 @@ HTML_DASHBOARD = r"""<!DOCTYPE html>
             </tbody>
           </table>
         </div>
+        <div id="liveNonUsdtNotice" style="display:none;margin-top:8px;padding:8px 12px;border-radius:6px;border:1px solid rgba(245,158,11,0.45);background:rgba(245,158,11,0.1);color:#fde68a;font-size:0.8rem;"></div>
       </div>
 
       <div id="liveOpenOrdersSection" style="display:none;margin-bottom:18px;">
@@ -8780,7 +8782,7 @@ HTML_DASHBOARD = r"""<!DOCTYPE html>
               'BRENT': '🛢️ Dầu Brent (BRENT)',
               'OIL': '🛢️ Dầu thô (USO)',
             };
-            const assetName = ASSET_TABLE_NAMES[asset] || asset;
+            const assetName = escapeHtml(ASSET_TABLE_NAMES[asset] || asset || '');
 
             let tfName = tf.includes('15') ? '15 Phút' : (tf.includes('4') ? '4 Giờ' : '1 Giờ');
 
@@ -8819,6 +8821,8 @@ HTML_DASHBOARD = r"""<!DOCTYPE html>
             free_cash: es.last_avail_usdt != null ? Number(es.last_avail_usdt) : null,
             locked_margin: es.in_use_margin_usdt != null ? Number(es.in_use_margin_usdt) : 0,
             unrealized_pnl: es.unrealized_pnl_usdt != null ? Number(es.unrealized_pnl_usdt) : 0,
+            balance_stale: Boolean(es.balance_stale),
+            last_balance_sync_ts: Number(es.last_balance_sync_ts || 0),
           }, true);
         } else {
           applyPerformanceViewMode(false, 'PAPER', []);
@@ -9051,7 +9055,7 @@ HTML_DASHBOARD = r"""<!DOCTYPE html>
             <span style="font-size:1.15rem;">🚫</span>
             <strong style="color:#fca5a5; font-size:0.95rem; text-transform:uppercase; letter-spacing:0.5px;">KHUYẾN NGHỊ ĐÃ VÔ HIỆU</strong>
           </div>
-          <p style="color:#fee2e2; font-size:0.85rem; margin:0 0 6px 0; line-height:1.4;">${validity.reason || 'Giá hiện tại đã vượt qua ngưỡng Thanh lý tham chiếu. Khuyến nghị này không còn hợp lệ.'}</p>
+          <p style="color:#fee2e2; font-size:0.85rem; margin:0 0 6px 0; line-height:1.4;">${escapeHtml(validity.reason || 'Giá hiện tại đã vượt qua ngưỡng Thanh lý tham chiếu. Khuyến nghị này không còn hợp lệ.')}</p>
           <p style="color:#fca5a5; font-size:0.75rem; margin:0; opacity:0.9;">⏳ Vui lòng chờ nến tiếp theo đóng cửa để hệ thống cập nhật khuyến nghị mới.</p>
         `;
         if (targetContainer) {
@@ -9066,9 +9070,9 @@ HTML_DASHBOARD = r"""<!DOCTYPE html>
         banner.innerHTML = `
           <div style="display:flex; align-items:center; gap:8px; margin-bottom:4px;">
             <span style="font-size:1.15rem;">🎯</span>
-            <strong style="color:#6ee7b7; font-size:0.95rem; text-transform:uppercase; letter-spacing:0.5px;">VÙNG ENTRY ĐÃ ĐẠT ${newZoneStr ? `(${newZoneStr})` : ''}</strong>
+            <strong style="color:#6ee7b7; font-size:0.95rem; text-transform:uppercase; letter-spacing:0.5px;">VÙNG ENTRY ĐÃ ĐẠT ${newZoneStr ? `(${escapeHtml(newZoneStr)})` : ''}</strong>
           </div>
-          <p style="color:#d1fae5; font-size:0.85rem; margin:0 0 4px 0; line-height:1.4;">${validity.reason || 'Vùng chờ Entry đã thay đổi theo chỉ báo mới nhất. Giá hiện tại đã nằm trong vùng này — có thể cân nhắc vào lệnh ngay.'}</p>
+          <p style="color:#d1fae5; font-size:0.85rem; margin:0 0 4px 0; line-height:1.4;">${escapeHtml(validity.reason || 'Vùng chờ Entry đã thay đổi theo chỉ báo mới nhất. Giá hiện tại đã nằm trong vùng này — có thể cân nhắc vào lệnh ngay.')}</p>
         `;
         if (targetContainer) {
           targetContainer.prepend(banner);
@@ -9081,7 +9085,7 @@ HTML_DASHBOARD = r"""<!DOCTYPE html>
         banner.innerHTML = `
           <div style="display:flex; align-items:center; gap:8px;">
             <span style="font-size:1rem;">⚠️</span>
-            <span style="color:#fef08a; font-size:0.85rem; line-height:1.4;">${validity.reason || 'Vùng chờ Entry đã dịch chuyển theo EMA20 mới.'}</span>
+            <span style="color:#fef08a; font-size:0.85rem; line-height:1.4;">${escapeHtml(validity.reason || 'Vùng chờ Entry đã dịch chuyển theo EMA20 mới.')}</span>
           </div>
         `;
         if (targetContainer) {
@@ -9095,7 +9099,7 @@ HTML_DASHBOARD = r"""<!DOCTYPE html>
         banner.innerHTML = `
           <div style="display:flex; align-items:center; gap:8px;">
             <span style="font-size:1rem;">⚠️</span>
-            <span style="color:#fef08a; font-size:0.85rem; line-height:1.4;">${validity.reason || 'Giá đã trôi khá xa kể từ lúc tính khuyến nghị. Cân nhắc chờ cập nhật mới.'}</span>
+            <span style="color:#fef08a; font-size:0.85rem; line-height:1.4;">${escapeHtml(validity.reason || 'Giá đã trôi khá xa kể từ lúc tính khuyến nghị. Cân nhắc chờ cập nhật mới.')}</span>
           </div>
         `;
         if (targetContainer) {
@@ -9462,12 +9466,49 @@ HTML_DASHBOARD = r"""<!DOCTYPE html>
     }
 
     function renderPerformanceUnavailable(errMsg, isExchangeLive, modeLabel) {
-      applyPerformanceViewMode(isExchangeLive, modeLabel, []);
+      applyPerformanceViewMode(
+        isExchangeLive,
+        modeLabel,
+        (cachedSnapshot && cachedSnapshot.execution_summary && cachedSnapshot.execution_summary.halted_assets) || []
+      );
       const safeErr = escapeHtml(errMsg || 'Tạm thời không tải được dữ liệu.');
-      const driftEl = document.getElementById('liveDriftAlert');
-      if (driftEl && isExchangeLive) {
-        driftEl.style.display = 'block';
-        driftEl.textContent = `⚠️ Không thể tải dữ liệu thực tế từ Execution DB: ${errMsg || 'Lỗi máy chủ'}`;
+      const perfErrEl = document.getElementById('livePerfErrorBanner');
+      if (perfErrEl) {
+        perfErrEl.style.display = 'block';
+        perfErrEl.textContent = `⚠️ Không thể tải dữ liệu hiệu suất: ${errMsg || 'Lỗi máy chủ'}`;
+      }
+      // Clear stale filtered KPIs, SVG chart, and timestamp (never touch wallet KPIs owned by execution_summary)
+      const setTxt = (id, val, cls) => {
+        const el = document.getElementById(id);
+        if (!el) return;
+        el.textContent = val;
+        if (cls !== undefined) el.className = cls;
+      };
+      setTxt('kpiNetPnlUsdt', '--', 'kpi-val val-muted');
+      setTxt('kpiNetPnlSub', 'Không có dữ liệu');
+      setTxt('kpiAvgRoiMargin', '--', 'kpi-val val-muted');
+      setTxt('kpiLiquidatedCount', '--', 'kpi-val val-muted');
+      setTxt('kpiPendingExpiredSub', 'Pending Expired: --');
+      setTxt('kpiProfitFactor', '--', 'kpi-val val-muted');
+      setTxt('kpiProfitFactorSub', 'Không có dữ liệu');
+      setTxt('kpiExpectancy', '--', 'kpi-val val-muted');
+      setTxt('kpiMaxDrawdown', '--', 'kpi-val val-muted');
+      setTxt('kpiWinRate', '--', 'kpi-val val-muted');
+      setTxt('kpiWinCountSub', '--');
+      setTxt('kpiFillRate', '--', 'kpi-val val-muted');
+      setTxt('kpiSampleSize', '--', 'kpi-val val-muted');
+      setTxt('kpiSampleSizeSub', 'Tạm thời không khả dụng');
+      setTxt('perfLastUpdated', '--');
+      const warnBadge = document.getElementById('sampleWarningBadge');
+      if (warnBadge) warnBadge.style.display = 'none';
+      const svg = document.getElementById('equitySvg');
+      if (svg) {
+        svg.innerHTML = `<line x1="0" y1="110" x2="800" y2="110" stroke="#334155" stroke-dasharray="4,4" /><text x="400" y="115" fill="#f87171" font-size="13" text-anchor="middle">${safeErr}</text>`;
+      }
+      const nonUsdtEl = document.getElementById('liveNonUsdtNotice');
+      if (nonUsdtEl) {
+        nonUsdtEl.style.display = 'none';
+        nonUsdtEl.textContent = '';
       }
       const clearRow = (id, cols) => {
         const el = document.getElementById(id);
@@ -9477,12 +9518,9 @@ HTML_DASHBOARD = r"""<!DOCTYPE html>
         clearRow('liveOpenPositionsTbody', 13);
         clearRow('liveOpenOrdersTbody', 9);
         clearRow('liveClosedPositionsTbody', 9);
-        const c1 = document.getElementById('liveOpenPositionsCount');
-        const c2 = document.getElementById('liveOpenOrdersCount');
-        const c3 = document.getElementById('liveClosedPositionsCount');
-        if (c1) c1.textContent = '--';
-        if (c2) c2.textContent = '--';
-        if (c3) c3.textContent = '--';
+        setTxt('liveOpenPositionsCount', '--');
+        setTxt('liveOpenOrdersCount', '--');
+        setTxt('liveClosedPositionsCount', '--');
       } else {
         clearRow('recentTracksTbody', 11);
       }
@@ -9557,9 +9595,18 @@ HTML_DASHBOARD = r"""<!DOCTYPE html>
         fcEl.textContent = `$${Number(w.free_cash).toFixed(2)}`;
       }
       if (fcSub) {
-        fcSub.textContent = isLiveExchange
-          ? 'Vốn khả dụng thực OKX (Available)'
-          : 'Vốn khả dụng mô phỏng (x5 · 15%)';
+        if (isLiveExchange) {
+          if (w.balance_stale) {
+            const staleDt = w.last_balance_sync_ts && Number(w.last_balance_sync_ts) > 0
+              ? ` (cập nhật ${new Date(Number(w.last_balance_sync_ts) * 1000).toISOString().replace('T', ' ').slice(11, 19)} UTC)`
+              : '';
+            fcSub.textContent = `⚠️ Số dư cũ — lỗi đồng bộ OKX${staleDt}`;
+          } else {
+            fcSub.textContent = 'Vốn khả dụng thực OKX (Available)';
+          }
+        } else {
+          fcSub.textContent = 'Vốn khả dụng mô phỏng (x5 · 15%)';
+        }
       }
     }
 
@@ -9646,12 +9693,18 @@ HTML_DASHBOARD = r"""<!DOCTYPE html>
       }
       const syncEl = document.getElementById('execSumSync');
       if (syncEl) {
+        const parts = [];
         if (es.last_reconcile_ts && Number(es.last_reconcile_ts) > 0) {
           const dt = new Date(Number(es.last_reconcile_ts) * 1000);
-          syncEl.textContent = ` · Đồng bộ OKX: ${dt.toISOString().replace('T', ' ').slice(0, 19)} UTC`;
-        } else {
-          syncEl.textContent = '';
+          parts.push(`Đồng bộ OKX: ${dt.toISOString().replace('T', ' ').slice(0, 19)} UTC`);
         }
+        if (es.balance_stale) {
+          const bDt = es.last_balance_sync_ts && Number(es.last_balance_sync_ts) > 0
+            ? new Date(Number(es.last_balance_sync_ts) * 1000).toISOString().replace('T', ' ').slice(0, 19) + ' UTC'
+            : 'chưa có';
+          parts.push(`⚠️ Số dư cũ (${bDt})`);
+        }
+        syncEl.textContent = parts.length > 0 ? ` · ${parts.join(' · ')}` : '';
       }
       if (countsEl) {
         const sc = es.status_counts || {};
@@ -9679,6 +9732,11 @@ HTML_DASHBOARD = r"""<!DOCTYPE html>
 
     function renderPerformance(data) {
       if (!data || !data.metrics) return;
+      const perfErrEl = document.getElementById('livePerfErrorBanner');
+      if (perfErrEl) {
+        perfErrEl.style.display = 'none';
+        perfErrEl.textContent = '';
+      }
       const m = data.metrics;
       const isExchangeLive = (data.tracking_mode === 'exchange_live' || data.tracking_mode === 'exchange_testnet');
       if (!isExchangeLive) {
@@ -9777,7 +9835,7 @@ HTML_DASHBOARD = r"""<!DOCTYPE html>
 
       if (isExchangeLive) {
         renderEquitySvgUsdt(m.equity_curve_usdt || []);
-        renderLiveOpenPositions(data.open_positions || []);
+        renderLiveOpenPositions(data.open_positions || [], data.non_usdt_positions || []);
         renderLiveOpenOrders(data.open_orders || []);
         renderLiveClosedPositions(data.closed_positions || []);
       } else {
@@ -9853,13 +9911,35 @@ HTML_DASHBOARD = r"""<!DOCTYPE html>
       return '$' + n.toLocaleString(undefined, {minimumFractionDigits: 2, maximumFractionDigits: 4});
     }
 
-    function renderLiveOpenPositions(positions) {
+    function renderLiveOpenPositions(positions, nonUsdtPositions = []) {
       const tbody = document.getElementById('liveOpenPositionsTbody');
       const cntEl = document.getElementById('liveOpenPositionsCount');
-      if (cntEl) cntEl.textContent = `${positions.length} vị thế`;
+      const nonUsdtEl = document.getElementById('liveNonUsdtNotice');
+      const nonList = Array.isArray(nonUsdtPositions) ? nonUsdtPositions : [];
+      if (cntEl) {
+        cntEl.textContent = nonList.length > 0
+          ? `${positions.length} vị thế USDT · ${nonList.length} ngoài USDT`
+          : `${positions.length} vị thế`;
+      }
+      if (nonUsdtEl) {
+        if (nonList.length > 0) {
+          const itemsTxt = nonList.map(np => {
+            const dTxt = String(np.direction).toUpperCase() === 'BUY' ? 'LONG' : 'SHORT';
+            return `${np.inst_id} (${np.ccy || 'non-USDT'} · ${dTxt} ${np.size_contracts} · DRIFT/ngoài phạm vi USDT)`;
+          }).join('; ');
+          nonUsdtEl.style.display = 'block';
+          nonUsdtEl.textContent = `⚠️ Có ${nonList.length} vị thế ngoài USDT đang mở trên OKX (không cộng vào KPI USDT): ${itemsTxt}`;
+        } else {
+          nonUsdtEl.style.display = 'none';
+          nonUsdtEl.textContent = '';
+        }
+      }
       if (!tbody) return;
       if (!positions || positions.length === 0) {
-        tbody.innerHTML = '<tr><td colspan="13" style="text-align:center;color:var(--text-muted);padding:20px;">Hiện không có vị thế mở nào trên OKX.</td></tr>';
+        const emptyMsg = nonList.length > 0
+          ? `Không có vị thế USDT-SWAP; có ${nonList.length} vị thế ngoài USDT (xem cảnh báo bên dưới).`
+          : 'Hiện không có vị thế mở nào trên OKX.';
+        tbody.innerHTML = `<tr><td colspan="13" style="text-align:center;color:var(--text-muted);padding:20px;">${escapeHtml(emptyMsg)}</td></tr>`;
         return;
       }
       tbody.innerHTML = positions.map(p => {
@@ -9870,9 +9950,11 @@ HTML_DASHBOARD = r"""<!DOCTYPE html>
         const roi = p.upl_ratio_pct != null ? Number(p.upl_ratio_pct) : null;
         const uplCol = upl > 0 ? 'var(--green)' : (upl < 0 ? 'var(--red)' : 'var(--text-muted)');
         const uplStr = `${upl > 0 ? '+' : ''}$${upl.toFixed(2)}` + (roi != null ? ` (${roi > 0 ? '+' : ''}${roi.toFixed(2)}%)` : '');
-        const slHtml = (p.be_sl_active && p.be_sl_price)
+        const slHtml = (p.be_sl_verified && p.be_sl_price)
           ? `<span style="color:var(--green);font-size:0.78rem;font-weight:600;">🛡️ ${_fmtPx(p.be_sl_price)}</span>`
-          : '<span style="color:var(--text-muted);font-size:0.75rem;">Chưa bật</span>';
+          : (p.be_sl_planned_price
+              ? `<span style="color:#fbbf24;font-size:0.75rem;font-weight:600;">⚠️ Chưa xác minh (DB: ${_fmtPx(p.be_sl_planned_price)})</span>`
+              : '<span style="color:var(--text-muted);font-size:0.75rem;">Chưa bật</span>');
         const tpList = Array.isArray(p.tp_prices) ? p.tp_prices : [];
         const tpHtml = tpList.length > 0
           ? `<span style="font-size:0.75rem;color:#cbd5e1;">${tpList.length} lệnh (${tpList.map(x => _fmtPx(x)).join(' / ')})</span>`
@@ -10046,11 +10128,15 @@ HTML_DASHBOARD = r"""<!DOCTYPE html>
         <polygon points="${areaCoords}" fill="url(#${gradId})" />
         <polyline fill="none" stroke="${strokeColor}" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" points="${coords}" />
 
-        ${points.map((p, i) => `
-          <circle cx="${toX(i)}" cy="${toY(p.cumulative_r)}" r="3" fill="${p.cumulative_r >= 0 ? '#10b981' : '#ef4444'}" stroke="#090d16" stroke-width="1.5">
-            <title>Lệnh ${i}: ${p.cumulative_r >= 0 ? '+' : ''}${p.cumulative_r}R</title>
+        ${points.map((p, i) => {
+          const rawR = Number(p.cumulative_r);
+          const safeR = Number.isFinite(rawR) ? rawR : 0;
+          return `
+          <circle cx="${toX(i)}" cy="${toY(safeR)}" r="3" fill="${safeR >= 0 ? '#10b981' : '#ef4444'}" stroke="#090d16" stroke-width="1.5">
+            <title>Lệnh ${i}: ${safeR >= 0 ? '+' : ''}${safeR.toFixed(2)}R</title>
           </circle>
-        `).join('')}
+        `;
+        }).join('')}
 
         <text x="${toX(points.length - 1)}" y="${H - 8}" fill="#94a3b8" font-size="11" text-anchor="middle">Lệnh #${points.length - 1}</text>
       `;

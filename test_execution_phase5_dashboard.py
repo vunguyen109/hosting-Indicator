@@ -83,6 +83,11 @@ class _FakePhase5Exchange(FakeOKXLiveExchange):
 
         if method.upper() == "GET" and path == "/api/v5/account/balance" and (self.custom_frozen_bal is not None or self.extra_bal_fields):
             self.requests.append({"method": method, "url": url, "headers": dict(headers), "body": body_str})
+            fault = self._pop_fault("GET:/api/v5/account/balance")
+            if isinstance(fault, BaseException):
+                raise fault
+            if isinstance(fault, tuple):
+                return fault
             detail: dict[str, Any] = {
                 "ccy": "USDT",
                 "availBal": self.usdt_avail,
@@ -448,11 +453,14 @@ class Phase5LiveDashboardTests(unittest.TestCase):
             self.assertTrue((await mgr.reconcile_and_process_cancellations())["reconciled"])
             self.assertEqual(ex.positions_history_calls, 1)
 
-            # Major 3: Timeout at t+60s updates attempt ts, so t+61s MUST NOT retry immediately
+            # Major 3: Timeout at t+60s updates attempt ts, retains cached closed_positions immediately, and t+61s MUST NOT retry
             self.clock.now += 45.0
             ex.queue_fault("GET:/api/v5/account/positions-history", asyncio.TimeoutError("hist timeout"))
             self.assertTrue((await mgr.reconcile_and_process_cancellations())["reconciled"])
             self.assertEqual(ex.positions_history_calls, 2)
+            cached_after_to = mgr.get_live_dashboard_snapshot()
+            self.assertEqual(len(cached_after_to["closed_positions"]), 3)
+            self.assertAlmostEqual(cached_after_to["metrics"]["net_pnl_usdt"], 4.0, places=4)
             self.clock.now += 1.0
             self.assertTrue((await mgr.reconcile_and_process_cancellations())["reconciled"])
             self.assertEqual(ex.positions_history_calls, 2)
@@ -467,6 +475,7 @@ class Phase5LiveDashboardTests(unittest.TestCase):
             self.assertEqual(len(snap["open_positions"]), 3)
             self.assertEqual(len(snap["non_usdt_positions"]), 1)
             self.assertEqual(snap["non_usdt_positions"][0]["inst_id"], "BTC-USD-SWAP")
+            self.assertEqual(snap["non_usdt_positions_count"], 1)
             self.assertEqual(len(snap["open_orders"]), 9)
             self.assertEqual(len(snap["closed_positions"]), 3)
             self.assertEqual(len(snap["partial_closed_positions"]), 4)
@@ -475,6 +484,16 @@ class Phase5LiveDashboardTests(unittest.TestCase):
             self.assertEqual(snap["wallet"]["free_cash"], 67.73)
             self.assertEqual(snap["wallet"]["locked_margin"], 36.81)
             self.assertAlmostEqual(snap["wallet"]["unrealized_pnl"], -2.84, places=2)
+            self.assertFalse(snap["balance_stale"])
+            ok_bal_ts = snap["last_balance_sync_ts"]
+            self.assertGreater(ok_bal_ts, 0)
+
+            eth_pos = next(p for p in snap["open_positions"] if p["asset"] == "ETH")
+            self.assertTrue(eth_pos["tracked"])
+            self.assertTrue(eth_pos["be_sl_verified"])
+            self.assertTrue(eth_pos["be_sl_active"])
+            self.assertEqual(eth_pos["be_sl_price"], "1561.81")
+            self.assertEqual(eth_pos["tp_orders_count"], 2)
 
             m = snap["metrics"]
             self.assertAlmostEqual(m["net_pnl_usdt"], 4.0, places=4)
@@ -495,6 +514,15 @@ class Phase5LiveDashboardTests(unittest.TestCase):
             btc_closed = next(c for c in snap["closed_positions"] if c["asset"] == "BTC")
             self.assertEqual(btc_closed["timeframe"], "4h")
 
+            # Restored asset + direction filter check (ETH BUY across multi-asset sample)
+            f_eth = mgr.get_live_dashboard_snapshot(asset="ETH", direction="BUY")
+            self.assertEqual([p["asset"] for p in f_eth["open_positions"]], ["ETH"])
+            self.assertEqual(len(f_eth["open_orders"]), 3)
+            self.assertEqual(f_eth["closed_positions"], [])
+            self.assertEqual(f_eth["metrics"]["closed_count"], 0)
+            self.assertEqual(f_eth["metrics"]["net_pnl_usdt"], 0.0)
+            self.assertAlmostEqual(f_eth["metrics"]["entry_fill_rate_pct"], 100.0, places=2)
+
             # Timeframe filtering: tf=4h returns BTC closed + BRENT expired only
             f_4h = mgr.get_live_dashboard_snapshot(timeframe="4h")
             self.assertEqual(f_4h["metrics"]["closed_count"], 1)
@@ -510,6 +538,21 @@ class Phase5LiveDashboardTests(unittest.TestCase):
             await mgr.reconcile_and_process_cancellations()
             # Sum of USDT position margins only: 9.37 + 15.10 + 15.17 = 39.64 (excludes BTC-USD-SWAP 0.5)
             self.assertAlmostEqual(mgr.get_live_dashboard_snapshot()["wallet"]["locked_margin"], 39.64, places=2)
+
+            # Major 4 (Round 2): Balance timeout keeps last_balance_sync_ts & flags balance_stale=True
+            ok_bal_ts = mgr.get_live_dashboard_snapshot()["last_balance_sync_ts"]
+            self.clock.now += 60.0
+            ex.queue_fault("GET:/api/v5/account/balance", asyncio.TimeoutError("bal timeout"))
+            r_bal_err = await mgr.reconcile_and_process_cancellations()
+            self.assertFalse(r_bal_err["reconciled"])
+            stale_snap = mgr.get_live_dashboard_snapshot()
+            self.assertTrue(stale_snap["balance_stale"])
+            self.assertEqual(stale_snap["last_balance_sync_ts"], ok_bal_ts)
+            self.assertTrue(mgr.get_status_summary()["balance_stale"])
+            self.assertEqual(mgr.get_status_summary()["last_balance_sync_ts"], ok_bal_ts)
+            self.assertEqual(stale_snap["wallet"]["total_equity"], 104.55)
+            self.assertEqual(stale_snap["wallet"]["free_cash"], 67.73)
+            self.assertAlmostEqual(stale_snap["wallet"]["locked_margin"], 39.64, places=2)
 
             await mgr.close()
 
@@ -590,6 +633,47 @@ class Phase5LiveDashboardTests(unittest.TestCase):
             self.assertFalse(btc_pos["tracked"])
             self.assertEqual(len(mgr.get_live_dashboard_snapshot(direction="BUY")["open_orders"]), 1)
             self.assertEqual(len(mgr.get_live_dashboard_snapshot(direction="SELL")["open_orders"]), 0)
+
+            # Major 2 (Round 2): BE SL verified strictly against live conditional order (trigger 1510 overrides DB 1500;
+            # DB-only BE SL without live conditional order reports be_sl_verified=False & be_sl_planned_price="1500")
+            mgr.store.update_position_state(ek_long, {"be_sl_active": True, "be_sl_price": "1500"}, now_ts=now_ts)
+            snap_no_cond = mgr.get_live_dashboard_snapshot()
+            eth_no_cond = next(p for p in snap_no_cond["open_positions"] if p["asset"] == "ETH" and p["direction"] == "BUY")
+            self.assertFalse(eth_no_cond["be_sl_active"])
+            self.assertFalse(eth_no_cond["be_sl_verified"])
+            self.assertIsNone(eth_no_cond["be_sl_price"])
+            self.assertEqual(eth_no_cond["be_sl_planned_price"], "1500")
+
+            ek_intent = mgr.store.get_intent_by_signal_key(ek_long)
+            assert ek_intent is not None
+            mgr.store.upsert_child_order(
+                intent_id=ek_intent.intent_id,
+                signal_key=ek_long,
+                role="BE_SL",
+                order_data={
+                    "inst_id": "ETH-USDT-SWAP",
+                    "cl_ord_id": make_client_order_id(ek_long, "BE_SL"),
+                    "side": "sell",
+                    "pos_side": "long",
+                    "ord_type": "conditional",
+                    "td_mode": "isolated",
+                    "px": "1510",
+                    "sz": "2",
+                    "exchange_state": "live",
+                },
+                now_ts=now_ts,
+            )
+            mgr._last_exchange_pending_orders.append({
+                "order_kind": "conditional", "ord_id": "a_be", "cl_ord_id": make_client_order_id(ek_long, "BE_SL"),
+                "inst_id": "ETH-USDT-SWAP", "asset": "ETH", "side": "sell", "pos_side": "long",
+                "ord_type": "conditional", "px": "MARKET", "trigger_px": "1510", "sz": "2",
+                "filled_sz": "0", "reduce_only": True, "state": "live", "c_time_ms": 1700000200000, "created_at_str": "",
+            })
+            snap_with_cond = mgr.get_live_dashboard_snapshot()
+            eth_cond = next(p for p in snap_with_cond["open_positions"] if p["asset"] == "ETH" and p["direction"] == "BUY")
+            self.assertTrue(eth_cond["be_sl_active"])
+            self.assertTrue(eth_cond["be_sl_verified"])
+            self.assertEqual(eth_cond["be_sl_price"], "1510")
             await mgr.close()
 
         asyncio.run(_run())
@@ -634,9 +718,13 @@ class Phase5LiveDashboardTests(unittest.TestCase):
             self.assertEqual(perf_live["tracking_mode"], "exchange_live")
             self.assertEqual(len(perf_live["open_positions"]), 3)
             self.assertEqual(perf_live["recent_tracks"], [])
+            # Restored halted_assets drift assertion (all 3 mock positions have no DB intent)
+            self.assertEqual(sorted(perf_live["halted_assets"]), ["BTC", "ETH", "XAU"])
+            self.assertEqual(sorted(snap_live["execution_summary"]["halted_assets"]), ["BTC", "ETH", "XAU"])
             await mgr.close()
 
-            # 2) REAL cross-owner DB file (TESTNET DB opened by LIVE) -> 503 degraded
+            # 2) REAL cross-owner DB file (TESTNET DB opened by LIVE) -> 503 degraded;
+            #    and unarmed LIVE direct call to get_live_dashboard_snapshot() -> degraded
             tn_db = str(Path(self._tmp.name) / "real_tn_owner.db")
             ExecutionStore(tn_db).claim_mode_owner("TESTNET", now_ts=1_700_003_600)
             pub, _ = _make_offline_okx_client(self.clock)
@@ -647,7 +735,13 @@ class Phase5LiveDashboardTests(unittest.TestCase):
             self.assertFalse(json.loads(resp_cross.text)["summary_available"])
             await live_on_tn.close()
 
-            # 3) Unowned DB with only CLOSED_EXCHANGE opened by TESTNET -> 503 degraded
+            live_owned_db = str(Path(self._tmp.name) / "live_owned_unarmed.db")
+            ExecutionStore(live_owned_db).claim_mode_owner("LIVE", now_ts=1_700_003_600)
+            unarmed_live = ExecutionManager(_make_live_config(db_path=live_owned_db, live_armed=False), okx_client=pub, clock=self.clock)
+            self.assertFalse(unarmed_live.get_live_dashboard_snapshot()["summary_available"])
+            await unarmed_live.close()
+
+            # 3) Unowned DB with only CLOSED_EXCHANGE opened by TESTNET -> BOTH /api/performance (503) AND /api/snapshot degraded
             unowned_db = str(Path(self._tmp.name) / "unowned_closed.db")
             _seed_intent_and_orders(
                 ExecutionStore(unowned_db), "BTC", "4h", "BUY", 1_699_900_000, IntentStatus.CLOSED_EXCHANGE.value, "45000", 1_700_003_600
@@ -664,6 +758,9 @@ class Phase5LiveDashboardTests(unittest.TestCase):
             resp_unowned = await srv.handle_performance(_MockReq())
             self.assertEqual(resp_unowned.status, 503)
             self.assertFalse(json.loads(resp_unowned.text)["summary_available"])
+            snap_unowned = json.loads((await srv.handle_snapshot(_MockReq())).text)
+            self.assertFalse(snap_unowned["execution_summary"]["summary_available"])
+            self.assertIsNone(snap_unowned["execution_summary"]["active_slot_count"])
             await tn_on_unowned.close()
 
             # 4) OFF mode keeps Paper snapshot & default limit=20
@@ -723,6 +820,10 @@ class Phase5LiveDashboardTests(unittest.TestCase):
         self.assertTrue(len(scripts) >= 1)
         js_code = scripts[-1]
 
+        # Restored explicit `node --check` via stdin
+        chk = subprocess.run([node_bin, "--check", "-"], input=js_code, capture_output=True, text=True, timeout=15)
+        self.assertEqual(chk.returncode, 0, msg=f"node --check failed: {chk.stderr}")
+
         harness = r"""
 const elements = {};
 function mkEl(id) {
@@ -733,11 +834,14 @@ function mkEl(id) {
     getAttribute(k) { return this.attrs[k] || ''; },
     classList: { toggle() {} },
     querySelectorAll() { return []; },
+    querySelector() { return null; },
+    prepend() {},
   };
 }
 global.document = {
   getElementById(id) { if (!elements[id]) elements[id] = mkEl(id); return elements[id]; },
   querySelectorAll() { return []; },
+  createElement(tag) { const el = mkEl(tag); global.__lastCreated = el; return el; },
 };
 global.window = { addEventListener() {} };
 global.console = { warn() {}, error() {}, log() {} };
@@ -747,7 +851,7 @@ global.LightweightCharts = { createChart() { return { addCandlestickSeries() { r
 global.sessionStorage = { getItem() { return ''; }, setItem() {}, removeItem() {} };
 """ + js_code + r"""
 (async () => {
-  // 1) Paper XSS escaping
+  // 1) Paper XSS escaping + SVG cumulative_r sanitization
   renderRecentTracks([{
     status: 'open', direction: 'BUY', asset: '<b>BTC</b>', timeframe: '1h',
     confidence: 'Cao', confidence_score: 4, result_note: '<b>audit</b>',
@@ -757,48 +861,91 @@ global.sessionStorage = { getItem() { return ''; }, setItem() {}, removeItem() {
   if (paperHtml.includes('<b>audit</b>') || paperHtml.includes('<b>BTC</b>')) {
     throw new Error('XSS leaked in paper table: ' + paperHtml);
   }
-  if (!paperHtml.includes('&lt;b&gt;audit&lt;/b&gt;')) {
-    throw new Error('Expected escaped audit text');
+  renderEquitySvg([{ cumulative_r: '<b>probe</b>' }]);
+  if (document.getElementById('equitySvg').innerHTML.includes('<b>probe</b>')) {
+    throw new Error('XSS leaked in Paper SVG tooltip');
   }
 
-  // 2) LIVE wallet set from execution_summary must NOT be overwritten by stale renderPerformance()
+  // 2) Unknown asset name in snapshot table & validity.reason in advice banner escaped
+  nextFetchResp = {
+    ok: true, status: 200, async json() {
+      return {
+        indicators: { '<b>probe</b>': { '1h': { close: 10, rsi: 50, rsi_zone: 'NEUTRAL' } } },
+        advice: { '<b>probe</b>': { '1h': { action: 'BUY', entry_type: 'now', entry_price: 10, validity: { status: 'invalidated', reason: '<b>probe</b>' }, reasoning: [] } } },
+        signals: [],
+        execution_summary: { mode: 'LIVE', enabled: true, live_armed: true, halted_assets: [], last_equity_usdt: '105.00', last_avail_usdt: '70.00' },
+      };
+    }
+  };
+  currentAsset = '<b>probe</b>';
+  currentTimeframe = '1h';
+  await updateDashboard();
+  if (document.getElementById('indicatorsTbody').innerHTML.includes('<b>probe</b>')) {
+    throw new Error('XSS leaked in unknown asset name');
+  }
+  if (global.__lastCreated && global.__lastCreated.innerHTML.includes('<b>probe</b>')) {
+    throw new Error('XSS leaked in validity.reason banner');
+  }
+
+  // 3) LIVE wallet set from execution_summary must NOT be overwritten by stale renderPerformance()
   document.getElementById('kpiTotalEquity').textContent = '$105.00';
   document.getElementById('kpiFreeCash').textContent = '$70.00';
-  cachedSnapshot = { execution_summary: { mode: 'LIVE', enabled: true, live_armed: true, last_equity_usdt: '105.00', last_avail_usdt: '70.00' } };
+  cachedSnapshot = { execution_summary: { mode: 'LIVE', enabled: true, live_armed: true, halted_assets: [], last_equity_usdt: '105.00', last_avail_usdt: '70.00' } };
   renderPerformance({
     status: 'ok', mode: 'LIVE', tracking_mode: 'exchange_live', summary_available: true,
+    last_updated: '2026-12-26 16:00:00 UTC',
     halted_assets: [],
     wallet: { total_equity: 99.0, free_cash: 50.0, locked_margin: 10.0, unrealized_pnl: 0.0 },
     metrics: {
       total_equity: 99.0, free_cash: 50.0, locked_margin: 10.0, unrealized_pnl: 0.0,
-      net_pnl_usdt: 1.0, total_fees_paid: 0.1, avg_roi_margin_pct: 1.0,
+      net_pnl_usdt: 42.0, total_fees_paid: 0.1, avg_roi_margin_pct: 1.0,
       liquidated_count: 0, pending_expired_count: 0,
-      win_count: 1, loss_count: 0, closed_count: 2, win_rate_pct: 50.0,
-      profit_factor: null, expectancy_usdt: 0.5, max_drawdown_usdt: 0.0,
-      entry_fill_rate_pct: 100.0, equity_curve_usdt: [], sample_size_warning: 'warn',
+      win_count: 1, loss_count: 0, closed_count: 2, win_rate_pct: 100.0,
+      profit_factor: null, expectancy_usdt: 21.0, max_drawdown_usdt: 0.0,
+      entry_fill_rate_pct: 100.0, equity_curve_usdt: [{ cumulative_usdt: 42, asset: 'ETH', closed_at_str: 't' }], sample_size_warning: 'warn',
     },
-    open_positions: [{ inst_id: 'ETH-USDT-SWAP', asset: '<img>', direction: 'BUY', size_contracts: '1', avg_px: '1500', mark_px: '1510', upl: '1', tracked: true, tp_prices: [] }],
+    open_positions: [{ inst_id: 'ETH-USDT-SWAP', asset: '<img>', direction: 'BUY', size_contracts: '1', avg_px: '1500', mark_px: '1510', upl: '1', tracked: true, be_sl_verified: false, be_sl_planned_price: '1500', tp_prices: [] }],
+    non_usdt_positions: [],
     open_orders: [], closed_positions: [],
   });
   if (document.getElementById('kpiTotalEquity').textContent !== '$105.00') {
     throw new Error('Stale performance overwrote LIVE equity!');
   }
-  // Minor: breakeven trade shows 1 thắng / 2 lệnh đóng
   if (document.getElementById('kpiWinCountSub').textContent !== '1 thắng / 2 lệnh đóng') {
     throw new Error('Wrong win count denom: ' + document.getElementById('kpiWinCountSub').textContent);
+  }
+  if (!document.getElementById('liveOpenPositionsTbody').innerHTML.includes('Chưa xác minh')) {
+    throw new Error('Expected unverified BE SL label');
   }
   if (document.getElementById('liveOpenPositionsTbody').innerHTML.includes('<img>')) {
     throw new Error('XSS leaked in live positions table');
   }
 
-  // 3) 503 clears stale rows and shows error; subsequent 200 recovers
+  // 4) Non-USDT-only position notice visible
+  renderLiveOpenPositions([], [{ inst_id: 'BTC-USD-SWAP', ccy: 'BTC', direction: 'BUY', size_contracts: '1' }]);
+  if (!document.getElementById('liveNonUsdtNotice').textContent.includes('BTC-USD-SWAP')) {
+    throw new Error('Non-USDT position warning missing');
+  }
+  if (!document.getElementById('liveOpenPositionsTbody').innerHTML.includes('ngoài USDT')) {
+    throw new Error('Empty USDT message should reference non-USDT position');
+  }
+
+  // 5) 503 clears stale KPIs, SVG, timestamp, rows; error banner survives snapshot update without halted_assets; recovers on 200
   nextFetchResp = { ok: false, status: 503, async json() { return { tracking_mode: 'exchange_live', mode: 'LIVE', summary_available: false, error: 'DB mismatch' }; } };
   await fetchPerformanceData();
   if (document.getElementById('liveOpenPositionsTbody').innerHTML.includes('ETH-USDT-SWAP')) {
     throw new Error('503 did not clear stale live positions row');
   }
-  if (!document.getElementById('liveDriftAlert').textContent.includes('DB mismatch')) {
+  if (document.getElementById('kpiNetPnlUsdt').textContent !== '--' || document.getElementById('kpiWinRate').textContent !== '--' || document.getElementById('perfLastUpdated').textContent !== '--') {
+    throw new Error('503 did not clear stale KPIs or timestamp');
+  }
+  if (!document.getElementById('livePerfErrorBanner').textContent.includes('DB mismatch')) {
     throw new Error('503 error banner missing');
+  }
+  // Snapshot update with empty halted_assets must NOT hide livePerfErrorBanner
+  applyPerformanceViewMode(true, 'LIVE', []);
+  if (document.getElementById('livePerfErrorBanner').style.display === 'none') {
+    throw new Error('Snapshot update hid 503 error banner before recovery');
   }
   nextFetchResp = {
     ok: true, status: 200, async json() {
@@ -807,6 +954,7 @@ global.sessionStorage = { getItem() { return ''; }, setItem() {}, removeItem() {
         wallet: { total_equity: 105, free_cash: 70 },
         metrics: { net_pnl_usdt: 0, total_fees_paid: 0, avg_roi_margin_pct: 0, liquidated_count: 0, pending_expired_count: 0, win_count: 0, loss_count: 0, closed_count: 0, win_rate_pct: 0, profit_factor: null, expectancy_usdt: 0, max_drawdown_usdt: 0, entry_fill_rate_pct: 0, equity_curve_usdt: [] },
         open_positions: [{ inst_id: 'CL-USDT-SWAP', asset: 'WTI', direction: 'BUY', size_contracts: '9', avg_px: '83', mark_px: '84', upl: '1', tracked: true, tp_prices: [] }],
+        non_usdt_positions: [],
         open_orders: [], closed_positions: [],
       };
     }
@@ -814,6 +962,9 @@ global.sessionStorage = { getItem() { return ''; }, setItem() {}, removeItem() {
   await fetchPerformanceData();
   if (!document.getElementById('liveOpenPositionsTbody').innerHTML.includes('CL-USDT-SWAP')) {
     throw new Error('Did not recover on 200 after 503');
+  }
+  if (document.getElementById('livePerfErrorBanner').style.display !== 'none') {
+    throw new Error('200 recovery did not clear error banner');
   }
 })().catch(e => { process.stderr.write(String(e) + '\n'); process.exit(1); });
 """
