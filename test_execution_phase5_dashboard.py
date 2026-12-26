@@ -554,6 +554,17 @@ class Phase5LiveDashboardTests(unittest.TestCase):
             self.assertEqual(stale_snap["wallet"]["free_cash"], 67.73)
             self.assertAlmostEqual(stale_snap["wallet"]["locked_margin"], 39.64, places=2)
 
+            # Major 1 (Round 3): In net_mode, BE_SL conditional order with SAME side ("buy" for LONG) MUST NOT verify
+            ex.custom_algo_orders[0]["side"] = "buy"
+            await mgr.reconcile_and_process_cancellations()
+            bad_side_snap = mgr.get_live_dashboard_snapshot()
+            eth_bad_side = next(p for p in bad_side_snap["open_positions"] if p["asset"] == "ETH")
+            self.assertFalse(eth_bad_side["be_sl_active"])
+            self.assertFalse(eth_bad_side["be_sl_verified"])
+            self.assertIsNone(eth_bad_side["be_sl_price"])
+            self.assertEqual(eth_bad_side["be_sl_planned_price"], "1561.81")
+            ex.custom_algo_orders[0]["side"] = "sell"
+
             await mgr.close()
 
         asyncio.run(_run())
@@ -663,12 +674,22 @@ class Phase5LiveDashboardTests(unittest.TestCase):
                 },
                 now_ts=now_ts,
             )
+            # Wrong closing side ("buy" for LONG position) MUST remain unverified
             mgr._last_exchange_pending_orders.append({
                 "order_kind": "conditional", "ord_id": "a_be", "cl_ord_id": make_client_order_id(ek_long, "BE_SL"),
-                "inst_id": "ETH-USDT-SWAP", "asset": "ETH", "side": "sell", "pos_side": "long",
+                "inst_id": "ETH-USDT-SWAP", "asset": "ETH", "side": "buy", "pos_side": "long",
                 "ord_type": "conditional", "px": "MARKET", "trigger_px": "1510", "sz": "2",
                 "filled_sz": "0", "reduce_only": True, "state": "live", "c_time_ms": 1700000200000, "created_at_str": "",
             })
+            snap_bad_side = mgr.get_live_dashboard_snapshot()
+            eth_bad = next(p for p in snap_bad_side["open_positions"] if p["asset"] == "ETH" and p["direction"] == "BUY")
+            self.assertFalse(eth_bad["be_sl_active"])
+            self.assertFalse(eth_bad["be_sl_verified"])
+            self.assertIsNone(eth_bad["be_sl_price"])
+            self.assertEqual(eth_bad["be_sl_planned_price"], "1500")
+
+            # Valid opposite closing side ("sell" for LONG position) verifies trigger 1510
+            mgr._last_exchange_pending_orders[-1]["side"] = "sell"
             snap_with_cond = mgr.get_live_dashboard_snapshot()
             eth_cond = next(p for p in snap_with_cond["open_positions"] if p["asset"] == "ETH" and p["direction"] == "BUY")
             self.assertTrue(eth_cond["be_sl_active"])
@@ -836,12 +857,14 @@ function mkEl(id) {
     querySelectorAll() { return []; },
     querySelector() { return null; },
     prepend() {},
+    remove() {},
   };
 }
+global.__createdElements = [];
 global.document = {
   getElementById(id) { if (!elements[id]) elements[id] = mkEl(id); return elements[id]; },
   querySelectorAll() { return []; },
-  createElement(tag) { const el = mkEl(tag); global.__lastCreated = el; return el; },
+  createElement(tag) { const el = mkEl(tag); global.__createdElements.push(el); return el; },
 };
 global.window = { addEventListener() {} };
 global.console = { warn() {}, error() {}, log() {} };
@@ -883,8 +906,12 @@ global.sessionStorage = { getItem() { return ''; }, setItem() {}, removeItem() {
   if (document.getElementById('indicatorsTbody').innerHTML.includes('<b>probe</b>')) {
     throw new Error('XSS leaked in unknown asset name');
   }
-  if (global.__lastCreated && global.__lastCreated.innerHTML.includes('<b>probe</b>')) {
-    throw new Error('XSS leaked in validity.reason banner');
+  const banner = global.__createdElements.find(el => el.id === 'advice-stale-banner');
+  if (!banner) {
+    throw new Error('Expected advice-stale-banner to be created');
+  }
+  if (banner.innerHTML.includes('<b>probe</b>') || !banner.innerHTML.includes('&lt;b&gt;probe&lt;/b&gt;')) {
+    throw new Error('XSS leaked or escaped text missing in validity.reason banner: ' + banner.innerHTML);
   }
 
   // 3) LIVE wallet set from execution_summary must NOT be overwritten by stale renderPerformance()
@@ -921,20 +948,20 @@ global.sessionStorage = { getItem() { return ''; }, setItem() {}, removeItem() {
     throw new Error('XSS leaked in live positions table');
   }
 
-  // 4) Non-USDT-only position notice visible
-  renderLiveOpenPositions([], [{ inst_id: 'BTC-USD-SWAP', ccy: 'BTC', direction: 'BUY', size_contracts: '1' }]);
-  if (!document.getElementById('liveNonUsdtNotice').textContent.includes('BTC-USD-SWAP')) {
-    throw new Error('Non-USDT position warning missing');
+  // 4) 503 clears stale KPIs, SVG, timestamp, rows; error banner survives snapshot update without halted_assets; recovers on 200
+  if (!document.getElementById('liveOpenPositionsTbody').innerHTML.includes('ETH-USDT-SWAP')) {
+    throw new Error('Expected ETH-USDT-SWAP row to be present immediately before 503');
   }
-  if (!document.getElementById('liveOpenPositionsTbody').innerHTML.includes('ngoài USDT')) {
-    throw new Error('Empty USDT message should reference non-USDT position');
+  if (!document.getElementById('equitySvg').innerHTML.includes('<polyline')) {
+    throw new Error('Expected SVG polyline to be present immediately before 503');
   }
-
-  // 5) 503 clears stale KPIs, SVG, timestamp, rows; error banner survives snapshot update without halted_assets; recovers on 200
   nextFetchResp = { ok: false, status: 503, async json() { return { tracking_mode: 'exchange_live', mode: 'LIVE', summary_available: false, error: 'DB mismatch' }; } };
   await fetchPerformanceData();
   if (document.getElementById('liveOpenPositionsTbody').innerHTML.includes('ETH-USDT-SWAP')) {
     throw new Error('503 did not clear stale live positions row');
+  }
+  if (document.getElementById('equitySvg').innerHTML.includes('<polyline')) {
+    throw new Error('503 did not clear stale SVG polyline');
   }
   if (document.getElementById('kpiNetPnlUsdt').textContent !== '--' || document.getElementById('kpiWinRate').textContent !== '--' || document.getElementById('perfLastUpdated').textContent !== '--') {
     throw new Error('503 did not clear stale KPIs or timestamp');
@@ -965,6 +992,15 @@ global.sessionStorage = { getItem() { return ''; }, setItem() {}, removeItem() {
   }
   if (document.getElementById('livePerfErrorBanner').style.display !== 'none') {
     throw new Error('200 recovery did not clear error banner');
+  }
+
+  // 5) Non-USDT-only position notice visible
+  renderLiveOpenPositions([], [{ inst_id: 'BTC-USD-SWAP', ccy: 'BTC', direction: 'BUY', size_contracts: '1' }]);
+  if (!document.getElementById('liveNonUsdtNotice').textContent.includes('BTC-USD-SWAP')) {
+    throw new Error('Non-USDT position warning missing');
+  }
+  if (!document.getElementById('liveOpenPositionsTbody').innerHTML.includes('ngoài USDT')) {
+    throw new Error('Empty USDT message should reference non-USDT position');
   }
 })().catch(e => { process.stderr.write(String(e) + '\n'); process.exit(1); });
 """

@@ -2502,11 +2502,24 @@ class ExecutionManager:
 
             matched_tp_prices: list[str] = []
             if matched_it is not None and matched_entry is not None:
+                p_dir = str(p_copy.get("direction") or "").upper()
+                expected_close_side = "sell" if p_dir == "BUY" else ("buy" if p_dir == "SELL" else "")
+                p_ps = str(p_copy.get("pos_side") or "").strip().lower()
                 e_ps = str(matched_entry.pos_side or "").strip().lower()
                 for ord_item in orders_by_inst.get(p_copy["inst_id"], []):
                     if ord_item.get("signal_key") != matched_it.signal_key:
                         continue
-                    if e_ps in ("long", "short") and str(ord_item.get("pos_side") or "").lower() != e_ps:
+                    ord_ps = str(ord_item.get("pos_side") or "").strip().lower()
+                    if e_ps in ("long", "short"):
+                        if ord_ps != e_ps:
+                            continue
+                    elif p_ps in ("long", "short"):
+                        if ord_ps != p_ps:
+                            continue
+                    elif ord_ps not in ("", "net"):
+                        continue
+                    ord_side = str(ord_item.get("side") or "").strip().lower()
+                    if not expected_close_side or ord_side != expected_close_side:
                         continue
                     role_u = str(ord_item.get("role") or "").upper()
                     if role_u.startswith("TP") and ord_item.get("px"):
