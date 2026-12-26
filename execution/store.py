@@ -878,6 +878,86 @@ class ExecutionStore:
             finally:
                 conn.close()
 
+    def list_recent_intents_ro(self, limit: int = 50) -> list[ExecutionIntent]:
+        """Strictly read-only fetch of most recent intents (never creates DB or writes WAL)."""
+        if not os.path.exists(self.db_path):
+            return []
+        try:
+            lim = max(1, min(500, int(limit)))
+        except (TypeError, ValueError):
+            lim = 50
+        conn = self._connect_readonly()
+        try:
+            if not self._table_exists_ro(conn, "execution_intents"):
+                return []
+            rows = conn.execute(
+                "SELECT * FROM execution_intents ORDER BY id DESC LIMIT ?;",
+                (lim,),
+            ).fetchall()
+            return [_row_to_intent(r) for r in rows]
+        finally:
+            conn.close()
+
+    def list_all_intents_ro(self) -> list[ExecutionIntent]:
+        """Strictly read-only fetch of all intents for dashboard KPI/enrichment joins."""
+        if not os.path.exists(self.db_path):
+            return []
+        conn = self._connect_readonly()
+        try:
+            if not self._table_exists_ro(conn, "execution_intents"):
+                return []
+            rows = conn.execute(
+                "SELECT * FROM execution_intents ORDER BY id DESC;"
+            ).fetchall()
+            return [_row_to_intent(r) for r in rows]
+        finally:
+            conn.close()
+
+    def list_intents_by_statuses_ro(self, statuses: Sequence[str]) -> list[ExecutionIntent]:
+        """Strictly read-only fetch of intents matching `statuses` (never creates DB or writes WAL)."""
+        if not os.path.exists(self.db_path):
+            return []
+        norm = tuple(str(s) for s in statuses if str(s))
+        if not norm:
+            return []
+        placeholders = ",".join("?" for _ in norm)
+        conn = self._connect_readonly()
+        try:
+            if not self._table_exists_ro(conn, "execution_intents"):
+                return []
+            rows = conn.execute(
+                f"SELECT * FROM execution_intents WHERE status IN ({placeholders}) ORDER BY id ASC;",
+                norm,
+            ).fetchall()
+            return [_row_to_intent(r) for r in rows]
+        finally:
+            conn.close()
+
+    def list_orders_ro(self, signal_keys: Optional[Sequence[str]] = None) -> list[ExecutionOrder]:
+        """Strictly read-only fetch of orders (optionally filtered by signal_keys)."""
+        if not os.path.exists(self.db_path):
+            return []
+        conn = self._connect_readonly()
+        try:
+            if not self._table_exists_ro(conn, "execution_orders"):
+                return []
+            if signal_keys is not None:
+                norm_keys = tuple(str(k) for k in signal_keys if str(k))
+                if not norm_keys:
+                    return []
+                placeholders = ",".join("?" for _ in norm_keys)
+                rows = conn.execute(
+                    f"SELECT * FROM execution_orders WHERE signal_key IN ({placeholders}) ORDER BY id ASC;",
+                    norm_keys,
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM execution_orders ORDER BY id ASC;"
+                ).fetchall()
+            return [_row_to_order(r) for r in rows]
+        finally:
+            conn.close()
+
     def _connect_readonly(self) -> sqlite3.Connection:
         abs_path = os.path.abspath(self.db_path).replace("\\", "/")
         uri = f"file:{abs_path}?mode=ro"

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import datetime
 import logging
 import sqlite3
 import time
@@ -87,6 +88,255 @@ def _is_transient_sqlite_error(exc: BaseException) -> bool:
     return any(tok in msg for tok in ("locked", "busy", "timeout", "i/o"))
 
 
+def _parse_ms_int(val: Any) -> int:
+    if val is None or isinstance(val, bool):
+        return 0
+    s = str(val).strip()
+    if not s:
+        return 0
+    try:
+        return max(0, int(Decimal(s)))
+    except (InvalidOperation, ValueError, TypeError):
+        return 0
+
+
+def _fmt_utc_ms(ms: int) -> str:
+    if ms <= 0:
+        return ""
+    try:
+        return datetime.datetime.fromtimestamp(ms / 1000.0, tz=datetime.timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+    except (OSError, OverflowError, ValueError):
+        return ""
+
+
+def _dec_to_float(val: Optional[Decimal], default: float = 0.0) -> float:
+    if val is None or not val.is_finite():
+        return default
+    return float(val)
+
+
+def _dec_to_plain_or_none(val: Optional[Decimal]) -> Optional[str]:
+    if val is None or not val.is_finite():
+        return None
+    return format_decimal_plain(val)
+
+
+def _extract_usdt_frozen_bal(bal_resp: OKXApiResponse) -> Optional[Decimal]:
+    if not bal_resp.ok or not bal_resp.data:
+        return None
+    top = bal_resp.data[0]
+    if not isinstance(top, Mapping):
+        return None
+    details = top.get("details")
+    if not isinstance(details, list):
+        return None
+    for item in details:
+        if not isinstance(item, Mapping):
+            continue
+        if str(item.get("ccy", "") or "").strip().upper() != "USDT":
+            continue
+        for key in ("frozenBal", "imr", "ordFrozen"):
+            raw = item.get(key)
+            dec = _parse_non_negative_decimal(raw)
+            if dec is not None and (key != "ordFrozen" or dec > Decimal("0")):
+                return dec
+    return None
+
+
+def _normalize_exchange_positions(pos_data: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    items: list[dict[str, Any]] = []
+    for row in pos_data:
+        if not isinstance(row, Mapping):
+            continue
+        pos_dec = _parse_finite_decimal(row.get("pos"))
+        if pos_dec is None or abs(pos_dec) <= Decimal("0"):
+            continue
+        inst_id = str(row.get("instId", "") or "").strip()
+        if not inst_id:
+            continue
+        asset = _OKX_SWAP_TO_ASSET.get(inst_id, inst_id.split("-", 1)[0].upper())
+        row_ps = str(row.get("posSide", "") or "").strip().lower()
+        if row_ps == "long":
+            direction = "BUY"
+        elif row_ps == "short":
+            direction = "SELL"
+        else:
+            direction = "BUY" if pos_dec > Decimal("0") else "SELL"
+        avg_px = _parse_finite_decimal(row.get("avgPx"))
+        mark_px = _parse_finite_decimal(row.get("markPx"))
+        liq_px = _parse_finite_decimal(row.get("liqPx"))
+        margin_dec = _parse_finite_decimal(row.get("margin"))
+        if margin_dec is None:
+            margin_dec = _parse_finite_decimal(row.get("imr"))
+        upl_dec = _parse_finite_decimal(row.get("upl"))
+        upl_ratio = _parse_finite_decimal(row.get("uplRatio"))
+        notional = _parse_finite_decimal(row.get("notionalUsd"))
+        lever_dec = _parse_finite_decimal(row.get("lever"))
+        items.append(
+            {
+                "inst_id": inst_id,
+                "asset": asset,
+                "direction": direction,
+                "pos_side": row_ps or "net",
+                "mgn_mode": str(row.get("mgnMode", "") or "").strip().lower() or "isolated",
+                "size_contracts": format_decimal_plain(abs(pos_dec)),
+                "raw_pos": format_decimal_plain(pos_dec),
+                "notional_usd": _dec_to_plain_or_none(abs(notional)) if notional is not None else None,
+                "avg_px": _dec_to_plain_or_none(avg_px),
+                "mark_px": _dec_to_plain_or_none(mark_px),
+                "liq_px": _dec_to_plain_or_none(liq_px) if (liq_px is not None and liq_px > Decimal("0")) else None,
+                "margin": _dec_to_plain_or_none(margin_dec),
+                "upl": _dec_to_plain_or_none(upl_dec),
+                "upl_ratio_pct": round(float(upl_ratio * Decimal("100")), 2) if upl_ratio is not None else None,
+                "lever": _dec_to_plain_or_none(lever_dec),
+                "c_time_ms": _parse_ms_int(row.get("cTime")),
+                "u_time_ms": _parse_ms_int(row.get("uTime")),
+            }
+        )
+    items.sort(key=lambda x: (x["asset"], -x["u_time_ms"]))
+    return items
+
+
+def _normalize_exchange_orders(
+    pend_data: Sequence[Mapping[str, Any]],
+    algo_data: Sequence[Mapping[str, Any]],
+) -> list[dict[str, Any]]:
+    items: list[dict[str, Any]] = []
+    for row in pend_data:
+        if not isinstance(row, Mapping):
+            continue
+        inst_id = str(row.get("instId", "") or "").strip()
+        if not inst_id:
+            continue
+        asset = _OKX_SWAP_TO_ASSET.get(inst_id, inst_id.split("-", 1)[0].upper())
+        c_ms = _parse_ms_int(row.get("cTime"))
+        ro_raw = row.get("reduceOnly")
+        reduce_only = str(ro_raw).strip().lower() == "true" if not isinstance(ro_raw, bool) else ro_raw
+        items.append(
+            {
+                "order_kind": "limit",
+                "ord_id": str(row.get("ordId", "") or "").strip(),
+                "cl_ord_id": str(row.get("clOrdId", "") or "").strip(),
+                "inst_id": inst_id,
+                "asset": asset,
+                "side": str(row.get("side", "") or "").strip().lower(),
+                "pos_side": str(row.get("posSide", "") or "").strip().lower() or "net",
+                "ord_type": str(row.get("ordType", "") or "limit").strip().lower(),
+                "px": str(row.get("px", "") or "").strip() or None,
+                "trigger_px": None,
+                "sz": str(row.get("sz", "") or "0").strip(),
+                "filled_sz": str(row.get("accFillSz", "") or row.get("fillSz", "") or "0").strip(),
+                "reduce_only": bool(reduce_only),
+                "state": str(row.get("state", "") or "live").strip().lower(),
+                "c_time_ms": c_ms,
+                "created_at_str": _fmt_utc_ms(c_ms),
+            }
+        )
+    for row in algo_data:
+        if not isinstance(row, Mapping):
+            continue
+        inst_id = str(row.get("instId", "") or "").strip()
+        if not inst_id:
+            continue
+        asset = _OKX_SWAP_TO_ASSET.get(inst_id, inst_id.split("-", 1)[0].upper())
+        c_ms = _parse_ms_int(row.get("cTime"))
+        ro_raw = row.get("reduceOnly")
+        reduce_only = str(ro_raw).strip().lower() == "true" if not isinstance(ro_raw, bool) else ro_raw
+        trig_px = str(row.get("slTriggerPx", "") or row.get("tpTriggerPx", "") or row.get("triggerPx", "") or "").strip() or None
+        ord_px = str(row.get("slOrdPx", "") or row.get("tpOrdPx", "") or row.get("ordPx", "") or "").strip() or None
+        if ord_px == "-1":
+            ord_px = "MARKET"
+        items.append(
+            {
+                "order_kind": "conditional",
+                "ord_id": str(row.get("algoId", "") or "").strip(),
+                "cl_ord_id": str(row.get("algoClOrdId", "") or "").strip(),
+                "inst_id": inst_id,
+                "asset": asset,
+                "side": str(row.get("side", "") or "").strip().lower(),
+                "pos_side": str(row.get("posSide", "") or "").strip().lower() or "net",
+                "ord_type": str(row.get("ordType", "") or "conditional").strip().lower(),
+                "px": ord_px,
+                "trigger_px": trig_px,
+                "sz": str(row.get("sz", "") or "0").strip(),
+                "filled_sz": "0",
+                "reduce_only": bool(reduce_only),
+                "state": str(row.get("state", "") or "live").strip().lower(),
+                "c_time_ms": c_ms,
+                "created_at_str": _fmt_utc_ms(c_ms),
+            }
+        )
+    items.sort(key=lambda x: (-x["c_time_ms"], x["asset"], x["cl_ord_id"]))
+    return items
+
+
+def _normalize_closed_positions(hist_data: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    items: list[dict[str, Any]] = []
+    for row in hist_data:
+        if not isinstance(row, Mapping):
+            continue
+        inst_id = str(row.get("instId", "") or "").strip()
+        if not inst_id:
+            continue
+        asset = _OKX_SWAP_TO_ASSET.get(inst_id, inst_id.split("-", 1)[0].upper())
+        row_dir = str(row.get("direction", "") or "").strip().lower()
+        row_ps = str(row.get("posSide", "") or "").strip().lower()
+        if row_dir == "long" or row_ps == "long":
+            direction = "BUY"
+        elif row_dir == "short" or row_ps == "short":
+            direction = "SELL"
+        else:
+            direction = "BUY"
+        open_avg = _parse_finite_decimal(row.get("openAvgPx"))
+        close_avg = _parse_finite_decimal(row.get("closeAvgPx"))
+        close_sz = _parse_finite_decimal(row.get("closeTotalPos"))
+        pnl_dec = _parse_finite_decimal(row.get("pnl")) or Decimal("0")
+        fee_dec = _parse_finite_decimal(row.get("fee")) or Decimal("0")
+        fund_dec = _parse_finite_decimal(row.get("fundingFee")) or Decimal("0")
+        liq_pen_dec = _parse_finite_decimal(row.get("liqPenalty")) or Decimal("0")
+        realized_raw = _parse_finite_decimal(row.get("realizedPnl"))
+        realized_dec = realized_raw if realized_raw is not None else (pnl_dec + fee_dec + fund_dec + liq_pen_dec)
+        pnl_ratio = _parse_finite_decimal(row.get("pnlRatio"))
+        lever_dec = _parse_finite_decimal(row.get("lever"))
+        type_code = str(row.get("type", "") or "").strip()
+        if type_code in ("3", "4"):
+            close_type = "liquidated"
+        elif type_code == "5":
+            close_type = "adl"
+        elif type_code == "1":
+            close_type = "partial"
+        else:
+            close_type = "close"
+        c_ms = _parse_ms_int(row.get("cTime"))
+        u_ms = _parse_ms_int(row.get("uTime")) or c_ms
+        items.append(
+            {
+                "inst_id": inst_id,
+                "asset": asset,
+                "direction": direction,
+                "pos_side": row_ps or ("long" if direction == "BUY" else "short"),
+                "mgn_mode": str(row.get("mgnMode", "") or "").strip().lower() or "isolated",
+                "lever": _dec_to_plain_or_none(lever_dec),
+                "open_avg_px": _dec_to_plain_or_none(open_avg),
+                "close_avg_px": _dec_to_plain_or_none(close_avg),
+                "close_total_pos": _dec_to_plain_or_none(abs(close_sz)) if close_sz is not None else None,
+                "realized_pnl": float(realized_dec),
+                "pnl": float(pnl_dec),
+                "fee": float(fee_dec),
+                "funding_fee": float(fund_dec),
+                "liq_penalty": float(liq_pen_dec),
+                "pnl_ratio_pct": round(float(pnl_ratio * Decimal("100")), 2) if pnl_ratio is not None else None,
+                "close_type": close_type,
+                "c_time_ms": c_ms,
+                "u_time_ms": u_ms,
+                "opened_at_str": _fmt_utc_ms(c_ms),
+                "closed_at_str": _fmt_utc_ms(u_ms),
+            }
+        )
+    items.sort(key=lambda x: (-x["u_time_ms"], x["asset"]))
+    return items
+
+
 def _resolve_pos_side(pos_mode: Optional[str], direction: str) -> Optional[str]:
     if str(pos_mode or "").strip().lower() == "long_short_mode":
         return "long" if str(direction).strip().upper() == "BUY" else "short"
@@ -137,6 +387,15 @@ class ExecutionManager:
         self._db_owner_confirmed_mismatch: bool = False
         self._db_owner_claimed: bool = False
         self._db_owner_error: Optional[str] = None
+        self._last_exchange_positions: list[dict[str, Any]] = []
+        self._last_exchange_pending_orders: list[dict[str, Any]] = []
+        self._last_exchange_closed_positions: list[dict[str, Any]] = []
+        self._last_reconcile_ts: int = 0
+        self._last_pos_history_fetch_ts: float = 0.0
+        self._pos_history_fetched_once: bool = False
+        self._last_in_use_margin_usdt: Optional[Decimal] = None
+        self._last_unrealized_pnl_usdt: Optional[Decimal] = None
+        self._pos_history_refresh_sec: float = 60.0
 
         if self.config.mode == ExecutionMode.OFF:
             # Invariant [R1]: Zero side-effects in OFF mode (no DB tables, no HTTP client).
@@ -594,6 +853,24 @@ class ExecutionManager:
         self._reconcile_halted_assets = halted
 
         # Step 4 (after cancel/TP/BE_SL/cleanup): refresh USDT balance & equity floor telemetry for all exchange modes
+        norm_positions = _normalize_exchange_positions(pos_resp.data)
+        norm_orders = _normalize_exchange_orders(pend_resp.data, algo_resp.data)
+        sum_margin = Decimal("0")
+        sum_upl = Decimal("0")
+        for p_item in norm_positions:
+            m_d = _parse_finite_decimal(p_item.get("margin"))
+            u_d = _parse_finite_decimal(p_item.get("upl"))
+            if m_d is not None:
+                sum_margin += m_d
+            if u_d is not None:
+                sum_upl += u_d
+        self._last_exchange_positions = norm_positions
+        self._last_exchange_pending_orders = norm_orders
+        self._last_unrealized_pnl_usdt = sum_upl
+        self._last_in_use_margin_usdt = sum_margin
+        now_reconcile_f = float(self._clock())
+        self._last_reconcile_ts = int(now_reconcile_f)
+
         if self.is_exchange_mode:
             bal_resp = await self.private_client.get_balance("USDT")
             bal_snap = extract_usdt_balance_snapshot(bal_resp)
@@ -607,6 +884,9 @@ class ExecutionManager:
                 avail_usdt, equity_usdt = bal_snap
                 self._last_avail_usdt = avail_usdt
                 self._last_equity_usdt = equity_usdt
+                frozen_bal = _extract_usdt_frozen_bal(bal_resp)
+                if frozen_bal is not None and (frozen_bal > Decimal("0") or not norm_positions):
+                    self._last_in_use_margin_usdt = frozen_bal
                 was_breached = self._equity_floor_breached
                 now_breached = is_equity_floor_breached(equity_usdt, self.config.min_equity_usdt)
                 self._equity_floor_breached = now_breached
@@ -619,6 +899,30 @@ class ExecutionManager:
                     logger.info(
                         f"[Execution.{mode_tag}] Equity floor recovered: equity={format_decimal_plain(equity_usdt)} "
                         f"> min_equity={format_decimal_plain(self.config.min_equity_usdt)}."
+                    )
+
+            # Soft-fail, throttled positions-history fetch for dashboard analytics (never blocks reconcile)
+            closed_now_cnt = int((summary or {}).get("closed_positions", 0))
+            should_fetch_hist = (
+                (not self._pos_history_fetched_once)
+                or closed_now_cnt > 0
+                or (now_reconcile_f - self._last_pos_history_fetch_ts) >= self._pos_history_refresh_sec
+            )
+            if should_fetch_hist and hasattr(self.private_client, "get_positions_history"):
+                try:
+                    hist_resp = await self.private_client.get_positions_history(inst_type="SWAP", limit=100)
+                    if hist_resp.ok:
+                        self._last_exchange_closed_positions = _normalize_closed_positions(hist_resp.data)
+                        self._last_pos_history_fetch_ts = now_reconcile_f
+                        self._pos_history_fetched_once = True
+                    else:
+                        logger.warning(
+                            f"[Execution.{mode_tag}] Positions history unavailable: "
+                            f"code={hist_resp.code} msg={self._safe_error_msg(hist_resp.msg)}"
+                        )
+                except Exception as exc:
+                    logger.warning(
+                        f"[Execution.{mode_tag}] Positions history fetch error (soft-fail): {self._safe_error_msg(exc)}"
                     )
         return all_verified
 
@@ -1869,6 +2173,12 @@ class ExecutionManager:
             ),
             "equity_floor_breached": bool(self._equity_floor_breached),
             "halted_assets": sorted(self._reconcile_halted_assets),
+            "max_active_positions": int(self.config.max_active_positions),
+            "last_reconcile_ts": int(self._last_reconcile_ts),
+            "in_use_margin_usdt": _dec_to_plain_or_none(self._last_in_use_margin_usdt),
+            "unrealized_pnl_usdt": _dec_to_plain_or_none(self._last_unrealized_pnl_usdt),
+            "open_positions_count": len(self._last_exchange_positions),
+            "open_orders_count": len(self._last_exchange_pending_orders),
             "summary_available": True,
             "summary_error": None,
             "active_slot_count": 0,
@@ -1883,6 +2193,8 @@ class ExecutionManager:
             summary["active_slot_count"] = None
             summary["status_counts"] = None
             summary["last_error"] = None
+            summary["open_positions_count"] = None
+            summary["open_orders_count"] = None
             return summary
         try:
             store_summary = self.store.get_status_summary(active_statuses=tuple(SLOT_HOLDING_STATUSES))
@@ -1901,3 +2213,319 @@ class ExecutionManager:
             summary["status_counts"] = None
             summary["last_error"] = None
         return summary
+
+    def get_live_dashboard_snapshot(
+        self,
+        asset: str = "ALL",
+        timeframe: str = "ALL",
+        direction: str = "ALL",
+        limit: int = 50,
+    ) -> dict[str, Any]:
+        """Read-only dashboard payload backed 100% by OKX API reconcile cache + execution DB."""
+        tracking_mode = "exchange_live" if self.is_live else "exchange_testnet"
+        asset_f = str(asset or "ALL").strip().upper()
+        tf_raw = str(timeframe or "ALL").strip()
+        tf_f = "ALL" if tf_raw.upper() == "ALL" else tf_raw.lower()
+        dir_f = str(direction or "ALL").strip().upper()
+        try:
+            lim = max(1, min(100, int(limit)))
+        except (TypeError, ValueError):
+            lim = 50
+
+        last_updated = (
+            datetime.datetime.fromtimestamp(self._last_reconcile_ts, tz=datetime.timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+            if self._last_reconcile_ts > 0
+            else "Chưa đồng bộ"
+        )
+        wallet = {
+            "total_equity": _dec_to_float(self._last_equity_usdt) if self._last_equity_usdt is not None else None,
+            "free_cash": _dec_to_float(self._last_avail_usdt) if self._last_avail_usdt is not None else None,
+            "locked_margin": _dec_to_float(self._last_in_use_margin_usdt) if self._last_in_use_margin_usdt is not None else 0.0,
+            "unrealized_pnl": _dec_to_float(self._last_unrealized_pnl_usdt) if self._last_unrealized_pnl_usdt is not None else 0.0,
+            "min_equity_usdt": format_decimal_plain(self.config.min_equity_usdt),
+            "equity_floor_breached": bool(self._equity_floor_breached),
+        }
+
+        def _degraded_payload(err_msg: str) -> dict[str, Any]:
+            return {
+                "status": "error",
+                "mode": self.config.mode.value,
+                "tracking_mode": tracking_mode,
+                "summary_available": False,
+                "error": err_msg,
+                "last_updated": last_updated,
+                "last_reconcile_ts": int(self._last_reconcile_ts),
+                "startup_reconciled": bool(self._startup_reconciled),
+                "halted_assets": sorted(self._reconcile_halted_assets),
+                "max_active_positions": int(self.config.max_active_positions),
+                "filters": {"asset": asset_f, "timeframe": tf_f, "direction": dir_f},
+                "wallet": wallet,
+                "metrics": {
+                    **wallet,
+                    "net_pnl_usdt": 0.0,
+                    "total_fees_paid": 0.0,
+                    "net_fees_usdt": 0.0,
+                    "avg_roi_margin_pct": 0.0,
+                    "liquidated_count": 0,
+                    "pending_expired_count": 0,
+                    "win_count": 0,
+                    "loss_count": 0,
+                    "closed_count": 0,
+                    "win_rate_pct": 0.0,
+                    "profit_factor": None,
+                    "expectancy_usdt": 0.0,
+                    "expectancy_r": 0.0,
+                    "max_drawdown_usdt": 0.0,
+                    "max_drawdown_r": 0.0,
+                    "entry_fill_rate_pct": 0.0,
+                    "equity_curve_usdt": [],
+                    "equity_curve_r": [],
+                    "sample_size_warning": "Tạm thời chưa đọc được dữ liệu execution DB",
+                },
+                "open_positions": [],
+                "open_orders": [],
+                "closed_positions": [],
+                "recent_tracks": [],
+            }
+
+        if self.store is None or not self._verify_db_owner_for_hook():
+            err_msg = self._safe_error_msg(self._db_owner_error or "DB ownership unverified")
+            return _degraded_payload(err_msg)
+
+        try:
+            all_intents = self.store.list_all_intents_ro()
+            all_orders = self.store.list_orders_ro()
+        except Exception as exc:
+            err_msg = self._safe_error_msg(exc)
+            logger.warning(f"[Execution.{self.config.mode.value}] Failed to read live dashboard DB snapshot: {err_msg}")
+            return _degraded_payload(err_msg)
+
+        orders_by_cl_id = {o.cl_ord_id: o for o in all_orders if o.cl_ord_id}
+        intents_by_key = {i.signal_key: i for i in all_intents}
+        active_intents_by_pair: dict[tuple[str, str], list[ExecutionIntent]] = {}
+        closed_intents_by_pair: dict[tuple[str, str], list[ExecutionIntent]] = {}
+        for it in all_intents:
+            pair = (str(it.asset).upper(), str(it.direction).upper())
+            if it.status in (IntentStatus.FILLED.value, IntentStatus.PARTIALLY_FILLED.value, IntentStatus.CANCEL_PENDING.value):
+                active_intents_by_pair.setdefault(pair, []).append(it)
+            elif it.status == IntentStatus.CLOSED_EXCHANGE.value:
+                closed_intents_by_pair.setdefault(pair, []).append(it)
+
+        # Build enriched open orders first so positions can summarize TP/BE_SL orders cleanly
+        enriched_orders: list[dict[str, Any]] = []
+        orders_by_asset: dict[str, list[dict[str, Any]]] = {}
+        for o in self._last_exchange_pending_orders:
+            cl_id = str(o.get("cl_ord_id") or "")
+            db_ord = orders_by_cl_id.get(cl_id)
+            db_intent = intents_by_key.get(db_ord.signal_key) if db_ord is not None else None
+            o_copy = dict(o)
+            o_copy["role"] = db_ord.role if db_ord is not None else "UNTRACKED"
+            o_copy["signal_key"] = db_ord.signal_key if db_ord is not None else None
+            o_copy["timeframe"] = db_intent.timeframe if db_intent is not None else "--"
+            o_copy["tracked"] = db_ord is not None
+            if o_copy["side"] == "buy":
+                o_copy["direction_hint"] = "BUY"
+            elif o_copy["side"] == "sell":
+                o_copy["direction_hint"] = "SELL"
+            else:
+                o_copy["direction_hint"] = ""
+            enriched_orders.append(o_copy)
+            orders_by_asset.setdefault(o_copy["asset"], []).append(o_copy)
+
+        # Build enriched open positions
+        enriched_positions: list[dict[str, Any]] = []
+        used_active_keys: set[str] = set()
+        for p in self._last_exchange_positions:
+            p_copy = dict(p)
+            pair = (str(p_copy["asset"]).upper(), str(p_copy["direction"]).upper())
+            candidates = [it for it in active_intents_by_pair.get(pair, []) if it.signal_key not in used_active_keys]
+            matched_it = candidates[0] if candidates else None
+            if matched_it is not None:
+                used_active_keys.add(matched_it.signal_key)
+                ps = matched_it.position_state or {}
+                p_copy["tracked"] = True
+                p_copy["signal_key"] = matched_it.signal_key
+                p_copy["timeframe"] = matched_it.timeframe
+                p_copy["dca_count"] = int(ps.get("dca_count", 0) or 0)
+                p_copy["be_sl_active"] = bool(ps.get("be_sl_active", False))
+                p_copy["be_sl_price"] = str(ps.get("be_sl_price")) if ps.get("be_sl_price") else None
+                p_copy["entry_type"] = matched_it.entry_type
+            else:
+                p_copy["tracked"] = False
+                p_copy["signal_key"] = None
+                p_copy["timeframe"] = "--"
+                p_copy["dca_count"] = 0
+                p_copy["be_sl_active"] = False
+                p_copy["be_sl_price"] = None
+                p_copy["entry_type"] = None
+
+            matched_tp_prices: list[str] = []
+            for ord_item in orders_by_asset.get(p_copy["asset"], []):
+                if matched_it is not None and ord_item.get("signal_key") not in (None, matched_it.signal_key):
+                    continue
+                role_u = str(ord_item.get("role") or "").upper()
+                if role_u.startswith("TP") and ord_item.get("px"):
+                    matched_tp_prices.append(str(ord_item["px"]))
+                elif role_u == "BE_SL" and ord_item.get("trigger_px") and not p_copy["be_sl_price"]:
+                    p_copy["be_sl_active"] = True
+                    p_copy["be_sl_price"] = str(ord_item["trigger_px"])
+            p_copy["tp_orders_count"] = len(matched_tp_prices)
+            p_copy["tp_prices"] = matched_tp_prices
+            p_copy["opened_at_str"] = _fmt_utc_ms(int(p_copy.get("c_time_ms") or 0))
+            enriched_positions.append(p_copy)
+
+        # Best-effort enrich closed positions with CLOSED_EXCHANGE intents (within 24h)
+        enriched_closed: list[dict[str, Any]] = []
+        used_closed_keys: set[str] = set()
+        for c in self._last_exchange_closed_positions:
+            c_copy = dict(c)
+            pair = (str(c_copy["asset"]).upper(), str(c_copy["direction"]).upper())
+            c_ms = int(c_copy.get("u_time_ms") or 0)
+            best_it: Optional[ExecutionIntent] = None
+            best_diff = 86_400_000 + 1
+            for it in closed_intents_by_pair.get(pair, []):
+                if it.signal_key in used_closed_keys:
+                    continue
+                diff = abs(int(it.updated_at_ts) * 1000 - c_ms) if c_ms > 0 else 0
+                if diff <= 86_400_000 and diff < best_diff:
+                    best_diff = diff
+                    best_it = it
+            if best_it is not None:
+                used_closed_keys.add(best_it.signal_key)
+                c_copy["signal_key"] = best_it.signal_key
+                c_copy["timeframe"] = best_it.timeframe
+            else:
+                c_copy["signal_key"] = None
+                c_copy["timeframe"] = "--"
+            enriched_closed.append(c_copy)
+
+        def _matches_filter(item_asset: str, item_tf: str, item_dir: str) -> bool:
+            if asset_f != "ALL" and str(item_asset).upper() != asset_f:
+                return False
+            if tf_f != "ALL" and str(item_tf).lower() != tf_f:
+                return False
+            if dir_f != "ALL" and str(item_dir).upper() != dir_f:
+                return False
+            return True
+
+        f_positions = [p for p in enriched_positions if _matches_filter(p["asset"], p["timeframe"], p["direction"])]
+        f_orders: list[dict[str, Any]] = []
+        for o in enriched_orders:
+            # For reduce-only TP/SL orders, match direction against the parent position when available
+            ord_dir = o.get("direction_hint", "")
+            if o.get("reduce_only") and o.get("signal_key") in intents_by_key:
+                ord_dir = str(intents_by_key[o["signal_key"]].direction).upper()
+            if _matches_filter(o["asset"], o["timeframe"], ord_dir if dir_f != "ALL" else o.get("direction_hint", "")):
+                f_orders.append(o)
+        f_closed_all = [c for c in enriched_closed if _matches_filter(c["asset"], c["timeframe"], c["direction"])]
+
+        # Real OKX KPIs computed strictly from filtered closed positions + exchange DB intent counts
+        closed_count = len(f_closed_all)
+        net_pnl_usdt = sum(float(c["realized_pnl"]) for c in f_closed_all)
+        net_fees_usdt = sum(float(c["fee"]) + float(c["funding_fee"]) for c in f_closed_all)
+        total_fees_paid = sum(abs(float(c["fee"])) + max(0.0, -float(c["funding_fee"])) for c in f_closed_all)
+        roi_vals = [float(c["pnl_ratio_pct"]) for c in f_closed_all if c.get("pnl_ratio_pct") is not None]
+        avg_roi_margin_pct = (sum(roi_vals) / len(roi_vals)) if roi_vals else 0.0
+        liquidated_count = sum(1 for c in f_closed_all if c.get("close_type") == "liquidated")
+        win_count = sum(1 for c in f_closed_all if float(c["realized_pnl"]) > 0.0)
+        loss_count = sum(1 for c in f_closed_all if float(c["realized_pnl"]) < 0.0)
+        gross_win = sum(float(c["realized_pnl"]) for c in f_closed_all if float(c["realized_pnl"]) > 0.0)
+        gross_loss = abs(sum(float(c["realized_pnl"]) for c in f_closed_all if float(c["realized_pnl"]) < 0.0))
+        profit_factor: Optional[float] = (round(gross_win / gross_loss, 4) if gross_loss > 0.0 else None)
+        win_rate_pct = (win_count / closed_count * 100.0) if closed_count > 0 else 0.0
+        expectancy_usdt = (net_pnl_usdt / closed_count) if closed_count > 0 else 0.0
+
+        # Chronological equity curve & max drawdown in USDT
+        chron_closed = sorted(f_closed_all, key=lambda x: (int(x.get("u_time_ms") or 0), x["asset"]))
+        cum_usdt = 0.0
+        peak_usdt = 0.0
+        max_dd_usdt = 0.0
+        curve_usdt: list[dict[str, Any]] = []
+        for idx_c, c_row in enumerate(chron_closed, start=1):
+            p_val = float(c_row["realized_pnl"])
+            cum_usdt += p_val
+            if cum_usdt > peak_usdt:
+                peak_usdt = cum_usdt
+            dd = peak_usdt - cum_usdt
+            if dd > max_dd_usdt:
+                max_dd_usdt = dd
+            curve_usdt.append(
+                {
+                    "idx": idx_c,
+                    "cumulative_usdt": round(cum_usdt, 4),
+                    "pnl_usdt": round(p_val, 4),
+                    "asset": c_row["asset"],
+                    "closed_at_str": c_row["closed_at_str"],
+                }
+            )
+
+        # Exchange intent fill rate & expired/invalidated counts from execution DB
+        f_intents = [it for it in all_intents if _matches_filter(it.asset, it.timeframe, it.direction)]
+        filled_statuses = {
+            IntentStatus.FILLED.value,
+            IntentStatus.PARTIALLY_FILLED.value,
+            IntentStatus.CLOSED_EXCHANGE.value,
+        }
+        expired_statuses = {
+            IntentStatus.CANCELLED_EXPIRED.value,
+            IntentStatus.CANCELLED_INVALIDATED.value,
+        }
+        submitted_statuses = filled_statuses | expired_statuses | {
+            IntentStatus.SUBMITTING.value,
+            IntentStatus.OPEN_ORDER.value,
+            IntentStatus.ORDER_UNKNOWN.value,
+            IntentStatus.CANCEL_PENDING.value,
+            IntentStatus.REJECTED_EXCHANGE.value,
+        }
+        submitted_cnt = sum(1 for it in f_intents if it.status in submitted_statuses)
+        filled_cnt = sum(1 for it in f_intents if it.status in filled_statuses)
+        pending_expired_count = sum(1 for it in f_intents if it.status in expired_statuses)
+        entry_fill_rate_pct = (filled_cnt / submitted_cnt * 100.0) if submitted_cnt > 0 else 0.0
+
+        sample_warning = (
+            "Cần tối thiểu 30 lệnh đóng OKX để đánh giá thống kê tin cậy"
+            if closed_count < 30
+            else None
+        )
+
+        return {
+            "status": "ok",
+            "mode": self.config.mode.value,
+            "tracking_mode": tracking_mode,
+            "summary_available": True,
+            "error": None,
+            "last_updated": last_updated,
+            "last_reconcile_ts": int(self._last_reconcile_ts),
+            "startup_reconciled": bool(self._startup_reconciled),
+            "halted_assets": sorted(self._reconcile_halted_assets),
+            "max_active_positions": int(self.config.max_active_positions),
+            "filters": {"asset": asset_f, "timeframe": tf_f, "direction": dir_f},
+            "wallet": wallet,
+            "metrics": {
+                **wallet,
+                "net_pnl_usdt": round(net_pnl_usdt, 4),
+                "total_fees_paid": round(total_fees_paid, 4),
+                "net_fees_usdt": round(net_fees_usdt, 4),
+                "avg_roi_margin_pct": round(avg_roi_margin_pct, 2),
+                "liquidated_count": liquidated_count,
+                "pending_expired_count": pending_expired_count,
+                "win_count": win_count,
+                "loss_count": loss_count,
+                "closed_count": closed_count,
+                "win_rate_pct": round(win_rate_pct, 2),
+                "profit_factor": profit_factor,
+                "expectancy_usdt": round(expectancy_usdt, 4),
+                "expectancy_r": 0.0,
+                "max_drawdown_usdt": round(max_dd_usdt, 4),
+                "max_drawdown_r": 0.0,
+                "entry_fill_rate_pct": round(entry_fill_rate_pct, 2),
+                "equity_curve_usdt": curve_usdt,
+                "equity_curve_r": [],
+                "sample_size_warning": sample_warning,
+            },
+            "open_positions": f_positions,
+            "open_orders": f_orders,
+            "closed_positions": f_closed_all[:lim],
+            "recent_tracks": [],
+            "disclaimer": "Dữ liệu đo thực tế từ OKX V5 Private API (vị thế mở, lệnh treo & tối đa 100 vị thế đã đóng gần nhất).",
+        }

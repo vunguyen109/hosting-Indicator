@@ -1,67 +1,81 @@
-# TASK — Tổng hợp Review Phase 4 + 4.1 + 4.2 (`33b52d2..HEAD`): `EXECUTION_MODE=LIVE`, Dynamic Compounding Equity & `stream_active` Decoupling
+# TASK — Phase 5 (`9bf58a4..HEAD`): Thay Thế Hiển Thị Paper Simulator Bằng Dữ Liệu Thực Tế Từ OKX Private API
 
-## Mục tiêu & Phạm vi (Toàn bộ diff `33b52d2..HEAD`)
-Kiểm toán toàn diện gói phát hành lên tài khoản OKX thực (`100 USDT`, 6 cặp SWAP: `BTC,ETH,XAU,XAG,WTI,BRENT`) gồm 3 phần:
-- **Phase 4 (`4d53b61`)**: Mở khóa an toàn `EXECUTION_MODE=LIVE` (khóa 2 lớp `EXECUTION_LIVE_ARMED=true`, cô lập `OKX_LIVE_*` vs `OKX_DEMO_*`, vá `OKXPublicClient` header `x-simulated-trading` & `ctVal * ctMult`, 3 lớp bảo vệ tiền thật `acctLv >= 2`, `min_equity_usdt`, pre-entry & DCA equity floor).
-- **Phase 4.1 (`f34bb94`)**: Lãi kép động (`15% × tổng tài sản`) đồng bộ trên `LIVE`, `TESTNET` (live OKX equity qua duy nhất 1 lần gọi `get_balance("USDT")`), và `Paper` (`SignalOutcomeTracker` zero-lookahead).
-- **Phase 4.2 (`0d43ee7`)**: Tách ràng buộc `stream_active` giữa Paper và Execution Gateway (`has_active_asset_slot()`), cộng cô lập test `test_execution_phase1.py` khỏi biến `.env` local.
+## Mục tiêu & Phạm vi
+Ở chế độ `EXECUTION_MODE=LIVE` (armed) và `TESTNET`, loại bỏ hoàn toàn việc hiển thị số liệu & bảng 5 lệnh giả lập Paper Simulator trên Dashboard (`g4mp4j.bot-keep.xyz`), thay bằng **100% dữ liệu đo thực tế từ OKX V5 Private API + `execution_*.db`** (vị thế mở, lệnh Limit/Conditional TP/SL đang treo, lịch sử vị thế đã đóng, KPI thực tế và Equity Curve theo USDT). Giữ nguyên hành vi cũ cho `OFF` / `SHADOW` / unarmed `LIVE` để bảo toàn tương thích ngược.
 
 ---
 
-## Yêu cầu chi tiết (Đánh mã R1..R5 để Auditor trích dẫn)
+## Yêu cầu chi tiết (Đánh mã R1..R4 để Auditor trích dẫn)
 
-### `[R1]` Cấu hình & Vá `OKXPublicClient` (`execution/okx_specs.py`, `execution/models.py`, `.env.example`, `engine.py`)
-- `OKXPublicClient`: gửi header `x-simulated-trading: 1` đúng khi `simulated=True` (`TESTNET`), bỏ khi `False` (`LIVE`/`SHADOW`), nhân `ctVal * ctMult` (mặc định `1` khi thiếu/rỗng, reject nếu `<= 0` hoặc lỗi định dạng). `ExecutionManager` tự truyền `simulated=(mode == TESTNET)`.
-- `ExecutionConfig`: thêm `live_armed` (`EXECUTION_LIVE_ARMED`, default `False`), `dynamic_equity` (`EXECUTION_DYNAMIC_EQUITY`, default `True`), `min_equity_usdt` (`EXECUTION_MIN_EQUITY_USDT`, âm/lỗi → `0`), `entry_margin_buffer_mult` (default `1.05`, clamp `>= 1.0`), và env override `EXECUTION_MAX_ACTIVE_POSITIONS` (fallback `X5DCA_MAX_ACTIVE_POSITIONS`, `>= 1`).
-- `engine.py` `CONFIG`: bổ sung `EXECUTION_LIVE_ARMED`, `EXECUTION_DYNAMIC_EQUITY`, `EXECUTION_MIN_EQUITY_USDT`, `EXECUTION_MAX_ACTIVE_POSITIONS`, `EXECUTION_MAX_DCA_PER_POSITION`, `X5DCA_COMPOUNDING_ENABLED` (default `True`).
-- `.env.example`: bổ sung mẫu biến cấu hình Phase 4 + 4.1 (commented, không chứa secret).
+### `[R1]` Mở rộng OKX Private API Read-Only (`execution/okx_private.py`)
+- Thêm `OKXPrivateClient.get_positions_history(inst_type="SWAP", inst_id=None, limit=100) -> OKXApiResponse`:
+  - Gọi `GET /api/v5/account/positions-history` với `instType`, `limit` (clamp `1..100`), tùy chọn `instId`.
+  - Xác thực envelope trả về (`resp.data` là `list` các `Mapping`; nếu sai trả `_invalid_envelope(resp.http_status, "INVALID_POSITIONS_HISTORY_DATA")`).
+  - Dùng chung ký HMAC, header `x-simulated-trading` theo mode và `redact_okx_secrets()`.
 
-### `[R2]` Khóa LIVE 2 lớp, cô lập `OKX_LIVE_*`, `simulated=False`, & SSOT Balance Helper (`execution/okx_private.py`, `execution/__init__.py`)
-- `OKXCredentials.from_env(mode, env=None, live_armed=False)`: `TESTNET` chỉ đọc `OKX_DEMO_*`; `LIVE` chỉ đọc `OKX_LIVE_*` khi `live_armed=True` (không đọc chéo `OKX_DEMO_*`/`OKX_API_*`).
-- `OKXPrivateClient(..., simulated=True, allow_live=False)`: vẫn raise `RuntimeError` nếu `not simulated and not allow_live`; chỉ gắn `x-simulated-trading: 1` khi `self._simulated=True`.
-- SSOT `extract_usdt_balance_snapshot(resp)` trả `(avail_usdt, equity_usdt)` (ưu tiên `details[USDT].eq`, fallback `totalEq`), re-export tại `execution/__init__.py`.
+### `[R2]` Cache Snapshot Thực Tế & Tổng Hợp KPI Trong `ExecutionManager` (`execution/store.py`, `execution/manager.py`)
+- `execution/store.py`: bổ sung các hàm **strictly read-only** (`_connect_readonly()`, không tạo DB, không ghi WAL/metadata):
+  - `list_recent_intents_ro(limit=50)`
+  - `list_intents_by_statuses_ro(statuses)`
+  - `list_orders_ro(signal_keys=None)`
+  - `list_all_intents_ro()`
+- `execution/manager.py`:
+  - Cache in-memory read-only trong `__init__`: `_last_exchange_positions`, `_last_exchange_pending_orders`, `_last_exchange_closed_positions`, `_last_reconcile_ts`, `_last_pos_history_fetch_ts`, `_last_in_use_margin_usdt`, `_last_unrealized_pnl_usdt`, `_pos_history_refresh_sec = 60.0`.
+  - Trong `_reconcile_exchange_locked()`:
+    - Sau Step 3 & Step 4 (khi đã có snapshot cuối `pos_resp`, `pend_resp`, `algo_resp`, `bal_resp`), chuẩn hóa và cập nhật cache vị thế mở (`abs(pos) > 0`), lệnh Limit & Conditional đang treo, `unrealized_pnl_usdt`, `in_use_margin_usdt` (ưu tiên `frozenBal` của USDT nếu có/hợp lệ, fallback tổng `margin` các vị thế mở), và `_last_reconcile_ts`.
+    - Gọi `get_positions_history(inst_type="SWAP", limit=100)` với throttle **60 giây** (hoặc gọi ngay khi `closed_positions > 0` / lần đầu chưa fetch). Lỗi mạng/API chỉ log warning (redacted) và giữ cache cũ — **tuyệt đối không** set `all_verified = False`, không raise, không cản trở cancel/TP/BE_SL/cleanup.
+  - Bổ sung vào `get_status_summary()`: `max_active_positions`, `last_reconcile_ts`, `in_use_margin_usdt`, `unrealized_pnl_usdt`, `open_positions_count`, `open_orders_count`.
+  - Thêm `get_live_dashboard_snapshot(asset="ALL", timeframe="ALL", direction="ALL", limit=50) -> dict[str, Any]`:
+    - Bắt buộc qua `_verify_db_owner_for_hook()` (fail-closed khi sai/chưa xác minh owner, không đọc DB ngoại lai).
+    - Đọc intent/order bằng các hàm `_ro` của store.
+    - Ghép vị thế mở OKX với intent `FILLED`/`PARTIALLY_FILLED` trong DB để bổ sung `timeframe`, `signal_key`, `dca_count`, `be_sl_active`, `be_sl_price`, `tp_orders_count`, `tp_prices`, `tracked` (`False` = `DRIFT`).
+    - Ghép lệnh chờ OKX với `execution_orders` qua `cl_ord_id` để gắn `role` (`ENTRY`, `DCA_*`, `TP*`, `BE_SL`, hoặc `UNTRACKED`).
+    - Ghép best-effort `positions-history` với `CLOSED_EXCHANGE` intent cùng `(asset, direction)` để gắn `timeframe`/`signal_key`.
+    - Tính **KPI đo thực tế 100% từ OKX**: `wallet` toàn tài khoản (`total_equity`, `free_cash`, `locked_margin`, `unrealized_pnl`, `min_equity_usdt`, `equity_floor_breached`), và `metrics` theo bộ lọc (`net_pnl_usdt`, `total_fees_paid`, `net_fees_usdt`, `avg_roi_margin_pct`, `liquidated_count`, `pending_expired_count`, `win_count`, `loss_count`, `closed_count`, `win_rate_pct`, `profit_factor`, `expectancy_usdt`, `max_drawdown_usdt`, `entry_fill_rate_pct`, `equity_curve_usdt`, `sample_size_warning`).
 
-### `[R3]` Luồng LIVE, 3 lớp bảo vệ tiền thật & Dynamic Equity Sizing (`execution/manager.py`, `execution/position_manager.py`, `engine.py`)
-- `is_live` (`mode == LIVE and live_armed`), `is_exchange_mode` (`is_testnet or is_live`); giữ nguyên fail-closed `REJECTED_MODE_NOT_ENABLED` khi `LIVE` chưa armed; chống gắn nhầm `private_client` sai mode trong `__init__`.
-- **Guard 1 (Startup)**: `LIVE` bắt buộc `min_equity_usdt > 0`, `posMode in ("net_mode", "long_short_mode")`, `acctLv in ("2", "3", "4")`. `TESTNET` giữ tương thích ngược khi thiếu `acctLv`, chặn nếu `acctLv` hiện diện nhưng ngoài `("2", "3", "4")`.
-- **Guard 2 (Reconcile Telemetry)**: cập nhật balance & `_equity_floor_breached` sau Step 1–3 để không cản trở cancel/TP/BE_SL/cleanup.
-- **Guard 3 (Single `get_balance` Pre-Entry Dynamic Sizing + DCA Floor)**:
-  - Trong `_evaluate_signal_intent()`: chỉ **1 lần gọi `get_balance("USDT")`** trước `build_order_plan()` (đã xóa block trùng ở `_submit_exchange_entry_locked()`), kiểm tra `REJECTED_BALANCE_UNAVAILABLE` → `REJECTED_EQUITY_FLOOR` → `stale_sec` → `equity_usdt <= 0` → `build_order_plan(equity_usdt=sizing_equity)` → `avail_usdt >= required_margin * entry_margin_buffer_mult`.
-  - `SHADOW` giữ `config_fixed` (`EXECUTION_EQUITY_USDT`). Telemetry `equity_source`, `avail_usdt`, `live_equity_usdt`, `dynamic_equity` trên `decision_details` / `get_status_summary()`.
-  - `position_manager.py` (`_evaluate_dca_queue`): dùng `extract_usdt_balance_snapshot()`, chặn `DCA_REJECTED_EQUITY_FLOOR` khi chạm sàn mà không bao giờ chặn `TP`, `BE_SL`, `BE_SL_EMERGENCY`, cancel, cleanup.
-- `engine.py`: chuyển 7 gate sang `is_exchange_mode`, đổi `_reconcile_execution_if_exchange()`, cập nhật `renderExecutionSummary()` hiển thị đúng `LIVE (Armed · Reconciled)` / `Fail-Closed` / `EQUITY FLOOR TRIPPED`.
+### `[R3]` API Endpoint & Bỏ Hiển Thị Paper Simulator Trên Dashboard (`engine.py`)
+- `DashboardServer.handle_performance()`:
+  - Đọc thêm query param `direction` (`ALL` / `BUY` / `SELL`).
+  - Khi `exec_mgr is not None and exec_mgr.is_exchange_mode`: trả trực tiếp `exec_mgr.get_live_dashboard_snapshot(...)` (`tracking_mode = "exchange_live"` hoặc `"exchange_testnet"`), **không** trả dòng lệnh Paper Simulator.
+  - Khi `OFF` / `SHADOW` / unarmed `LIVE`: giữ nguyên phản hồi cũ (`paper_forward_test`).
+- `HTML_DASHBOARD`:
+  - Giữ toàn bộ nhãn HTML tĩnh mà `test_render_dashboard_html_x5dca_labels_and_no_legacy_sl` kiểm tra.
+  - Thêm `escapeHtml(val)` và escape mọi chuỗi động render qua `innerHTML` (chống XSS).
+  - Trong `updateDashboard()`: khi `LIVE` armed hoặc `TESTNET`, cập nhật KPI ví (`Total Equity`, `Free Cash`, `Locked/In use`, `Unrealized`) **chỉ từ `execution_summary`** (không ghi đè bằng `tracker_summary` của Paper). Hiển thị `Slots active: X / max_active_positions` và thời gian đồng bộ UTC trong banner.
+  - Trong `renderPerformance()`: khi `tracking_mode` là `exchange_live` / `exchange_testnet`:
+    - Ẩn disclaimer Paper, bộ lọc `Độ tin cậy`, và bảng `#paperTracksSection`.
+    - Hiển thị badge thông tin OKX API thực tế (tối đa 100 vị thế đã đóng gần nhất) + cảnh báo đỏ `#liveDriftAlert` khi có `halted_assets`.
+    - Hiển thị KPI thực & SVG Equity Curve theo **USDT**.
+    - Hiển thị **3 bảng dữ liệu thực tế**: (1) Vị thế đang mở trên OKX, (2) Lệnh chờ & TP/SL đang treo trên OKX, (3) Lịch sử vị thế đã đóng trên OKX.
+    - Truyền `direction` trong `fetchPerformanceData()`.
 
-### `[R4]` Lãi kép Paper Simulator (`SignalOutcomeTracker` trong `engine.py`)
-- 2 helper SSOT: `_compute_current_paper_equity(mark_prices_override=None)` và `_compute_entry_margin(mark_prices_override=None)`.
-- Áp dụng đồng bộ tại `_check_portfolio_eligibility()` và `process_closed_candle()`, giữ **zero-lookahead** bằng `pre_bar_marks` snapshot trước khi cập nhật `candle.close` và dùng `actual_entry` của asset đang khớp.
-- Không sửa `x5dca_simulation.py`.
-
-### `[R5]` Tách khóa `stream_active` giữa Paper và Execution Gateway (`execution/store.py`, `execution/manager.py`, `engine.py`, `test_execution_phase4_live.py`, `test_execution_phase1.py`)
-- `ExecutionStore.has_active_asset_slot(asset, active_statuses=...)` và `ExecutionManager.has_active_asset_slot(asset)` kiểm tra read-only xem `asset` có đang giữ slot hoạt động trong `execution_intents` hay không.
-- Trong `engine.py` (`_create_track_and_dispatch_advice()`): khi Paper từ chối với `reject_reason == "stream_active"`, nếu `execution_manager.is_enabled` và `not execution_manager.has_active_asset_slot(asset)`, vẫn chuyển tiếp sang `_schedule_execution_intent(...)` để không bị kẹt oan theo Paper sau restart; ngược lại khi OKX đã giữ slot thì không forward / không spam API.
-- Test hồi quy `test_phase42_stream_active_forwards_when_exchange_slot_empty_without_spamming_when_held` và cô lập `_make_shadow_config()` / `test_major7` trong `test_execution_phase1.py` khỏi `.env` local.
+### `[R4]` Kiểm thử (`test_execution_phase5_dashboard.py`)
+- Test `get_positions_history()` (LIVE/TESTNET header, limit clamp, invalid envelope, redaction).
+- Test caching trong `_reconcile_exchange_locked()` (3 vị thế `ETH`/`CL`/`XAU`, 9 lệnh treo gồm 8 limit TP + 1 BE SL, `frozenBal`, throttle 60s, refresh ngay khi `closed_positions > 0`, soft-fail không làm fail reconcile).
+- Test `get_live_dashboard_snapshot()` (KPI USDT, enrichment DB, phát hiện `DRIFT`, bộ lọc `asset`/`timeframe`/`direction`, fail-closed khi sai owner DB).
+- Test `DashboardServer.handle_performance()` & `handle_snapshot()` ở `LIVE` (0 dòng Paper, đúng 3 vị thế OKX) và `OFF` (giữ nguyên Paper).
+- Test kiểm tra cú pháp JS (`node --check` nếu có `node`) và sự hiện diện của `escapeHtml` + các ID bảng OKX thực tế.
 
 ---
 
 ## Bất biến Kiến trúc (Invariants)
-1. `OFF` không mở DB / không tạo HTTP client; `LIVE` chưa armed giữ fail-closed; `SHADOW` dùng `config_fixed`.
-2. Cô lập tuyệt đối `OKX_LIVE_*` vs `OKX_DEMO_*`, bỏ `x-simulated-trading` trên `LIVE`, giữ trên `TESTNET`.
-3. Chạm `min_equity_usdt` chỉ chặn entry mới & DCA mới, tuyệt đối không chặn `TP`, `BE_SL`, `BE_SL_EMERGENCY`, cancel, cleanup.
-4. `1` HTTP `get_balance("USDT")` duy nhất cho mỗi entry.
-5. Zero-lookahead trên Paper và không sửa `x5dca_simulation.py` / schema DB.
-6. Không đọc, in, log, hay commit `.env` hoặc secret.
+1. 100% Read-Only đối với dữ liệu bổ sung: không đổi logic đặt/hủy lệnh, sizing, DCA, TP, BE SL.
+2. Không sửa `x5dca_simulation.py`, schema/migration DB, `AGENTS.md`, `GEMINI.md`, `scripts/`, `PROJECT_ARCHITECTURE.md`, hay `.env`.
+3. Mọi lỗi từ `positions-history` chỉ soft-fail (không cản trở reconcile/cancel/TP/BE_SL/cleanup).
+4. Escape HTML chống XSS cho mọi dữ liệu động từ API/DB; redact secret OKX trong mọi log/error.
+5. Chế độ `OFF` / `SHADOW` / unarmed `LIVE` giữ nguyên hành vi cũ.
 
 ---
 
 ## Non-Goals
-- Không gọi API đặt lệnh lên OKX thật.
-- Không sửa `x5dca_simulation.py`, `execution/store.py` schema/migrations, `AGENTS.md`, `GEMINI.md`, `scripts/`, `PROJECT_ARCHITECTURE.md`, `.env`.
+- Không gọi API đặt/hủy lệnh lên OKX thật.
+- Không phân trang vượt quá 100 lệnh lịch sử đóng của OKX ở Phase này.
 - Không chạy `git push`.
 
 ---
 
 ## Definition of Done
-1. Đáp ứng 100% `[R1]`–`[R5]` và mọi Invariants.
-2. `python -m pytest -q` pass 100% (`329` tests, `0` failed, `0` skipped).
+1. Đáp ứng 100% `[R1]`–`[R4]` và mọi Invariants.
+2. `python -m pytest -q` pass 100% (`332` tests cũ + toàn bộ tests mới, `0` failed, `0` skipped).
 3. `git diff --check -- . ':!PROJECT_ARCHITECTURE.md'` trả mã `0`.
 4. `handoff/AUDIT.md` do **Codex CLI** review độc lập đạt `VERDICT: APPROVED`.

@@ -8147,7 +8147,7 @@ HTML_DASHBOARD = r"""<!DOCTYPE html>
     <div class="card" id="cardPerformanceTracker">
       <div class="card-header">
         <div class="card-title">
-          <span>📊 Hiệu Suất Đề Xuất (Paper-Tracking Forward-Test)</span>
+          <span id="perfCardTitle">📊 Hiệu Suất Đề Xuất (Paper-Tracking Forward-Test)</span>
         </div>
         <div style="display:flex;align-items:center;gap:8px;">
           <span id="sampleWarningBadge" class="status-badge" style="background:rgba(245,158,11,0.12);color:var(--gold);border-color:rgba(245,158,11,0.3);display:none;">⚠️ Chưa đủ dữ liệu</span>
@@ -8156,14 +8156,19 @@ HTML_DASHBOARD = r"""<!DOCTYPE html>
       </div>
 
       <!-- 11.1 Disclaimer -->
-      <div class="perf-disclaimer">
+      <div class="perf-disclaimer" id="paperDisclaimerBox">
         ⚠️ <strong>Lưu ý quan trọng:</strong> Đây là kết quả theo dõi giả lập dựa trên nến OHLC đã đóng. Chưa bao gồm spread, phí giao dịch, funding, swap và trượt giá thực tế. Không phải cam kết lợi nhuận hoặc lời khuyên đầu tư.
       </div>
+      <div class="perf-disclaimer" id="liveExchangeInfoBar" style="display:none;border-color:rgba(16,185,129,0.35);background:rgba(16,185,129,0.08);color:#a7f3d0;">
+        ✅ <strong>Dữ liệu thực tế OKX V5 Private API:</strong> Hiển thị trực tiếp vị thế đang mở, lệnh Limit/TP/SL đang treo, số dư ví và lịch sử đóng từ sàn OKX (tối đa 100 vị thế đã đóng gần nhất). Đã ẩn toàn bộ lệnh giả lập Paper Simulator.
+      </div>
+      <div class="perf-disclaimer" id="liveDriftAlert" style="display:none;margin-top:8px;border-color:rgba(239,68,68,0.45);background:rgba(239,68,68,0.12);color:#fca5a5;"></div>
       <div id="executionSummaryBar" class="perf-disclaimer" style="display:none;margin-top:8px;border-color:rgba(56,189,248,0.3);background:rgba(56,189,248,0.06);">
         <strong>⚙️ Execution Gateway:</strong>
         <span id="execSumMode">--</span> ·
         <span id="execSumSlots">Slots: --</span> ·
         <span id="execSumCounts">Intents: --</span>
+        <span id="execSumSync" style="color:var(--text-muted);"></span>
         <div id="execSumErr" style="margin-top:4px;color:var(--red);display:none;"></div>
       </div>
 
@@ -8183,10 +8188,12 @@ HTML_DASHBOARD = r"""<!DOCTYPE html>
         <button class="perf-filter-btn" data-filter="tf" data-val="1h" onclick="setPerfFilter('tf', '1h')">1h</button>
         <button class="perf-filter-btn" data-filter="tf" data-val="4h" onclick="setPerfFilter('tf', '4h')">4h</button>
 
-        <span class="perf-filter-label" style="margin-left:10px;">Độ tin cậy:</span>
-        <button class="perf-filter-btn active" data-filter="conf" data-val="ALL" onclick="setPerfFilter('conf', 'ALL')">Tất cả</button>
-        <button class="perf-filter-btn" data-filter="conf" data-val="Cao" onclick="setPerfFilter('conf', 'Cao')">Cao</button>
-        <button class="perf-filter-btn" data-filter="conf" data-val="Trung bình" onclick="setPerfFilter('conf', 'Trung bình')">Trung bình</button>
+        <span id="perfConfFilterGroup" style="display:inline-flex;align-items:center;gap:6px;flex-wrap:wrap;">
+          <span class="perf-filter-label" style="margin-left:10px;">Độ tin cậy:</span>
+          <button class="perf-filter-btn active" data-filter="conf" data-val="ALL" onclick="setPerfFilter('conf', 'ALL')">Tất cả</button>
+          <button class="perf-filter-btn" data-filter="conf" data-val="Cao" onclick="setPerfFilter('conf', 'Cao')">Cao</button>
+          <button class="perf-filter-btn" data-filter="conf" data-val="Trung bình" onclick="setPerfFilter('conf', 'Trung bình')">Trung bình</button>
+        </span>
 
         <span class="perf-filter-label" style="margin-left:10px;">Hướng:</span>
         <button class="perf-filter-btn active" data-filter="dir" data-val="ALL" onclick="setPerfFilter('dir', 'ALL')">Tất cả</button>
@@ -8255,8 +8262,8 @@ HTML_DASHBOARD = r"""<!DOCTYPE html>
 
       <!-- 11.3 Equity Curve Chart (Pure SVG) -->
       <div style="margin-bottom:8px;font-size:0.85rem;font-weight:600;display:flex;justify-content:space-between;align-items:center;">
-        <span>📈 Biểu Đồ Tăng Trưởng Vốn (Equity Curve theo R-Multiple)</span>
-        <span style="font-size:0.75rem;color:var(--text-muted);">Trục X: Số lệnh | Trục Y: Tổng R tích lũy</span>
+        <span id="equityChartTitle">📈 Biểu Đồ Tăng Trưởng Vốn (Equity Curve theo R-Multiple)</span>
+        <span id="equityChartAxisHint" style="font-size:0.75rem;color:var(--text-muted);">Trục X: Số lệnh | Trục Y: Tổng R tích lũy</span>
       </div>
       <div class="svg-equity-container" id="equityChartContainer">
         <svg id="equitySvg" viewBox="0 0 800 220" preserveAspectRatio="none">
@@ -8264,31 +8271,119 @@ HTML_DASHBOARD = r"""<!DOCTYPE html>
         </svg>
       </div>
 
-      <!-- 11.4 Recent Tracks Table -->
-      <div style="margin-bottom:8px;font-size:0.85rem;font-weight:600;">
-        <span>📋 Lịch Sử Khuyến Nghị Gần Đây (SignalTracker X5-DCA)</span>
+      <!-- 11.4 Live OKX Exchange Tables (shown only in LIVE / TESTNET mode) -->
+      <div id="liveOpenPositionsSection" style="display:none;margin-bottom:18px;">
+        <div style="margin-bottom:8px;font-size:0.85rem;font-weight:600;display:flex;justify-content:space-between;align-items:center;">
+          <span>🟢 Vị Thế Đang Mở Thực Tế Trên OKX (API)</span>
+          <span id="liveOpenPositionsCount" style="font-size:0.78rem;color:var(--text-muted);">0 vị thế</span>
+        </div>
+        <div class="table-responsive">
+          <table>
+            <thead>
+              <tr>
+                <th>Mã OKX</th>
+                <th>Khung</th>
+                <th>Chiều</th>
+                <th style="text-align:right;">Size / Đòn bẩy</th>
+                <th style="text-align:right;">Entry</th>
+                <th style="text-align:right;">Mark</th>
+                <th style="text-align:right;">Est. Liq</th>
+                <th style="text-align:right;">Margin</th>
+                <th style="text-align:center;">DCA</th>
+                <th>SL Hòa Vốn</th>
+                <th>Lệnh TP Treo</th>
+                <th style="text-align:right;">Floating PnL / ROI</th>
+                <th>Trạng thái</th>
+              </tr>
+            </thead>
+            <tbody id="liveOpenPositionsTbody">
+              <tr><td colspan="13" style="text-align:center;color:var(--text-muted);padding:20px;">Đang đồng bộ vị thế từ OKX...</td></tr>
+            </tbody>
+          </table>
+        </div>
       </div>
-      <div class="table-responsive">
-        <table>
-          <thead>
-            <tr>
-              <th>Thời gian</th>
-              <th>Tài sản</th>
-              <th>Khung</th>
-              <th>Hướng</th>
-              <th>Độ tin cậy</th>
-              <th style="text-align:right;">Avg Entry</th>
-              <th style="text-align:center;">DCA</th>
-              <th>SL Hòa Vốn</th>
-              <th>Kết quả / Ghi chú</th>
-              <th style="text-align:right;">Net PnL / ROI</th>
-              <th>Trạng thái</th>
-            </tr>
-          </thead>
-          <tbody id="recentTracksTbody">
-            <tr><td colspan="11" style="text-align:center;color:var(--text-muted);padding:24px;">Đang tải danh sách theo dõi...</td></tr>
-          </tbody>
-        </table>
+
+      <div id="liveOpenOrdersSection" style="display:none;margin-bottom:18px;">
+        <div style="margin-bottom:8px;font-size:0.85rem;font-weight:600;display:flex;justify-content:space-between;align-items:center;">
+          <span>📌 Lệnh Chờ & TP/SL Đang Treo Trên OKX (API)</span>
+          <span id="liveOpenOrdersCount" style="font-size:0.78rem;color:var(--text-muted);">0 lệnh</span>
+        </div>
+        <div class="table-responsive">
+          <table>
+            <thead>
+              <tr>
+                <th>Thời gian (UTC)</th>
+                <th>Mã OKX</th>
+                <th>Loại</th>
+                <th>Role</th>
+                <th>Chiều</th>
+                <th style="text-align:right;">Giá đặt / Trigger</th>
+                <th style="text-align:right;">Khối lượng</th>
+                <th style="text-align:center;">Reduce-only</th>
+                <th>Trạng thái</th>
+              </tr>
+            </thead>
+            <tbody id="liveOpenOrdersTbody">
+              <tr><td colspan="9" style="text-align:center;color:var(--text-muted);padding:20px;">Đang đồng bộ lệnh chờ từ OKX...</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <div id="liveClosedPositionsSection" style="display:none;">
+        <div style="margin-bottom:8px;font-size:0.85rem;font-weight:600;display:flex;justify-content:space-between;align-items:center;">
+          <span>📋 Lịch Sử Vị Thế Đã Đóng Thực Tế Trên OKX (API)</span>
+          <span id="liveClosedPositionsCount" style="font-size:0.78rem;color:var(--text-muted);">0 vị thế</span>
+        </div>
+        <div class="table-responsive">
+          <table>
+            <thead>
+              <tr>
+                <th>Thời gian đóng (UTC)</th>
+                <th>Mã OKX</th>
+                <th>Khung</th>
+                <th>Chiều</th>
+                <th style="text-align:right;">Size</th>
+                <th style="text-align:right;">Entry → Close</th>
+                <th style="text-align:right;">Phí / Funding</th>
+                <th style="text-align:right;">Net Realized PnL / ROI</th>
+                <th>Loại đóng</th>
+              </tr>
+            </thead>
+            <tbody id="liveClosedPositionsTbody">
+              <tr><td colspan="9" style="text-align:center;color:var(--text-muted);padding:20px;">Chưa có vị thế đã đóng trên OKX.</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <!-- 11.5 Recent Tracks Table (Paper Simulator fallback for OFF/SHADOW mode only) -->
+      <div id="paperTracksSection">
+        <div style="margin-bottom:8px;font-size:0.85rem;font-weight:600;">
+          <span>📋 Lịch Sử Khuyến Nghị Gần Đây (SignalTracker X5-DCA)</span>
+        </div>
+        <div class="table-responsive">
+          <table>
+            <thead>
+              <tr>
+                <th>Thời gian</th>
+                <th>Tài sản</th>
+                <th>Khung</th>
+                <th>Hướng</th>
+                <th>Độ tin cậy</th>
+                <th style="text-align:right;">Avg Entry</th>
+                <th style="text-align:center;">DCA</th>
+                <th>SL Hòa Vốn</th>
+                <th>Kết quả / Ghi chú</th>
+                <th style="text-align:right;">Net PnL / ROI</th>
+                <th>Trạng thái</th>
+              </tr>
+            </thead>
+            <tbody id="recentTracksTbody">
+              <tr><td colspan="11" style="text-align:center;color:var(--text-muted);padding:24px;">Đang tải danh sách theo dõi...</td></tr>
+            </tbody>
+          </table>
+        </div>
       </div>
     </div>
   </div>
@@ -8713,11 +8808,22 @@ HTML_DASHBOARD = r"""<!DOCTYPE html>
 
         // Cập nhật Khuyến nghị Giao dịch (Trade Advice) & Chỉ số ví dùng chung toàn tài khoản
         renderAdviceCard(data, currentAsset, currentTimeframe);
-        if (data.tracker_summary) {
-          renderAccountWalletSummary(data.tracker_summary);
+        const es = data.execution_summary || null;
+        const isLiveExecMode = Boolean(
+          es && es.enabled && (String(es.mode || '').toUpperCase() === 'TESTNET' || (String(es.mode || '').toUpperCase() === 'LIVE' && es.live_armed))
+        );
+        if (isLiveExecMode) {
+          renderAccountWalletSummary({
+            total_equity: es.last_equity_usdt != null ? Number(es.last_equity_usdt) : null,
+            free_cash: es.last_avail_usdt != null ? Number(es.last_avail_usdt) : null,
+            locked_margin: es.in_use_margin_usdt != null ? Number(es.in_use_margin_usdt) : 0,
+            unrealized_pnl: es.unrealized_pnl_usdt != null ? Number(es.unrealized_pnl_usdt) : 0,
+          }, true);
+        } else if (data.tracker_summary) {
+          renderAccountWalletSummary(data.tracker_summary, false);
         }
-        if (data.execution_summary) {
-          renderExecutionSummary(data.execution_summary);
+        if (es) {
+          renderExecutionSummary(es);
         }
 
         // 3. Dịch Signals Feed sang câu chuyện có ngữ cảnh
@@ -9290,6 +9396,15 @@ HTML_DASHBOARD = r"""<!DOCTYPE html>
       fetchPerformanceData();
     }
 
+    function escapeHtml(val) {
+      return String(val == null ? '' : val)
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+    }
+
     async function fetchPerformanceData() {
       const reqSeq = ++perfFetchSeq;
       try {
@@ -9299,6 +9414,9 @@ HTML_DASHBOARD = r"""<!DOCTYPE html>
           confidence: perfFilters.conf,
           limit: '50'
         });
+        if (perfFilters.dir && perfFilters.dir !== 'ALL') {
+          query.set('direction', perfFilters.dir);
+        }
         const res = await fetch(`/api/performance?${query.toString()}`);
         if (reqSeq !== perfFetchSeq || !res.ok) return;
         const data = await res.json();
@@ -9312,11 +9430,11 @@ HTML_DASHBOARD = r"""<!DOCTYPE html>
       }
     }
 
-    function renderAccountWalletSummary(w) {
+    function renderAccountWalletSummary(w, isLiveExchange = false) {
       if (!w) return;
       const eqEl = document.getElementById('kpiTotalEquity');
       const eqSub = document.getElementById('kpiTotalEquitySub');
-      if (eqEl && w.total_equity != null) {
+      if (eqEl && w.total_equity != null && Number.isFinite(Number(w.total_equity))) {
         const eq = Number(w.total_equity);
         eqEl.textContent = `$${eq.toFixed(2)}`;
         eqEl.className = 'kpi-val ' + (eq >= 100 ? 'val-green' : 'val-yellow');
@@ -9324,12 +9442,20 @@ HTML_DASHBOARD = r"""<!DOCTYPE html>
           const locked = Number(w.locked_margin || 0);
           const unrl = Number(w.unrealized_pnl || 0);
           const unrlSign = unrl > 0 ? '+' : '';
-          eqSub.textContent = `Locked: $${locked.toFixed(2)} · Unrealized: ${unrlSign}$${unrl.toFixed(2)}`;
+          eqSub.textContent = isLiveExchange
+            ? `In use: $${locked.toFixed(2)} · Floating PnL: ${unrlSign}$${unrl.toFixed(2)}`
+            : `Locked: $${locked.toFixed(2)} · Unrealized: ${unrlSign}$${unrl.toFixed(2)}`;
         }
       }
       const fcEl = document.getElementById('kpiFreeCash');
-      if (fcEl && w.free_cash != null) {
+      const fcSub = document.getElementById('kpiFreeCashSub');
+      if (fcEl && w.free_cash != null && Number.isFinite(Number(w.free_cash))) {
         fcEl.textContent = `$${Number(w.free_cash).toFixed(2)}`;
+      }
+      if (fcSub) {
+        fcSub.textContent = isLiveExchange
+          ? 'Vốn khả dụng thực OKX (Available)'
+          : 'Vốn khả dụng mô phỏng (x5 · 15%)';
       }
     }
 
@@ -9411,7 +9537,17 @@ HTML_DASHBOARD = r"""<!DOCTYPE html>
         return;
       }
       if (slotsEl) {
-        slotsEl.textContent = `Slots active: ${es.active_slot_count ?? 0}`;
+        const maxSlots = es.max_active_positions != null ? ` / ${Number(es.max_active_positions)}` : '';
+        slotsEl.textContent = `Slots active: ${es.active_slot_count ?? 0}${maxSlots}`;
+      }
+      const syncEl = document.getElementById('execSumSync');
+      if (syncEl) {
+        if (es.last_reconcile_ts && Number(es.last_reconcile_ts) > 0) {
+          const dt = new Date(Number(es.last_reconcile_ts) * 1000);
+          syncEl.textContent = ` · Đồng bộ OKX: ${dt.toISOString().replace('T', ' ').slice(0, 19)} UTC`;
+        } else {
+          syncEl.textContent = '';
+        }
       }
       if (countsEl) {
         const sc = es.status_counts || {};
@@ -9440,8 +9576,55 @@ HTML_DASHBOARD = r"""<!DOCTYPE html>
     function renderPerformance(data) {
       if (!data || !data.metrics) return;
       const m = data.metrics;
-      renderAccountWalletSummary(m);
+      const isExchangeLive = (data.tracking_mode === 'exchange_live' || data.tracking_mode === 'exchange_testnet');
+      renderAccountWalletSummary(data.wallet || m, isExchangeLive);
       renderFilteredPerfWalletKpis(m);
+
+      // Toggle Paper vs Live OKX sections
+      const titleEl = document.getElementById('perfCardTitle');
+      const paperDisc = document.getElementById('paperDisclaimerBox');
+      const liveInfo = document.getElementById('liveExchangeInfoBar');
+      const driftEl = document.getElementById('liveDriftAlert');
+      const confGroup = document.getElementById('perfConfFilterGroup');
+      const paperSec = document.getElementById('paperTracksSection');
+      const livePosSec = document.getElementById('liveOpenPositionsSection');
+      const liveOrdSec = document.getElementById('liveOpenOrdersSection');
+      const liveClsSec = document.getElementById('liveClosedPositionsSection');
+      const eqTitle = document.getElementById('equityChartTitle');
+      const eqAxis = document.getElementById('equityChartAxisHint');
+
+      if (titleEl) {
+        titleEl.textContent = isExchangeLive
+          ? `📊 Hiệu Suất & Vị Thế Thực Tế OKX (${String(data.mode || 'LIVE').toUpperCase()} API)`
+          : '📊 Hiệu Suất Đề Xuất (Paper-Tracking Forward-Test)';
+      }
+      if (paperDisc) paperDisc.style.display = isExchangeLive ? 'none' : 'block';
+      if (liveInfo) liveInfo.style.display = isExchangeLive ? 'block' : 'none';
+      if (confGroup) confGroup.style.display = isExchangeLive ? 'none' : 'inline-flex';
+      if (paperSec) paperSec.style.display = isExchangeLive ? 'none' : 'block';
+      if (livePosSec) livePosSec.style.display = isExchangeLive ? 'block' : 'none';
+      if (liveOrdSec) liveOrdSec.style.display = isExchangeLive ? 'block' : 'none';
+      if (liveClsSec) liveClsSec.style.display = isExchangeLive ? 'block' : 'none';
+      if (driftEl) {
+        const halted = Array.isArray(data.halted_assets) ? data.halted_assets : [];
+        if (isExchangeLive && halted.length > 0) {
+          driftEl.style.display = 'block';
+          driftEl.textContent = `⚠️ Cảnh báo DRIFT: Phát hiện vị thế/lệnh không khớp DB trên OKX cho mã: ${halted.join(', ')}. Hệ thống đang tạm chặn mở lệnh mới các mã này.`;
+        } else {
+          driftEl.style.display = 'none';
+          driftEl.textContent = '';
+        }
+      }
+      if (eqTitle) {
+        eqTitle.textContent = isExchangeLive
+          ? '📈 Biểu Đồ Lãi/Lỗ Thực Tế OKX (Realized PnL tích lũy theo USDT)'
+          : '📈 Biểu Đồ Tăng Trưởng Vốn (Equity Curve theo R-Multiple)';
+      }
+      if (eqAxis) {
+        eqAxis.textContent = isExchangeLive
+          ? 'Trục X: Số vị thế đóng | Trục Y: Tổng Realized PnL (USDT)'
+          : 'Trục X: Số lệnh | Trục Y: Tổng R tích lũy';
+      }
 
       // Update timestamp
       const timeEl = document.getElementById('perfLastUpdated');
@@ -9463,15 +9646,15 @@ HTML_DASHBOARD = r"""<!DOCTYPE html>
       const pfSub = document.getElementById('kpiProfitFactorSub');
       if (pfEl) {
         if (m.closed_count < 30) {
-          pfEl.textContent = m.profit_factor !== null ? m.profit_factor.toFixed(2) : '--';
+          pfEl.textContent = m.profit_factor !== null && m.profit_factor !== undefined ? Number(m.profit_factor).toFixed(2) : '--';
           pfEl.className = 'kpi-val val-muted';
           if (pfSub) pfSub.textContent = 'Chưa đủ 30 mẫu để khẳng định';
-        } else if (m.profit_factor === null) {
+        } else if (m.profit_factor === null || m.profit_factor === undefined) {
           pfEl.textContent = 'N/A';
           pfEl.className = 'kpi-val val-muted';
           if (pfSub) pfSub.textContent = 'Không có lệnh lỗ';
         } else {
-          pfEl.textContent = m.profit_factor.toFixed(2);
+          pfEl.textContent = Number(m.profit_factor).toFixed(2);
           if (m.profit_factor > 1.2) pfEl.className = 'kpi-val val-green';
           else if (m.profit_factor >= 1.0) pfEl.className = 'kpi-val val-yellow';
           else pfEl.className = 'kpi-val val-red';
@@ -9482,29 +9665,38 @@ HTML_DASHBOARD = r"""<!DOCTYPE html>
       // 2. Expectancy
       const expEl = document.getElementById('kpiExpectancy');
       if (expEl) {
-        const sign = m.expectancy_r > 0 ? '+' : '';
-        expEl.textContent = `${sign}${m.expectancy_r.toFixed(2)}R / lệnh`;
-        expEl.className = 'kpi-val ' + (m.expectancy_r > 0 ? 'val-green' : (m.expectancy_r < 0 ? 'val-red' : 'val-muted'));
+        if (isExchangeLive) {
+          const exU = Number(m.expectancy_usdt || 0);
+          const sign = exU > 0 ? '+' : '';
+          expEl.textContent = `${sign}$${exU.toFixed(2)} / lệnh`;
+          expEl.className = 'kpi-val ' + (exU > 0 ? 'val-green' : (exU < 0 ? 'val-red' : 'val-muted'));
+        } else {
+          const sign = m.expectancy_r > 0 ? '+' : '';
+          expEl.textContent = `${sign}${m.expectancy_r.toFixed(2)}R / lệnh`;
+          expEl.className = 'kpi-val ' + (m.expectancy_r > 0 ? 'val-green' : (m.expectancy_r < 0 ? 'val-red' : 'val-muted'));
+        }
       }
 
       // 3. Max Drawdown
       const ddEl = document.getElementById('kpiMaxDrawdown');
       if (ddEl) {
-        ddEl.textContent = `${m.max_drawdown_r.toFixed(2)}R`;
+        ddEl.textContent = isExchangeLive
+          ? `$${Number(m.max_drawdown_usdt || 0).toFixed(2)}`
+          : `${m.max_drawdown_r.toFixed(2)}R`;
       }
 
       // 4. Win Rate
       const wrEl = document.getElementById('kpiWinRate');
       const wcSub = document.getElementById('kpiWinCountSub');
       if (wrEl) {
-        wrEl.textContent = `${m.win_rate_pct.toFixed(1)}%`;
+        wrEl.textContent = `${Number(m.win_rate_pct || 0).toFixed(1)}%`;
         if (wcSub) wcSub.textContent = `${m.win_count} thắng / ${m.win_count + m.loss_count} lệnh đóng`;
       }
 
       // 5. Entry Fill Rate
       const frEl = document.getElementById('kpiFillRate');
       if (frEl) {
-        frEl.textContent = `${m.entry_fill_rate_pct.toFixed(1)}%`;
+        frEl.textContent = `${Number(m.entry_fill_rate_pct || 0).toFixed(1)}%`;
       }
 
       // 6. Sample Size
@@ -9521,11 +9713,204 @@ HTML_DASHBOARD = r"""<!DOCTYPE html>
         }
       }
 
-      // Render Equity Curve (SVG)
-      renderEquitySvg(m.equity_curve_r || []);
+      if (isExchangeLive) {
+        renderEquitySvgUsdt(m.equity_curve_usdt || []);
+        renderLiveOpenPositions(data.open_positions || []);
+        renderLiveOpenOrders(data.open_orders || []);
+        renderLiveClosedPositions(data.closed_positions || []);
+      } else {
+        renderEquitySvg(m.equity_curve_r || []);
+        renderRecentTracks(data.recent_tracks || []);
+      }
+    }
 
-      // Render Recent Tracks Table
-      renderRecentTracks(data.recent_tracks || []);
+    function renderEquitySvgUsdt(curve) {
+      const svg = document.getElementById('equitySvg');
+      if (!svg) return;
+      if (!curve || curve.length === 0) {
+        svg.innerHTML = `
+          <line x1="0" y1="110" x2="800" y2="110" stroke="#334155" stroke-dasharray="4,4" />
+          <text x="400" y="115" fill="#94a3b8" font-size="13" text-anchor="middle">Chưa có vị thế đóng trên OKX để vẽ biểu đồ lãi/lỗ thực tế.</text>
+        `;
+        return;
+      }
+      const points = [{ cumulative_usdt: 0.0 }, ...curve];
+      let minV = 0.0;
+      let maxV = 0.0;
+      points.forEach(p => {
+        const v = Number(p.cumulative_usdt || 0);
+        if (v < minV) minV = v;
+        if (v > maxV) maxV = v;
+      });
+      const range = (maxV - minV) || 1.0;
+      const padY = range * 0.15;
+      const yMin = minV - padY;
+      const yMax = maxV + padY;
+      const W = 800, H = 220, pL = 56, pR = 20, pT = 20, pB = 30;
+      const toX = (idx) => points.length <= 1 ? pL : pL + (idx / (points.length - 1)) * (W - pL - pR);
+      const toY = (val) => pT + (1 - (val - yMin) / (yMax - yMin)) * (H - pT - pB);
+      const zeroY = toY(0.0);
+      const coords = points.map((p, i) => `${toX(i).toFixed(1)},${toY(Number(p.cumulative_usdt || 0)).toFixed(1)}`).join(' ');
+      const areaCoords = `${toX(0)},${zeroY} ${coords} ${toX(points.length - 1)},${zeroY}`;
+      const lastVal = Number(points[points.length - 1].cumulative_usdt || 0);
+      const strokeColor = lastVal >= 0 ? '#10b981' : '#ef4444';
+      const gradId = lastVal >= 0 ? 'gradGreenU' : 'gradRedU';
+      svg.innerHTML = `
+        <defs>
+          <linearGradient id="gradGreenU" x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0%" stop-color="#10b981" stop-opacity="0.35"/>
+            <stop offset="100%" stop-color="#10b981" stop-opacity="0.0"/>
+          </linearGradient>
+          <linearGradient id="gradRedU" x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0%" stop-color="#ef4444" stop-opacity="0.35"/>
+            <stop offset="100%" stop-color="#ef4444" stop-opacity="0.0"/>
+          </linearGradient>
+        </defs>
+        <line x1="${pL}" y1="${toY(yMax - padY)}" x2="${W - pR}" y2="${toY(yMax - padY)}" stroke="#1e293b" stroke-width="1" />
+        <line x1="${pL}" y1="${zeroY}" x2="${W - pR}" y2="${zeroY}" stroke="#475569" stroke-width="1.5" stroke-dasharray="3,3" />
+        <line x1="${pL}" y1="${toY(yMin + padY)}" x2="${W - pR}" y2="${toY(yMin + padY)}" stroke="#1e293b" stroke-width="1" />
+        <text x="${pL - 8}" y="${zeroY + 4}" fill="#94a3b8" font-size="11" text-anchor="end">$0</text>
+        <text x="${pL - 8}" y="${toY(maxV) + 4}" fill="#10b981" font-size="11" text-anchor="end">+$${maxV.toFixed(2)}</text>
+        ${minV < 0 ? `<text x="${pL - 8}" y="${toY(minV) + 4}" fill="#ef4444" font-size="11" text-anchor="end">$${minV.toFixed(2)}</text>` : ''}
+        <polygon points="${areaCoords}" fill="url(#${gradId})" />
+        <polyline fill="none" stroke="${strokeColor}" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" points="${coords}" />
+        ${points.map((p, i) => {
+          const v = Number(p.cumulative_usdt || 0);
+          const lbl = i === 0 ? 'Bắt đầu: $0.00' : `${escapeHtml(p.asset)} (${escapeHtml(p.closed_at_str)}): ${v >= 0 ? '+' : ''}$${v.toFixed(2)}`;
+          return `<circle cx="${toX(i)}" cy="${toY(v)}" r="3" fill="${v >= 0 ? '#10b981' : '#ef4444'}" stroke="#090d16" stroke-width="1.5"><title>${lbl}</title></circle>`;
+        }).join('')}
+        <text x="${toX(points.length - 1)}" y="${H - 8}" fill="#94a3b8" font-size="11" text-anchor="middle">Lệnh #${points.length - 1}</text>
+      `;
+    }
+
+    function _fmtPx(val) {
+      if (val == null || val === '') return '--';
+      if (val === 'MARKET') return 'MARKET';
+      const n = Number(val);
+      if (!Number.isFinite(n)) return escapeHtml(val);
+      return '$' + n.toLocaleString(undefined, {minimumFractionDigits: 2, maximumFractionDigits: 4});
+    }
+
+    function renderLiveOpenPositions(positions) {
+      const tbody = document.getElementById('liveOpenPositionsTbody');
+      const cntEl = document.getElementById('liveOpenPositionsCount');
+      if (cntEl) cntEl.textContent = `${positions.length} vị thế`;
+      if (!tbody) return;
+      if (!positions || positions.length === 0) {
+        tbody.innerHTML = '<tr><td colspan="13" style="text-align:center;color:var(--text-muted);padding:20px;">Hiện không có vị thế mở nào trên OKX.</td></tr>';
+        return;
+      }
+      tbody.innerHTML = positions.map(p => {
+        const isBuy = String(p.direction).toUpperCase() === 'BUY';
+        const dirCol = isBuy ? 'var(--green)' : 'var(--red)';
+        const dirTxt = isBuy ? 'LONG' : 'SHORT';
+        const upl = Number(p.upl || 0);
+        const roi = p.upl_ratio_pct != null ? Number(p.upl_ratio_pct) : null;
+        const uplCol = upl > 0 ? 'var(--green)' : (upl < 0 ? 'var(--red)' : 'var(--text-muted)');
+        const uplStr = `${upl > 0 ? '+' : ''}$${upl.toFixed(2)}` + (roi != null ? ` (${roi > 0 ? '+' : ''}${roi.toFixed(2)}%)` : '');
+        const slHtml = (p.be_sl_active && p.be_sl_price)
+          ? `<span style="color:var(--green);font-size:0.78rem;font-weight:600;">🛡️ ${_fmtPx(p.be_sl_price)}</span>`
+          : '<span style="color:var(--text-muted);font-size:0.75rem;">Chưa bật</span>';
+        const tpList = Array.isArray(p.tp_prices) ? p.tp_prices : [];
+        const tpHtml = tpList.length > 0
+          ? `<span style="font-size:0.75rem;color:#cbd5e1;">${tpList.length} lệnh (${tpList.map(x => _fmtPx(x)).join(' / ')})</span>`
+          : '<span style="color:var(--text-muted);font-size:0.75rem;">--</span>';
+        const stHtml = p.tracked
+          ? '<span class="status-badge-track" style="background:rgba(16,185,129,0.15);color:#10b981;border:1px solid #10b98140;">✅ Tracked</span>'
+          : '<span class="status-badge-track" style="background:rgba(239,68,68,0.18);color:#f87171;border:1px solid #ef444460;">⚠️ DRIFT</span>';
+        const levTxt = p.lever ? `${escapeHtml(p.lever)}x` : '';
+        return `
+          <tr>
+            <td><strong>${escapeHtml(p.inst_id)}</strong><div style="font-size:0.7rem;color:var(--text-muted);">${escapeHtml(p.asset)}</div></td>
+            <td><span class="conf-tag conf-mid">${escapeHtml(p.timeframe || '--')}</span></td>
+            <td><strong style="color:${dirCol};">${dirTxt}</strong></td>
+            <td style="text-align:right;font-family:monospace;">${escapeHtml(p.size_contracts)} <span style="font-size:0.72rem;color:var(--text-muted);">${levTxt}</span></td>
+            <td style="text-align:right;font-family:monospace;">${_fmtPx(p.avg_px)}</td>
+            <td style="text-align:right;font-family:monospace;">${_fmtPx(p.mark_px)}</td>
+            <td style="text-align:right;font-family:monospace;color:#fca5a5;">${_fmtPx(p.liq_px)}</td>
+            <td style="text-align:right;font-family:monospace;">${p.margin != null ? '$' + Number(p.margin).toFixed(2) : '--'}</td>
+            <td style="text-align:center;">${Number(p.dca_count || 0)}</td>
+            <td>${slHtml}</td>
+            <td>${tpHtml}</td>
+            <td style="text-align:right;font-family:monospace;font-weight:700;color:${uplCol};white-space:nowrap;">${uplStr}</td>
+            <td>${stHtml}</td>
+          </tr>
+        `;
+      }).join('');
+    }
+
+    function renderLiveOpenOrders(orders) {
+      const tbody = document.getElementById('liveOpenOrdersTbody');
+      const cntEl = document.getElementById('liveOpenOrdersCount');
+      if (cntEl) cntEl.textContent = `${orders.length} lệnh`;
+      if (!tbody) return;
+      if (!orders || orders.length === 0) {
+        tbody.innerHTML = '<tr><td colspan="9" style="text-align:center;color:var(--text-muted);padding:20px;">Hiện không có lệnh chờ hoặc TP/SL nào trên OKX.</td></tr>';
+        return;
+      }
+      tbody.innerHTML = orders.map(o => {
+        const isBuy = String(o.side).toLowerCase() === 'buy';
+        const sideCol = isBuy ? 'var(--green)' : 'var(--red)';
+        const isCond = o.order_kind === 'conditional';
+        const kindTxt = isCond ? 'Conditional' : escapeHtml(o.ord_type || 'limit');
+        const pxTxt = isCond
+          ? `Trigger ${_fmtPx(o.trigger_px)} → ${escapeHtml(o.px || 'MARKET')}`
+          : _fmtPx(o.px);
+        const roleCol = o.role === 'UNTRACKED' ? '#f87171' : '#38bdf8';
+        return `
+          <tr>
+            <td style="font-size:0.78rem;color:var(--text-muted);white-space:nowrap;">${escapeHtml(o.created_at_str || '--')}</td>
+            <td><strong>${escapeHtml(o.inst_id)}</strong></td>
+            <td>${kindTxt}</td>
+            <td><span class="conf-tag" style="color:${roleCol};border:1px solid ${roleCol}40;">${escapeHtml(o.role || '--')}</span></td>
+            <td><strong style="color:${sideCol};">${escapeHtml(String(o.side || '').toUpperCase())}</strong></td>
+            <td style="text-align:right;font-family:monospace;">${pxTxt}</td>
+            <td style="text-align:right;font-family:monospace;">${escapeHtml(o.filled_sz || '0')} / ${escapeHtml(o.sz || '0')}</td>
+            <td style="text-align:center;">${o.reduce_only ? 'Yes' : 'No'}</td>
+            <td>${escapeHtml(o.state || 'live')}</td>
+          </tr>
+        `;
+      }).join('');
+    }
+
+    function renderLiveClosedPositions(closed) {
+      const tbody = document.getElementById('liveClosedPositionsTbody');
+      const cntEl = document.getElementById('liveClosedPositionsCount');
+      if (cntEl) cntEl.textContent = `${closed.length} vị thế`;
+      if (!tbody) return;
+      if (!closed || closed.length === 0) {
+        tbody.innerHTML = '<tr><td colspan="9" style="text-align:center;color:var(--text-muted);padding:20px;">Chưa có vị thế đã đóng nào trong lịch sử OKX.</td></tr>';
+        return;
+      }
+      const closeTypeMap = {
+        'liquidated': { label: '💥 Thanh lý', col: '#f87171' },
+        'adl': { label: '⚠️ ADL', col: '#f59e0b' },
+        'partial': { label: 'Đóng 1 phần', col: '#94a3b8' },
+        'close': { label: 'Đóng toàn phần', col: '#10b981' },
+      };
+      tbody.innerHTML = closed.map(c => {
+        const isBuy = String(c.direction).toUpperCase() === 'BUY';
+        const dirCol = isBuy ? 'var(--green)' : 'var(--red)';
+        const net = Number(c.realized_pnl || 0);
+        const netCol = net > 0 ? 'var(--green)' : (net < 0 ? 'var(--red)' : 'var(--text-muted)');
+        const roi = c.pnl_ratio_pct != null ? Number(c.pnl_ratio_pct) : null;
+        const netStr = `${net > 0 ? '+' : ''}$${net.toFixed(4)}` + (roi != null ? ` (${roi > 0 ? '+' : ''}${roi.toFixed(2)}%)` : '');
+        const feeSum = Number(c.fee || 0) + Number(c.funding_fee || 0);
+        const ct = closeTypeMap[c.close_type] || closeTypeMap.close;
+        return `
+          <tr>
+            <td style="font-size:0.78rem;color:var(--text-muted);white-space:nowrap;">${escapeHtml(c.closed_at_str || '--')}</td>
+            <td><strong>${escapeHtml(c.inst_id)}</strong></td>
+            <td><span class="conf-tag conf-mid">${escapeHtml(c.timeframe || '--')}</span></td>
+            <td><strong style="color:${dirCol};">${isBuy ? 'LONG' : 'SHORT'}</strong></td>
+            <td style="text-align:right;font-family:monospace;">${escapeHtml(c.close_total_pos || '--')}</td>
+            <td style="text-align:right;font-family:monospace;">${_fmtPx(c.open_avg_px)} → ${_fmtPx(c.close_avg_px)}</td>
+            <td style="text-align:right;font-family:monospace;color:var(--text-muted);">${feeSum >= 0 ? '+' : ''}$${feeSum.toFixed(4)}</td>
+            <td style="text-align:right;font-family:monospace;font-weight:700;color:${netCol};white-space:nowrap;">${netStr}</td>
+            <td><span class="status-badge-track" style="color:${ct.col};border:1px solid ${ct.col}40;">${ct.label}</span></td>
+          </tr>
+        `;
+      }).join('');
     }
 
     function renderEquitySvg(curve) {
@@ -9940,24 +10325,38 @@ class DashboardServer:
 
     async def handle_performance(self, request: web.Request) -> web.Response:
         """
-        Paper-tracking / Forward-testing performance analytics endpoint.
-        Returns metrics, breakdown, equity curve, and recent tracks.
+        Performance analytics endpoint.
+        In LIVE (armed) / TESTNET mode, serves 100% real OKX API positions, open orders,
+        closed positions history, and USDT metrics from ExecutionManager (zero Paper rows).
         """
-        tracker = getattr(self._orchestrator, "outcome_tracker", None)
-        if not tracker:
-            return web.json_response({"status": "error", "message": "Tracker not initialized"}, status=503)
-
         raw_asset = request.query.get("asset", "ALL").strip()
         asset = "ALL" if raw_asset.upper() == "ALL" else raw_asset.upper()
         raw_tf = request.query.get("tf", "ALL").strip()
         tf = "ALL" if raw_tf.upper() == "ALL" else raw_tf.lower()
         raw_conf = request.query.get("confidence", "ALL").strip()
         confidence = "ALL" if raw_conf.upper() == "ALL" else raw_conf
-        limit_str = request.query.get("limit", "20")
+        raw_dir = request.query.get("direction", "ALL").strip().upper()
+        direction = raw_dir if raw_dir in ("BUY", "SELL") else "ALL"
+        limit_str = request.query.get("limit", "50")
         try:
             limit = int(limit_str)
         except ValueError:
-            limit = 20
+            limit = 50
+
+        exec_mgr = getattr(self._orchestrator, "execution_manager", None)
+        if exec_mgr is not None and exec_mgr.is_exchange_mode:
+            live_payload = exec_mgr.get_live_dashboard_snapshot(
+                asset=asset,
+                timeframe=tf,
+                direction=direction,
+                limit=limit,
+            )
+            status_code = 200 if live_payload.get("summary_available", True) else 503
+            return web.json_response(live_payload, status=status_code)
+
+        tracker = getattr(self._orchestrator, "outcome_tracker", None)
+        if not tracker:
+            return web.json_response({"status": "error", "message": "Tracker not initialized"}, status=503)
 
         mark_prices, mark_ts = self._collect_latest_mark_prices_with_ts()
         metrics = tracker.get_metrics(

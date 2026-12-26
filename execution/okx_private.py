@@ -798,3 +798,26 @@ class OKXPrivateClient:
                 except (InvalidOperation, ValueError, TypeError):
                     return _invalid_envelope(resp.http_status, "INVALID_POSITIONS_DATA")
         return resp
+
+    async def get_positions_history(
+        self,
+        inst_type: str = "SWAP",
+        inst_id: Optional[str] = None,
+        limit: int = 100,
+    ) -> OKXApiResponse:
+        """Read-only fetch of closed positions history (`GET /api/v5/account/positions-history`)."""
+        try:
+            clamped_limit = max(1, min(100, int(limit)))
+        except (TypeError, ValueError):
+            clamped_limit = 100
+        params: dict[str, Any] = {
+            "instType": str(inst_type),
+            "limit": str(clamped_limit),
+        }
+        if inst_id:
+            params["instId"] = str(inst_id)
+        resp = await self._request("GET", "/api/v5/account/positions-history", params=params)
+        if resp.ok:
+            if not isinstance(resp.data, list) or not all(isinstance(row, Mapping) for row in resp.data):
+                return _invalid_envelope(resp.http_status, "INVALID_POSITIONS_HISTORY_DATA")
+        return resp
